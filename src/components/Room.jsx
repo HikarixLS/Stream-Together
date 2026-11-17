@@ -92,17 +92,21 @@ export default function Room({ roomId, userName, onLeave }) {
         setErrorMessage('Không thể kết nối Firebase Realtime Database. Vui lòng kiểm tra cấu hình mạng.');
       }
 
+      const lastSharingMap = {};
+
       // 3. Lắng nghe danh sách peers trong phòng
       const unsubPeers = listenToPeers(
         roomId,
         (newPeer) => {
           if (newPeer.uid !== myUid) {
             console.info(`[Room] Peer mới tham gia: ${newPeer.name} (${newPeer.uid})`);
+            lastSharingMap[newPeer.uid] = Boolean(newPeer.isSharing);
             mesh.createPeerConnection(newPeer.uid);
           }
         },
         (removedUid) => {
           console.info(`[Room] Peer đã rời: ${removedUid}`);
+          delete lastSharingMap[removedUid];
           mesh.removePeer(removedUid);
         },
         (allPeers) => {
@@ -111,6 +115,32 @@ export default function Room({ roomId, userName, onLeave }) {
             [myUid]: { uid: myUid, name: userName, isSharing: false, joinedAt: Date.now() },
             ...(allPeers || {})
           }));
+
+          // Tự động đồng bộ kết nối khi có peer bắt đầu hoặc ngừng stream (tương đương tự động F5)
+          if (allPeers) {
+            for (const [pUid, pData] of Object.entries(allPeers)) {
+              if (pUid !== myUid) {
+                const prevSharing = lastSharingMap[pUid];
+                const currSharing = Boolean(pData.isSharing);
+
+                if (prevSharing !== undefined && prevSharing !== currSharing) {
+                  console.info(`[Room] Peer ${pUid} đổi trạng thái sharing -> ${currSharing}`);
+                  lastSharingMap[pUid] = currSharing;
+                  if (currSharing) {
+                    mesh.restartPeerConnection(pUid);
+                  } else {
+                    setRemoteStreams(prev => {
+                      const next = { ...prev };
+                      delete next[pUid];
+                      return next;
+                    });
+                  }
+                } else if (prevSharing === undefined) {
+                  lastSharingMap[pUid] = currSharing;
+                }
+              }
+            }
+          }
         }
       );
 

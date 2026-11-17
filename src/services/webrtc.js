@@ -130,14 +130,6 @@ export class MeshManager {
       if (preset) {
         setSenderMaxBitrate(pc, preset.maxBitrate);
       }
-    } else {
-      // Chỉ nhận (recvonly) để không tạo track rỗng gây đen màn hình
-      try {
-        pc.addTransceiver('video', { direction: 'recvonly' });
-        pc.addTransceiver('audio', { direction: 'recvonly' });
-      } catch (e) {
-        console.warn('[WebRTC] addTransceiver warning:', e);
-      }
     }
     applyCodecPreferences(pc);
 
@@ -154,27 +146,23 @@ export class MeshManager {
     pc.ontrack = (event) => {
       console.info(`[WebRTC] Nhận remote track (${event.track.kind}) từ ${otherUid}`, event);
       const track = event.track;
-      const stream = event.streams && event.streams[0] ? event.streams[0] : peerEntry.remoteStream;
-      
-      if (!stream.getTracks().includes(track)) {
-        stream.addTrack(track);
-      }
+      const stream = event.streams && event.streams[0] ? event.streams[0] : new MediaStream([track]);
       peerEntry.remoteStream = stream;
 
-      track.onended = () => {
-        try {
-          stream.removeTrack(track);
-        } catch (e) {}
-        if (stream.getTracks().length === 0) {
-          if (this.onRemoteStreamRemoved) {
-            this.onRemoteStreamRemoved(otherUid);
-          }
+      const notifyStream = () => {
+        if (this.onRemoteStreamAdded) {
+          this.onRemoteStreamAdded(otherUid, stream);
         }
       };
 
-      if (this.onRemoteStreamAdded) {
-        this.onRemoteStreamAdded(otherUid, stream);
-      }
+      notifyStream();
+      track.onunmute = notifyStream;
+
+      track.onended = () => {
+        if (this.onRemoteStreamRemoved) {
+          this.onRemoteStreamRemoved(otherUid);
+        }
+      };
     };
 
     // Trạng thái kết nối
@@ -356,70 +344,23 @@ export class MeshManager {
       };
     }
 
-    // Đẩy tracks vào tất cả các peer connection
-    for (const [otherUid, peerEntry] of this.peers.entries()) {
-      const pc = peerEntry.pc;
-      const transceivers = pc.getTransceivers();
-
-      const vTrack = stream.getVideoTracks()[0];
-      const aTrack = stream.getAudioTracks()[0];
-
-      if (vTrack) {
-        const vTransceiver = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'video');
-        if (vTransceiver) {
-          vTransceiver.direction = 'sendrecv';
-          if (vTransceiver.sender) {
-            vTransceiver.sender.replaceTrack(vTrack);
-          }
-        } else {
-          pc.addTrack(vTrack, stream);
-        }
-      }
-
-      if (aTrack) {
-        const aTransceiver = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio');
-        if (aTransceiver) {
-          aTransceiver.direction = 'sendrecv';
-          if (aTransceiver.sender) {
-            aTransceiver.sender.replaceTrack(aTrack);
-          }
-        } else {
-          pc.addTrack(aTrack, stream);
-        }
-      }
-
-      // Đặt giới hạn bitrate
-      setSenderMaxBitrate(pc, preset.maxBitrate);
-
-      // Kích hoạt renegotiate để bên nhận cập nhật SDP nhận hình ảnh ngay
-      this.renegotiatePeer(otherUid);
+    // Tự động thiết lập kết nối sạch mang stream tới tất cả peers (tương đương tự động F5)
+    for (const otherUid of Array.from(this.peers.keys())) {
+      this.restartPeerConnection(otherUid);
     }
 
     return stream;
   }
 
   /**
-   * Tái thương lượng SDP (Renegotiate)
+   * Tự động khởi động lại kết nối sạch với peer (tương đương tự động F5)
    */
-  async renegotiatePeer(otherUid) {
-    const peerEntry = this.peers.get(otherUid);
-    if (!peerEntry) return;
-    const { pc, pairId, isCaller } = peerEntry;
-
-    try {
-      if (isCaller) {
-        console.info(`[WebRTC] Caller (${this.myUid}) chủ động tạo Offer mới cho ${otherUid}`);
-        applyCodecPreferences(pc);
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        await sendOffer(this.roomId, pairId, offer);
-      } else {
-        console.info(`[WebRTC] Callee (${this.myUid}) gửi requestOffer tới Caller (${otherUid})`);
-        await requestOffer(this.roomId, pairId, this.myUid);
-      }
-    } catch (err) {
-      console.error('[WebRTC] Lỗi trong renegotiatePeer:', err);
-    }
+  restartPeerConnection(otherUid) {
+    console.info(`[WebRTC] Tự động khởi động lại kết nối mới với ${otherUid}...`);
+    this.removePeer(otherUid);
+    setTimeout(() => {
+      this.createPeerConnection(otherUid);
+    }, 150);
   }
 
   /**
@@ -434,32 +375,13 @@ export class MeshManager {
       } catch (e) {}
     });
 
-    // Chuyển transceiver về recvonly và gỡ track
-    for (const [otherUid, peerEntry] of this.peers.entries()) {
-      const pc = peerEntry.pc;
-      const transceivers = pc.getTransceivers();
-      
-      const vTransceiver = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'video');
-      if (vTransceiver) {
-        vTransceiver.direction = 'recvonly';
-        if (vTransceiver.sender) {
-          try { vTransceiver.sender.replaceTrack(null); } catch (e) {}
-        }
-      }
-
-      const aTransceiver = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio');
-      if (aTransceiver) {
-        aTransceiver.direction = 'recvonly';
-        if (aTransceiver.sender) {
-          try { aTransceiver.sender.replaceTrack(null); } catch (e) {}
-        }
-      }
-
-      this.renegotiatePeer(otherUid);
-    }
-
     this.localStream = null;
     this.isScreenSharing = false;
+
+    // Reset kết nối với tất cả peers
+    for (const otherUid of Array.from(this.peers.keys())) {
+      this.restartPeerConnection(otherUid);
+    }
   }
 
   /**
