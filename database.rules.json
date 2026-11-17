@@ -1,0 +1,29 @@
+{
+  "rules": {
+    "rooms": {
+      "$roomId": {
+        "peers": {
+          ".read": true,
+          "$uid": {
+            ".write": true,
+            ".validate": "newData.hasChildren(['uid', 'name'])"
+          }
+        },
+        "signals": {
+          ".read": true,
+          "$pairId": {
+            ".write": true
+          }
+        },
+        "$other": {
+          ".read": false,
+          ".write": false
+        }
+      }
+    },
+    "$other": {
+      ".read": false,
+      ".write": false
+    }
+  }
+}
