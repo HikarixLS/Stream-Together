@@ -65,7 +65,7 @@ export default function Room({ roomId, userName, onLeave }) {
         onRemoteStreamAdded: (otherUid, stream) => {
           setRemoteStreams(prev => ({
             ...prev,
-            [otherUid]: stream
+            [otherUid]: new MediaStream(stream.getTracks())
           }));
         },
         onRemoteStreamRemoved: (otherUid) => {
@@ -92,55 +92,25 @@ export default function Room({ roomId, userName, onLeave }) {
         setErrorMessage('Không thể kết nối Firebase Realtime Database. Vui lòng kiểm tra cấu hình mạng.');
       }
 
-      const lastSharingMap = {};
-
       // 3. Lắng nghe danh sách peers trong phòng
       const unsubPeers = listenToPeers(
         roomId,
         (newPeer) => {
           if (newPeer.uid !== myUid) {
             console.info(`[Room] Peer mới tham gia: ${newPeer.name} (${newPeer.uid})`);
-            lastSharingMap[newPeer.uid] = Boolean(newPeer.isSharing);
             mesh.createPeerConnection(newPeer.uid);
           }
         },
         (removedUid) => {
           console.info(`[Room] Peer đã rời: ${removedUid}`);
-          delete lastSharingMap[removedUid];
           mesh.removePeer(removedUid);
         },
         (allPeers) => {
           setPeers(prev => ({
             ...prev,
-            [myUid]: { uid: myUid, name: userName, isSharing: false, joinedAt: Date.now() },
+            [myUid]: { uid: myUid, name: userName, isSharing: isScreenSharing, joinedAt: Date.now() },
             ...(allPeers || {})
           }));
-
-          // Tự động đồng bộ kết nối khi có peer bắt đầu hoặc ngừng stream (tương đương tự động F5)
-          if (allPeers) {
-            for (const [pUid, pData] of Object.entries(allPeers)) {
-              if (pUid !== myUid) {
-                const prevSharing = lastSharingMap[pUid];
-                const currSharing = Boolean(pData.isSharing);
-
-                if (prevSharing !== undefined && prevSharing !== currSharing) {
-                  console.info(`[Room] Peer ${pUid} đổi trạng thái sharing -> ${currSharing}`);
-                  lastSharingMap[pUid] = currSharing;
-                  if (currSharing) {
-                    mesh.restartPeerConnection(pUid);
-                  } else {
-                    setRemoteStreams(prev => {
-                      const next = { ...prev };
-                      delete next[pUid];
-                      return next;
-                    });
-                  }
-                } else if (prevSharing === undefined) {
-                  lastSharingMap[pUid] = currSharing;
-                }
-              }
-            }
-          }
         }
       );
 
@@ -318,7 +288,7 @@ export default function Room({ roomId, userName, onLeave }) {
             {/* Trung tâm Spotlight */}
             <div className="flex-1 w-full min-h-0">
               <StreamPlayer
-                key={spotlightStream.id}
+                key={`${spotlightStream.id}_${spotlightStream.stream?.getVideoTracks()[0]?.id || 'novid'}`}
                 id={spotlightStream.id}
                 stream={spotlightStream.stream}
                 name={spotlightStream.name}
@@ -336,6 +306,7 @@ export default function Room({ roomId, userName, onLeave }) {
                 {otherStreams.map(s => (
                   <div key={s.id} className="h-full aspect-video shrink-0">
                     <StreamPlayer
+                      key={`${s.id}_${s.stream?.getVideoTracks()[0]?.id || 'novid'}`}
                       id={s.id}
                       stream={s.stream}
                       name={s.name}
@@ -363,7 +334,7 @@ export default function Room({ roomId, userName, onLeave }) {
           >
             {activeStreams.map(s => (
               <StreamPlayer
-                key={s.id}
+                key={`${s.id}_${s.stream?.getVideoTracks()[0]?.id || 'novid'}`}
                 id={s.id}
                 stream={s.stream}
                 name={s.name}
