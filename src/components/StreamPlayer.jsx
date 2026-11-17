@@ -24,7 +24,19 @@ export default function StreamPlayer({
   useEffect(() => {
     if (videoRef.current && stream) {
       videoRef.current.srcObject = stream;
-      videoRef.current.play().catch(() => {});
+      
+      const tryPlay = () => {
+        if (videoRef.current) {
+          videoRef.current.play().catch(() => {});
+        }
+      };
+
+      tryPlay();
+
+      stream.getVideoTracks().forEach(track => {
+        track.onunmute = tryPlay;
+      });
+
       const audioTracks = stream.getAudioTracks();
       setHasAudio(audioTracks.length > 0);
 

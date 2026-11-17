@@ -27,13 +27,15 @@ export function applyCodecPreferences(pc) {
     const capabilities = RTCRtpSender.getCapabilities('video');
     if (!capabilities || !capabilities.codecs) return;
 
-    const av1Codecs = capabilities.codecs.filter(c => c.mimeType.toLowerCase() === 'video/av1');
+    // Ưu tiên VP9 -> H.264 -> AV1 -> các codec khác để đảm bảo tương thích giải mã phần cứng tối đa
     const vp9Codecs = capabilities.codecs.filter(c => c.mimeType.toLowerCase() === 'video/vp9');
+    const h264Codecs = capabilities.codecs.filter(c => c.mimeType.toLowerCase() === 'video/h264');
+    const av1Codecs = capabilities.codecs.filter(c => c.mimeType.toLowerCase() === 'video/av1');
     const otherCodecs = capabilities.codecs.filter(
-      c => !['video/av1', 'video/vp9'].includes(c.mimeType.toLowerCase())
+      c => !['video/vp9', 'video/h264', 'video/av1'].includes(c.mimeType.toLowerCase())
     );
 
-    const preferredCodecs = [...av1Codecs, ...vp9Codecs, ...otherCodecs];
+    const preferredCodecs = [...vp9Codecs, ...h264Codecs, ...av1Codecs, ...otherCodecs];
 
     const transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
     for (const tr of transceivers) {
@@ -357,24 +359,30 @@ export class MeshManager {
     // Đẩy tracks vào tất cả các peer connection
     for (const [otherUid, peerEntry] of this.peers.entries()) {
       const pc = peerEntry.pc;
-      const senders = pc.getSenders();
-      
+      const transceivers = pc.getTransceivers();
+
       const vTrack = stream.getVideoTracks()[0];
       const aTrack = stream.getAudioTracks()[0];
 
       if (vTrack) {
-        const vSender = senders.find(s => s.track && s.track.kind === 'video');
-        if (vSender) {
-          vSender.replaceTrack(vTrack);
+        const vTransceiver = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'video');
+        if (vTransceiver) {
+          vTransceiver.direction = 'sendrecv';
+          if (vTransceiver.sender) {
+            vTransceiver.sender.replaceTrack(vTrack);
+          }
         } else {
           pc.addTrack(vTrack, stream);
         }
       }
 
       if (aTrack) {
-        const aSender = senders.find(s => s.track && s.track.kind === 'audio');
-        if (aSender) {
-          aSender.replaceTrack(aTrack);
+        const aTransceiver = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio');
+        if (aTransceiver) {
+          aTransceiver.direction = 'sendrecv';
+          if (aTransceiver.sender) {
+            aTransceiver.sender.replaceTrack(aTrack);
+          }
         } else {
           pc.addTrack(aTrack, stream);
         }
@@ -382,9 +390,36 @@ export class MeshManager {
 
       // Đặt giới hạn bitrate
       setSenderMaxBitrate(pc, preset.maxBitrate);
+
+      // Kích hoạt renegotiate để bên nhận cập nhật SDP nhận hình ảnh ngay
+      this.renegotiatePeer(otherUid);
     }
 
     return stream;
+  }
+
+  /**
+   * Tái thương lượng SDP (Renegotiate)
+   */
+  async renegotiatePeer(otherUid) {
+    const peerEntry = this.peers.get(otherUid);
+    if (!peerEntry) return;
+    const { pc, pairId, isCaller } = peerEntry;
+
+    try {
+      if (isCaller) {
+        console.info(`[WebRTC] Caller (${this.myUid}) chủ động tạo Offer mới cho ${otherUid}`);
+        applyCodecPreferences(pc);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await sendOffer(this.roomId, pairId, offer);
+      } else {
+        console.info(`[WebRTC] Callee (${this.myUid}) gửi requestOffer tới Caller (${otherUid})`);
+        await requestOffer(this.roomId, pairId, this.myUid);
+      }
+    } catch (err) {
+      console.error('[WebRTC] Lỗi trong renegotiatePeer:', err);
+    }
   }
 
   /**
@@ -399,18 +434,28 @@ export class MeshManager {
       } catch (e) {}
     });
 
-    // Gỡ track khỏi tất cả các peer connection
+    // Chuyển transceiver về recvonly và gỡ track
     for (const [otherUid, peerEntry] of this.peers.entries()) {
       const pc = peerEntry.pc;
-      const senders = pc.getSenders();
-      for (const track of this.localStream.getTracks()) {
-        const sender = senders.find(s => s.track === track);
-        if (sender) {
-          try {
-            pc.removeTrack(sender);
-          } catch (e) {}
+      const transceivers = pc.getTransceivers();
+      
+      const vTransceiver = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'video');
+      if (vTransceiver) {
+        vTransceiver.direction = 'recvonly';
+        if (vTransceiver.sender) {
+          try { vTransceiver.sender.replaceTrack(null); } catch (e) {}
         }
       }
+
+      const aTransceiver = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio');
+      if (aTransceiver) {
+        aTransceiver.direction = 'recvonly';
+        if (aTransceiver.sender) {
+          try { aTransceiver.sender.replaceTrack(null); } catch (e) {}
+        }
+      }
+
+      this.renegotiatePeer(otherUid);
     }
 
     this.localStream = null;
