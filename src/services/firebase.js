@@ -3,14 +3,12 @@ import {
   getDatabase,
   ref,
   set,
-  get,
   remove,
   onValue,
   onChildAdded,
   onChildRemoved,
   onDisconnect,
-  push,
-  serverTimestamp
+  push
 } from 'firebase/database';
 import { firebaseConfig } from '../config';
 
@@ -18,11 +16,11 @@ import { firebaseConfig } from '../config';
 export const app = initializeApp(firebaseConfig);
 
 // Khởi tạo Realtime Database
-// Chú ý: nếu databaseURL trong config khác biệt, getDatabase vẫn nhận app đã config
 export const db = getDatabase(app);
 
 /**
  * Đăng ký người dùng vào phòng và cài đặt dọn dẹp tự động khi disconnect
+ * Giới hạn name tối đa 30 ký tự để khớp hoàn hảo với Firebase Security Rules
  * @param {string} roomId
  * @param {string} uid
  * @param {string} name
@@ -31,7 +29,7 @@ export async function registerPeer(roomId, uid, name) {
   const peerRef = ref(db, `rooms/${roomId}/peers/${uid}`);
   const peerData = {
     uid,
-    name: name.trim() || 'Người dùng ẩn danh',
+    name: (name || 'Người dùng').trim().slice(0, 30) || 'Người dùng',
     isSharing: false,
     joinedAt: Date.now()
   };
@@ -53,7 +51,7 @@ export async function registerPeer(roomId, uid, name) {
  */
 export async function updatePeerSharingStatus(roomId, uid, isSharing) {
   const sharingRef = ref(db, `rooms/${roomId}/peers/${uid}/isSharing`);
-  await set(sharingRef, isSharing);
+  await set(sharingRef, Boolean(isSharing));
 }
 
 /**
@@ -65,8 +63,6 @@ export async function leaveRoom(roomId, uid) {
   try {
     const peerRef = ref(db, `rooms/${roomId}/peers/${uid}`);
     await remove(peerRef);
-    
-    // Hủy bỏ onDisconnect đã đăng ký
     const onDisconnectRef = onDisconnect(peerRef);
     await onDisconnectRef.cancel();
   } catch (err) {
@@ -76,11 +72,6 @@ export async function leaveRoom(roomId, uid) {
 
 /**
  * Lắng nghe danh sách peers trong phòng
- * @param {string} roomId
- * @param {function} onPeerAdded
- * @param {function} onPeerRemoved
- * @param {function} onPeerChanged
- * @returns {function} Unsubscribe function
  */
 export function listenToPeers(roomId, onPeerAdded, onPeerRemoved, onPeerChanged) {
   const peersRef = ref(db, `rooms/${roomId}/peers`);
@@ -124,12 +115,11 @@ export function getPairId(uidA, uidB) {
 /**
  * Gửi SDP Offer
  */
-export async function sendOffer(roomId, pairId, offer, fromUid) {
+export async function sendOffer(roomId, pairId, offer) {
   const offerRef = ref(db, `rooms/${roomId}/signals/${pairId}/offer`);
   await set(offerRef, {
     sdp: offer.sdp,
     type: offer.type,
-    from: fromUid,
     timestamp: Date.now()
   });
 }
@@ -137,12 +127,11 @@ export async function sendOffer(roomId, pairId, offer, fromUid) {
 /**
  * Gửi SDP Answer
  */
-export async function sendAnswer(roomId, pairId, answer, fromUid) {
+export async function sendAnswer(roomId, pairId, answer) {
   const answerRef = ref(db, `rooms/${roomId}/signals/${pairId}/answer`);
   await set(answerRef, {
     sdp: answer.sdp,
     type: answer.type,
-    from: fromUid,
     timestamp: Date.now()
   });
 }
@@ -170,8 +159,6 @@ export async function sendIceCandidate(roomId, pairId, myUid, candidate) {
  * Lắng nghe tín hiệu từ pairId
  */
 export function listenToSignals(roomId, pairId, remoteUid, callbacks) {
-  const signalRef = ref(db, `rooms/${roomId}/signals/${pairId}`);
-  
   const offerRef = ref(db, `rooms/${roomId}/signals/${pairId}/offer`);
   const answerRef = ref(db, `rooms/${roomId}/signals/${pairId}/answer`);
   const requestOfferRef = ref(db, `rooms/${roomId}/signals/${pairId}/requestOffer`);
@@ -179,14 +166,14 @@ export function listenToSignals(roomId, pairId, remoteUid, callbacks) {
 
   const unsubOffer = onValue(offerRef, (snapshot) => {
     const val = snapshot.val();
-    if (val && val.from === remoteUid && callbacks.onOffer) {
+    if (val && callbacks.onOffer) {
       callbacks.onOffer(val);
     }
   });
 
   const unsubAnswer = onValue(answerRef, (snapshot) => {
     const val = snapshot.val();
-    if (val && val.from === remoteUid && callbacks.onAnswer) {
+    if (val && callbacks.onAnswer) {
       callbacks.onAnswer(val);
     }
   });

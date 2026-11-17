@@ -191,7 +191,7 @@ export class MeshManager {
           applyCodecPreferences(pc);
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
-          await sendOffer(this.roomId, pairId, offer, this.myUid);
+          await sendOffer(this.roomId, pairId, offer);
         } else {
           // Callee gửi yêu cầu Caller tạo Offer
           console.info(`[WebRTC Renegotiation] ${this.myUid} (Callee) gửi requestOffer tới ${otherUid}`);
@@ -225,7 +225,7 @@ export class MeshManager {
 
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
-          await sendAnswer(this.roomId, pairId, answer, this.myUid);
+          await sendAnswer(this.roomId, pairId, answer);
           console.info(`[WebRTC Signal] Đã gửi Answer tới ${otherUid}`);
         } catch (err) {
           console.error('[WebRTC] Lỗi xử lý Offer:', err);
@@ -258,7 +258,7 @@ export class MeshManager {
             applyCodecPreferences(pc);
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
-            await sendOffer(this.roomId, pairId, offer, this.myUid);
+            await sendOffer(this.roomId, pairId, offer);
           } catch (err) {
             console.error('[WebRTC] Lỗi tạo offer từ requestOffer:', err);
           }
@@ -291,7 +291,7 @@ export class MeshManager {
             applyCodecPreferences(pc);
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
-            await sendOffer(this.roomId, pairId, offer, this.myUid);
+            await sendOffer(this.roomId, pairId, offer);
             console.info(`[WebRTC] Initial Offer sent from ${this.myUid} to ${otherUid}`);
           }
         } catch (e) {

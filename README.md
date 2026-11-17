@@ -52,30 +52,57 @@ Vào tab **Rules** của Realtime Database, dán đoạn JSON sau và bấm **Pu
 ```json
 {
   "rules": {
+    ".read": false,
+    ".write": false,
     "rooms": {
+      ".read": false,
+      ".write": false,
       "$roomId": {
+        ".read": "$roomId.length >= 4 && $roomId.length <= 50",
+        ".write": false,
         "peers": {
           ".read": true,
           "$uid": {
-            ".write": true,
-            ".validate": "newData.hasChildren(['uid', 'name'])"
+            ".write": "$uid.length >= 4 && $uid.length <= 64",
+            ".validate": "newData.hasChildren(['name']) && newData.child('name').isString() && newData.child('name').val().length >= 1 && newData.child('name').val().length <= 30",
+            "$field": {
+              ".validate": "(newData.isString() && newData.val().length <= 100) || newData.isBoolean() || newData.isNumber()"
+            }
           }
         },
         "signals": {
           ".read": true,
           "$pairId": {
-            ".write": true
+            ".write": "$pairId.length >= 5 && $pairId.length <= 130",
+            "offer": {
+              ".validate": "newData.hasChildren(['type', 'sdp']) && newData.child('type').isString() && newData.child('type').val().length <= 20 && newData.child('sdp').isString() && newData.child('sdp').val().length <= 25000",
+              "$field": {
+                ".validate": "(newData.isString() && newData.val().length <= 25000) || newData.isNumber()"
+              }
+            },
+            "answer": {
+              ".validate": "newData.hasChildren(['type', 'sdp']) && newData.child('type').isString() && newData.child('type').val().length <= 20 && newData.child('sdp').isString() && newData.child('sdp').val().length <= 25000",
+              "$field": {
+                ".validate": "(newData.isString() && newData.val().length <= 25000) || newData.isNumber()"
+              }
+            },
+            "$iceGroup": {
+              "$iceKey": {
+                ".validate": "(newData.isString() && newData.val().length <= 2000) || newData.isNumber() || newData.isBoolean() || newData.hasChildren()",
+                "$iceField": {
+                  ".validate": "(newData.isString() && newData.val().length <= 2000) || newData.isNumber() || newData.isBoolean() || newData.hasChildren()",
+                  "$deepField": {
+                    ".validate": "(newData.isString() && newData.val().length <= 2000) || newData.isNumber() || newData.isBoolean()"
+                  }
+                }
+              }
+            }
           }
         },
-        "$other": {
-          ".read": false,
-          ".write": false
+        "$otherRoomNode": {
+          ".validate": false
         }
       }
-    },
-    "$other": {
-      ".read": false,
-      ".write": false
     }
   }
 }
