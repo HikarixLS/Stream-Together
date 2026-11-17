@@ -19,7 +19,9 @@ export default function Room({ roomId, userName, onLeave }) {
     return 'u_' + Math.random().toString(36).substring(2, 9);
   });
 
-  const [peers, setPeers] = useState({}); // uid -> peer info
+  const [peers, setPeers] = useState(() => ({
+    [myUid]: { uid: myUid, name: userName, isSharing: false, joinedAt: Date.now() }
+  }));
   const [remoteStreams, setRemoteStreams] = useState({}); // uid -> MediaStream
   const [localStream, setLocalStream] = useState(null);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
@@ -104,7 +106,11 @@ export default function Room({ roomId, userName, onLeave }) {
           mesh.removePeer(removedUid);
         },
         (allPeers) => {
-          setPeers(allPeers || {});
+          setPeers(prev => ({
+            ...prev,
+            [myUid]: { uid: myUid, name: userName, isSharing: false, joinedAt: Date.now() },
+            ...(allPeers || {})
+          }));
         }
       );
 
@@ -189,13 +195,17 @@ export default function Room({ roomId, userName, onLeave }) {
     setSpotlightId(prev => prev === id ? null : id);
   };
 
-  // Rời phòng
-  const handleLeaveRoom = async () => {
-    if (meshManagerRef.current) {
-      meshManagerRef.current.destroy();
+  // Rời phòng lập tức không để mạng làm treo UI
+  const handleLeaveRoom = () => {
+    try {
+      if (meshManagerRef.current) {
+        meshManagerRef.current.destroy();
+      }
+      audioController.cleanup();
+      leaveRoom(roomId, myUid).catch(() => {});
+    } catch (e) {
+      console.warn('Lỗi khi rời phòng:', e);
     }
-    audioController.cleanup();
-    await leaveRoom(roomId, myUid);
     onLeave();
   };
 

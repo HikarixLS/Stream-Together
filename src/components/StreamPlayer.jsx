@@ -24,6 +24,7 @@ export default function StreamPlayer({
   useEffect(() => {
     if (videoRef.current && stream) {
       videoRef.current.srcObject = stream;
+      videoRef.current.play().catch(() => {});
       const audioTracks = stream.getAudioTracks();
       setHasAudio(audioTracks.length > 0);
 
@@ -88,6 +89,12 @@ export default function StreamPlayer({
   return (
     <div
       ref={containerRef}
+      onClick={() => {
+        audioController.getAudioContext();
+        if (videoRef.current && videoRef.current.paused) {
+          videoRef.current.play().catch(() => {});
+        }
+      }}
       className={`relative group bg-slate-900/90 rounded-2xl overflow-hidden border transition-all duration-300 shadow-2xl flex flex-col justify-center items-center ${
         isSpotlight
           ? 'w-full h-full border-indigo-500/50 ring-2 ring-indigo-500/30'

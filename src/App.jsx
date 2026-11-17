@@ -45,7 +45,11 @@ export default function App() {
   };
 
   const handleLeaveRoom = () => {
-    window.location.hash = '';
+    try {
+      window.history.pushState(null, '', window.location.pathname);
+    } catch (e) {
+      window.location.hash = '';
+    }
     setRoomId(null);
   };
 
