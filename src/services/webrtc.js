@@ -119,15 +119,6 @@ export class MeshManager {
       lastAnswerTimestamp: 0
     };
 
-    // Khởi tạo transceivers nhận video và audio để sẵn sàng nhận luồng
-    try {
-      pc.addTransceiver('video', { direction: 'sendrecv' });
-      pc.addTransceiver('audio', { direction: 'sendrecv' });
-      applyCodecPreferences(pc);
-    } catch (e) {
-      console.warn('[WebRTC] addTransceiver warning:', e);
-    }
-
     // Nếu bản thân đang chia sẻ màn hình, thêm tracks vào pc ngay
     if (this.localStream) {
       this.localStream.getTracks().forEach(track => {
@@ -137,7 +128,16 @@ export class MeshManager {
       if (preset) {
         setSenderMaxBitrate(pc, preset.maxBitrate);
       }
+    } else {
+      // Chỉ nhận (recvonly) để không tạo track rỗng gây đen màn hình
+      try {
+        pc.addTransceiver('video', { direction: 'recvonly' });
+        pc.addTransceiver('audio', { direction: 'recvonly' });
+      } catch (e) {
+        console.warn('[WebRTC] addTransceiver warning:', e);
+      }
     }
+    applyCodecPreferences(pc);
 
     // ICE Candidate local -> gửi qua Firebase
     pc.onicecandidate = (event) => {
@@ -148,15 +148,22 @@ export class MeshManager {
       }
     };
 
-    // Khi nhận remote track
+    // Khi nhận remote track thực sự từ người chia sẻ
     pc.ontrack = (event) => {
-      console.info(`[WebRTC] Nhận remote track (${event.track.kind}) từ ${otherUid}`);
+      console.info(`[WebRTC] Nhận remote track (${event.track.kind}) từ ${otherUid}`, event);
       const track = event.track;
-      peerEntry.remoteStream.addTrack(track);
+      const stream = event.streams && event.streams[0] ? event.streams[0] : peerEntry.remoteStream;
+      
+      if (!stream.getTracks().includes(track)) {
+        stream.addTrack(track);
+      }
+      peerEntry.remoteStream = stream;
 
       track.onended = () => {
-        peerEntry.remoteStream.removeTrack(track);
-        if (peerEntry.remoteStream.getTracks().length === 0) {
+        try {
+          stream.removeTrack(track);
+        } catch (e) {}
+        if (stream.getTracks().length === 0) {
           if (this.onRemoteStreamRemoved) {
             this.onRemoteStreamRemoved(otherUid);
           }
@@ -164,7 +171,7 @@ export class MeshManager {
       };
 
       if (this.onRemoteStreamAdded) {
-        this.onRemoteStreamAdded(otherUid, peerEntry.remoteStream);
+        this.onRemoteStreamAdded(otherUid, stream);
       }
     };
 
@@ -350,9 +357,29 @@ export class MeshManager {
     // Đẩy tracks vào tất cả các peer connection
     for (const [otherUid, peerEntry] of this.peers.entries()) {
       const pc = peerEntry.pc;
-      stream.getTracks().forEach(track => {
-        pc.addTrack(track, stream);
-      });
+      const senders = pc.getSenders();
+      
+      const vTrack = stream.getVideoTracks()[0];
+      const aTrack = stream.getAudioTracks()[0];
+
+      if (vTrack) {
+        const vSender = senders.find(s => s.track && s.track.kind === 'video');
+        if (vSender) {
+          vSender.replaceTrack(vTrack);
+        } else {
+          pc.addTrack(vTrack, stream);
+        }
+      }
+
+      if (aTrack) {
+        const aSender = senders.find(s => s.track && s.track.kind === 'audio');
+        if (aSender) {
+          aSender.replaceTrack(aTrack);
+        } else {
+          pc.addTrack(aTrack, stream);
+        }
+      }
+
       // Đặt giới hạn bitrate
       setSenderMaxBitrate(pc, preset.maxBitrate);
     }

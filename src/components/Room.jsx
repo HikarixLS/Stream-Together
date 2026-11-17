@@ -223,15 +223,18 @@ export default function Room({ roomId, userName, onLeave }) {
   }
 
   for (const [peerUid, stream] of Object.entries(remoteStreams)) {
-    const peerInfo = peers[peerUid] || {};
-    activeStreams.push({
-      id: peerUid,
-      isLocal: false,
-      name: peerInfo.name || 'Người dùng',
-      stream: stream,
-      qualityLabel: null,
-      contentHintLabel: null,
-    });
+    const peerInfo = peers[peerUid];
+    // Chỉ hiển thị khung stream trên sân khấu nếu thành viên đó thực sự đang chia sẻ (isSharing === true)
+    if (peerInfo && peerInfo.isSharing) {
+      activeStreams.push({
+        id: peerUid,
+        isLocal: false,
+        name: peerInfo.name || 'Người dùng',
+        stream: stream,
+        qualityLabel: null,
+        contentHintLabel: null,
+      });
+    }
   }
 
   const spotlightStream = activeStreams.find(s => s.id === spotlightId);

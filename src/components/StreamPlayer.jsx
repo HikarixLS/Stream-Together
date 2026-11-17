@@ -101,14 +101,12 @@ export default function StreamPlayer({
           : 'w-full h-full min-h-[260px] border-slate-800 hover:border-slate-700'
       }`}
     >
-      {/* Video Element */}
+      {/* Video Element: Bắt buộc muted để trình duyệt không chặn autoplay gây đen màn hình */}
       <video
         ref={videoRef}
         autoPlay
         playsInline
-        // Local stream bắt buộc muted để không bị loop âm thanh
-        // Remote stream muted để âm thanh phát qua Web Audio GainNode (0% - 200%)
-        muted={isLocal || !hasAudio}
+        muted
         className="w-full h-full object-contain bg-black"
       />
 

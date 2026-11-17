@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import Home from './components/Home';
 import Room from './components/Room';
 import { UserCheck, ArrowRight } from 'lucide-react';
+import { audioController } from './services/audio';
 
 export default function App() {
   const [roomId, setRoomId] = useState(() => {
@@ -12,6 +13,19 @@ export default function App() {
   const [userName, setUserName] = useState(() => {
     return localStorage.getItem('st_username') || '';
   });
+
+  // Tự động kích hoạt AudioContext khi người dùng chạm hoặc click lần đầu
+  useEffect(() => {
+    const resumeAudio = () => {
+      audioController.getAudioContext();
+    };
+    window.addEventListener('click', resumeAudio, { once: true });
+    window.addEventListener('touchstart', resumeAudio, { once: true });
+    return () => {
+      window.removeEventListener('click', resumeAudio);
+      window.removeEventListener('touchstart', resumeAudio);
+    };
+  }, []);
 
   // Nếu người dùng vào qua link mời trực tiếp và chưa có tên hiển thị
   const [needsNamePrompt, setNeedsNamePrompt] = useState(false);
