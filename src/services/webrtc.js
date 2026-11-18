@@ -51,7 +51,70 @@ export function applyCodecPreferences(pc) {
 }
 
 /**
- * Đặt giới hạn bitrate cho RTCRtpSender video
+ * Áp dụng toàn diện cấu hình độ phân giải, bitrate, framerate và degradationPreference cho RTCRtpSender.
+ * Giúp người xem KHÔNG BỊ MỜ khi streamer đổi qua lại các mức chất lượng (Ultra, High, Balanced, Saver).
+ */
+export async function applySenderQualitySettings(pc, videoTrack, presetKey = 'high', hintKey = 'detail') {
+  try {
+    const senders = pc.getSenders();
+    const videoSender = senders.find(s => s.track && s.track.kind === 'video');
+    if (!videoSender) return;
+
+    const preset = QUALITY_PRESETS[presetKey] || QUALITY_PRESETS.high;
+    const trackSettings = videoTrack && typeof videoTrack.getSettings === 'function' ? videoTrack.getSettings() : null;
+    const nativeHeight = trackSettings?.height || (typeof window !== 'undefined' && window.screen ? window.screen.height : 1080);
+    const targetHeight = preset.constraints?.height?.ideal || 1080;
+
+    // Tính tỷ lệ hạ độ phân giải scaleResolutionDownBy chuẩn xác
+    // Ví dụ: màn hình 1080p -> Balanced 720p: 1080/720 = 1.5
+    // Khi streamer đổi lại 1080p -> High: scaleDown = 1 (trở lại nét căng 100% không bị mờ)
+    let scaleDown = 1;
+    if (nativeHeight > targetHeight && targetHeight > 0) {
+      scaleDown = Number((nativeHeight / targetHeight).toFixed(2));
+      if (scaleDown < 1.05) scaleDown = 1;
+    }
+
+    const params = videoSender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) {
+      params.encodings = [{}];
+    }
+
+    // 1. Bitrate tối đa
+    params.encodings[0].maxBitrate = preset.maxBitrate;
+    // 2. Tỷ lệ scale hình ảnh chuẩn
+    params.encodings[0].scaleResolutionDownBy = scaleDown;
+    // 3. Tần số quét (FPS)
+    const targetFps = preset.constraints?.frameRate?.ideal || 60;
+    params.encodings[0].maxFramerate = targetFps;
+
+    // 4. Khắc phục triệt để lỗi mờ hình do WebRTC tự động bóp độ phân giải:
+    // 'maintain-resolution' ép WebRTC luôn giữ nguyên độ phân giải điểm ảnh sắc nét khi mạng biến động
+    // 'maintain-framerate' dành cho game hành động cực nhanh khi người dùng chọn 'motion'
+    if (hintKey === 'motion') {
+      params.degradationPreference = 'maintain-framerate';
+    } else {
+      params.degradationPreference = 'maintain-resolution';
+    }
+
+    await videoSender.setParameters(params);
+    console.info(`[WebRTC] Áp dụng chất lượng sender: ${preset.name} | scaleDown: ${scaleDown} | FPS: ${targetFps} | Bitrate: ${(preset.maxBitrate / 1e6).toFixed(1)} Mbps`);
+
+    // 5. Kích hoạt Keyframe (IDR) tức thì bằng cách replaceTrack lại chính videoTrack
+    // Giúp decoder của người xem nhận biết độ phân giải mới ngay lập tức mà không bị nhòe hình hoặc kẹt buffer cũ
+    if (videoTrack) {
+      try {
+        await videoSender.replaceTrack(videoTrack);
+      } catch (e) {
+        // Fallback an toàn
+      }
+    }
+  } catch (err) {
+    console.warn('[WebRTC] Lỗi thiết lập sender quality:', err);
+  }
+}
+
+/**
+ * Đặt giới hạn bitrate cho RTCRtpSender video (Hàm tiện ích tương thích ngược)
  */
 export async function setSenderMaxBitrate(pc, maxBitrate) {
   try {
@@ -129,10 +192,8 @@ export class MeshManager {
       this.localStream.getTracks().forEach(track => {
         pc.addTrack(track, this.localStream);
       });
-      const preset = QUALITY_PRESETS[this.currentPresetKey];
-      if (preset) {
-        setSenderMaxBitrate(pc, preset.maxBitrate);
-      }
+      const videoTrack = this.localStream.getVideoTracks()[0];
+      applySenderQualitySettings(pc, videoTrack, this.currentPresetKey, this.currentHintKey);
     } else {
       // Nếu chưa có ai stream, tạo kênh DataChannel nhỏ để kết nối P2P và bắt tay ICE ngay
       // mà KHÔNG tạo track video giả (tránh lỗi đen màn hình do receiver rỗng)
@@ -339,7 +400,9 @@ export class MeshManager {
 
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: {
-        ...preset.constraints,
+        width: { max: 3840, ideal: 3840 },
+        height: { max: 2160, ideal: 2160 },
+        frameRate: { max: 60, ideal: 60 },
         displaySurface: 'monitor',
       },
       audio: true
@@ -371,7 +434,7 @@ export class MeshManager {
         }
       });
 
-      setSenderMaxBitrate(pc, preset.maxBitrate);
+      await applySenderQualitySettings(pc, videoTrack, presetKey, hintKey);
     }
 
     return stream;
@@ -408,6 +471,7 @@ export class MeshManager {
 
   /**
    * Thay đổi Preset chất lượng trực tiếp trong lúc đang stream
+   * Áp dụng scaleResolutionDownBy, bitrate, maxFramerate và maintain-resolution tức thì
    */
   async updateQualityPreset(presetKey) {
     this.currentPresetKey = presetKey;
@@ -416,17 +480,17 @@ export class MeshManager {
 
     if (this.localStream) {
       const videoTrack = this.localStream.getVideoTracks()[0];
-      if (videoTrack) {
+      if (videoTrack && typeof videoTrack.applyConstraints === 'function') {
         try {
-          await videoTrack.applyConstraints(preset.constraints);
-          console.info(`[WebRTC] Đã cập nhật constraints: ${preset.name}`);
+          const fps = preset.constraints?.frameRate?.ideal || 60;
+          await videoTrack.applyConstraints({ frameRate: { ideal: fps, max: fps } });
         } catch (err) {
-          console.warn('[WebRTC] Không thể áp dụng constraints:', err);
+          // Bỏ qua nếu browser không hỗ trợ đổi fps capture trực tiếp
         }
       }
 
       for (const [otherUid, peerEntry] of this.peers.entries()) {
-        await setSenderMaxBitrate(peerEntry.pc, preset.maxBitrate);
+        await applySenderQualitySettings(peerEntry.pc, videoTrack, presetKey, this.currentHintKey);
       }
     }
   }
@@ -434,7 +498,7 @@ export class MeshManager {
   /**
    * Thay đổi Content Hint trực tiếp
    */
-  updateContentHint(hintKey) {
+  async updateContentHint(hintKey) {
     this.currentHintKey = hintKey;
     const hint = CONTENT_HINTS[hintKey];
     if (!hint) return;
@@ -444,6 +508,10 @@ export class MeshManager {
       if (videoTrack) {
         videoTrack.contentHint = hint.hint;
         console.info(`[WebRTC] Đã chuyển contentHint sang: ${hint.hint}`);
+      }
+
+      for (const [otherUid, peerEntry] of this.peers.entries()) {
+        await applySenderQualitySettings(peerEntry.pc, videoTrack, this.currentPresetKey, hintKey);
       }
     }
   }

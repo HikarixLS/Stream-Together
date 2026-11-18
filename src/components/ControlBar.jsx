@@ -140,9 +140,14 @@ export default function ControlBar({
                         </div>
 
                         {peer.isSharing && (
-                          <span className="flex items-center gap-1 text-[10px] font-bold text-red-400 bg-red-500/10 px-1.5 py-0.5 rounded shrink-0">
+                          <span className="flex items-center gap-1 text-[10px] font-bold text-red-400 bg-red-500/10 border border-red-500/20 px-1.5 py-0.5 rounded shrink-0">
                             <Radio className="w-2.5 h-2.5 animate-pulse" />
-                            Live
+                            <span>Live</span>
+                            {peer.preset && QUALITY_PRESETS[peer.preset] && (
+                              <span className="font-mono text-[9px] text-indigo-300 ml-0.5">
+                                ({QUALITY_PRESETS[peer.preset].badge})
+                              </span>
+                            )}
                           </span>
                         )}
                       </div>

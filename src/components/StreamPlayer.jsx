@@ -23,6 +23,12 @@ export default function StreamPlayer({
   const [isVideoReady, setIsVideoReady] = useState(false);
   const [isAutoplayBlocked, setIsAutoplayBlocked] = useState(false);
   const [isTakingLong, setIsTakingLong] = useState(false);
+  const [streamStats, setStreamStats] = useState({
+    width: 0,
+    height: 0,
+    fps: 0,
+    resLabel: ''
+  });
 
   // Theo dõi thời gian kết nối luồng
   useEffect(() => {
@@ -37,6 +43,66 @@ export default function StreamPlayer({
     }, 10000);
     return () => clearTimeout(timer);
   }, [isVideoReady, isLocal]);
+
+  // Theo dõi độ phân giải và FPS thực tế của luồng video (Cả streamer và người xem)
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !stream) return;
+
+    let lastFrames = 0;
+    let lastTime = performance.now();
+
+    const updateStats = () => {
+      const w = video.videoWidth;
+      const h = video.videoHeight;
+      if (w === 0 || h === 0) return;
+
+      let fps = 0;
+      if (typeof video.getVideoPlaybackQuality === 'function') {
+        const quality = video.getVideoPlaybackQuality();
+        const currentFrames = quality.totalVideoFrames;
+        const now = performance.now();
+        const deltaSec = (now - lastTime) / 1000;
+        if (deltaSec >= 0.8 && lastFrames > 0) {
+          fps = Math.round((currentFrames - lastFrames) / deltaSec);
+        }
+        lastFrames = currentFrames;
+        lastTime = now;
+      }
+
+      // Fallback nếu fps đo được chưa tính xong hoặc trình duyệt không hỗ trợ getVideoPlaybackQuality
+      if (fps <= 0) {
+        const track = stream.getVideoTracks()[0];
+        if (track && typeof track.getSettings === 'function') {
+          const trackFps = track.getSettings().frameRate;
+          if (trackFps) fps = Math.round(trackFps);
+        }
+      }
+      if (fps <= 0) fps = 60; // Mặc định chuẩn màn hình
+
+      let label = `${h}p`;
+      if (h >= 2160) label = '4K';
+      else if (h >= 1440) label = '2K';
+      else if (h >= 1080) label = '1080p';
+      else if (h >= 720) label = '720p';
+
+      setStreamStats({
+        width: w,
+        height: h,
+        fps,
+        resLabel: `${label} (${w}×${h}) @ ${fps} FPS`
+      });
+    };
+
+    video.addEventListener('resize', updateStats);
+    const intervalId = setInterval(updateStats, 1000);
+    updateStats();
+
+    return () => {
+      video.removeEventListener('resize', updateStats);
+      clearInterval(intervalId);
+    };
+  }, [stream]);
 
   // Gắn MediaStream vào thẻ <video> và theo dõi trạng thái hiển thị khung hình
   useEffect(() => {
@@ -242,11 +308,24 @@ export default function StreamPlayer({
               Bạn
             </span>
           )}
-          {qualityLabel && (
+
+          {/* Hiển thị Độ phân giải & FPS thực tế của người stream */}
+          {streamStats.width > 0 ? (
+            <span
+              className="flex items-center gap-1.5 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 shadow-sm"
+              title={`Độ phân giải thực tế: ${streamStats.width}×${streamStats.height} - Tần số quét: ${streamStats.fps} FPS`}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+              <span>{streamStats.width}×{streamStats.height}</span>
+              <span className="text-indigo-400/60">@</span>
+              <span className="text-emerald-400">{streamStats.fps}fps</span>
+            </span>
+          ) : qualityLabel ? (
             <span className="text-[10px] text-slate-400 border-l border-slate-700 pl-2">
               {qualityLabel}
             </span>
-          )}
+          ) : null}
+
           {!isLocal && connectionState && (
             <span
               className={`text-[10px] font-medium border-l border-slate-700 pl-2 ${
@@ -292,65 +371,80 @@ export default function StreamPlayer({
       {/* Footer Overlay: Bộ chỉnh âm lượng 0% - 200% (Cho Viewer) hoặc Trạng thái phát (Cho Streamer) */}
       <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between opacity-0 group-hover:opacity-100 transition-opacity duration-200 z-10 pointer-events-auto">
         {!isLocal ? (
-          <div className="flex items-center gap-2.5 bg-slate-950/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-slate-800/80 shadow-2xl">
-            {/* Nút Mute / Unmute */}
-            <button
-              onClick={handleToggleMute}
-              className={`p-1 rounded-lg transition-colors ${
-                isMuted || volume === 0
-                  ? 'text-red-400 hover:bg-red-500/20'
-                  : 'text-indigo-400 hover:bg-indigo-500/20'
-              }`}
-              title={isMuted ? 'Bật âm thanh' : 'Tắt tiếng'}
-            >
-              {isMuted || volume === 0 ? (
-                <VolumeX className="w-4 h-4" />
-              ) : (
-                <Volume2 className="w-4 h-4" />
-              )}
-            </button>
-
-            {/* Thanh trượt âm lượng 0% - 200% (Web Audio GainNode) */}
-            <div className="flex items-center gap-2">
-              <input
-                type="range"
-                min="0"
-                max="200"
-                step="5"
-                value={isMuted ? 0 : volume}
-                onChange={handleVolumeChange}
-                className="w-24 h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
-                title={`Khuếch đại âm lượng: ${volume}%`}
-              />
-              <span
-                className={`text-xs font-mono font-bold w-12 text-right ${
-                  volume > 100
-                    ? 'text-emerald-400'
-                    : volume === 0 || isMuted
-                    ? 'text-slate-500'
-                    : 'text-slate-200'
+          <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2.5 bg-slate-950/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-slate-800/80 shadow-2xl">
+              {/* Nút Mute / Unmute */}
+              <button
+                onClick={handleToggleMute}
+                className={`p-1 rounded-lg transition-colors ${
+                  isMuted || volume === 0
+                    ? 'text-red-400 hover:bg-red-500/20'
+                    : 'text-indigo-400 hover:bg-indigo-500/20'
                 }`}
+                title={isMuted ? 'Bật âm thanh' : 'Tắt tiếng'}
               >
-                {isMuted ? '0%' : `${volume}%`}
-              </span>
+                {isMuted || volume === 0 ? (
+                  <VolumeX className="w-4 h-4" />
+                ) : (
+                  <Volume2 className="w-4 h-4" />
+                )}
+              </button>
+
+              {/* Thanh trượt âm lượng 0% - 200% (Web Audio GainNode) */}
+              <div className="flex items-center gap-2">
+                <input
+                  type="range"
+                  min="0"
+                  max="200"
+                  step="5"
+                  value={isMuted ? 0 : volume}
+                  onChange={handleVolumeChange}
+                  className="w-24 h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
+                  title={`Khuếch đại âm lượng: ${volume}%`}
+                />
+                <span
+                  className={`text-xs font-mono font-bold w-12 text-right ${
+                    volume > 100
+                      ? 'text-emerald-400'
+                      : volume === 0 || isMuted
+                      ? 'text-slate-500'
+                      : 'text-slate-200'
+                  }`}
+                >
+                  {isMuted ? '0%' : `${volume}%`}
+                </span>
+              </div>
+
+              {volume > 100 && (
+                <span className="text-[10px] font-bold bg-emerald-500/20 text-emerald-300 px-1.5 py-0.5 rounded">
+                  +Boost
+                </span>
+              )}
+
+              {!hasAudio && (
+                <span className="text-[10px] text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded">
+                  Không kèm tiếng
+                </span>
+              )}
             </div>
 
-            {volume > 100 && (
-              <span className="text-[10px] font-bold bg-emerald-500/20 text-emerald-300 px-1.5 py-0.5 rounded">
-                +Boost
-              </span>
-            )}
-
-            {!hasAudio && (
-              <span className="text-[10px] text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded">
-                Không kèm tiếng
-              </span>
+            {/* Độ phân giải & FPS cho người xem */}
+            {streamStats.width > 0 && (
+              <div className="hidden sm:flex items-center gap-1.5 bg-slate-950/90 backdrop-blur-md px-3 py-2 rounded-xl border border-slate-800/80 text-xs font-mono text-slate-300 shadow-2xl">
+                <Monitor className="w-3.5 h-3.5 text-indigo-400" />
+                <span className="font-semibold text-slate-200">{streamStats.width}×{streamStats.height}</span>
+                <span className="text-slate-500">•</span>
+                <span className="text-emerald-400 font-bold">{streamStats.fps} FPS</span>
+              </div>
             )}
           </div>
         ) : (
           <div className="flex items-center gap-2 bg-slate-950/90 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-800 text-xs text-slate-300">
             <Monitor className="w-3.5 h-3.5 text-indigo-400" />
-            <span>Màn hình đang phát trực tiếp</span>
+            <span>Đang phát:</span>
+            <span className="font-mono font-bold text-indigo-300">
+              {streamStats.width > 0 ? `${streamStats.width}×${streamStats.height} @ ${streamStats.fps} FPS` : (qualityLabel || '1080p 60fps')}
+            </span>
             {hasAudio && (
               <span className="text-emerald-400 text-[10px] font-medium bg-emerald-500/10 px-1.5 py-0.5 rounded">
                 Âm thanh hệ thống

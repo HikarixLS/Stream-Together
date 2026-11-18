@@ -3,6 +3,7 @@ import {
   getDatabase,
   ref,
   set,
+  update,
   get,
   remove,
   onValue,
@@ -87,14 +88,24 @@ export async function updateRoomPassword(roomId, uid, newPassword) {
 }
 
 /**
- * Cập nhật trạng thái đang chia sẻ màn hình của peer
+ * Cập nhật trạng thái đang chia sẻ màn hình của peer kèm thông tin độ phân giải & chế độ
  * @param {string} roomId
  * @param {string} uid
  * @param {boolean} isSharing
+ * @param {string} preset
+ * @param {string} hint
  */
-export async function updatePeerSharingStatus(roomId, uid, isSharing) {
-  const sharingRef = ref(db, `rooms/${roomId}/peers/${uid}/isSharing`);
-  await set(sharingRef, Boolean(isSharing));
+export async function updatePeerSharingStatus(roomId, uid, isSharing, preset = 'high', hint = 'detail') {
+  try {
+    const peerRef = ref(db, `rooms/${roomId}/peers/${uid}`);
+    await update(peerRef, {
+      isSharing: Boolean(isSharing),
+      preset: String(preset || 'high'),
+      hint: String(hint || 'detail')
+    });
+  } catch (err) {
+    console.warn('[Firebase] Lỗi cập nhật trạng thái sharing:', err);
+  }
 }
 
 /**

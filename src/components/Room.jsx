@@ -302,7 +302,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         const stream = await meshManagerRef.current.startScreenShare(currentPreset, currentHint);
         setLocalStream(stream);
         setIsScreenSharing(true);
-        await updatePeerSharingStatus(roomId, myUid, true);
+        await updatePeerSharingStatus(roomId, myUid, true, currentPreset, currentHint);
 
         const videoTrack = stream.getVideoTracks()[0];
         if (videoTrack) {
@@ -328,13 +328,19 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
     if (meshManagerRef.current) {
       await meshManagerRef.current.updateQualityPreset(presetKey);
     }
+    if (isScreenSharing) {
+      await updatePeerSharingStatus(roomId, myUid, true, presetKey, currentHint);
+    }
   };
 
   // Thay đổi Chế độ Game / Phim trực tiếp
-  const handleChangeHint = (hintKey) => {
+  const handleChangeHint = async (hintKey) => {
     setCurrentHint(hintKey);
     if (meshManagerRef.current) {
-      meshManagerRef.current.updateContentHint(hintKey);
+      await meshManagerRef.current.updateContentHint(hintKey);
+    }
+    if (isScreenSharing) {
+      await updatePeerSharingStatus(roomId, myUid, true, currentPreset, hintKey);
     }
   };
 
@@ -447,8 +453,12 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         isLocal: false,
         name: peerInfo.name || 'Người dùng',
         stream: stream,
-        qualityLabel: null,
-        contentHintLabel: null,
+        qualityLabel: peerInfo.preset && QUALITY_PRESETS[peerInfo.preset]
+          ? QUALITY_PRESETS[peerInfo.preset].badge
+          : '1080p 60fps',
+        contentHintLabel: peerInfo.hint && CONTENT_HINTS[peerInfo.hint]
+          ? CONTENT_HINTS[peerInfo.hint].label
+          : null,
         connectionState: connectionStates[peerUid] || 'connected',
       });
     }
