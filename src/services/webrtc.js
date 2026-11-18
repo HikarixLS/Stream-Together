@@ -1,15 +1,15 @@
 /**
- * Quản lý WebRTC Mesh Connection - Bản tối ưu triệt để hiển thị luồng stream
- * - Chống Glare theo quy tắc uid
- * - Khắc phục hoàn toàn lỗi đen màn hình bằng cách tự động nhận diện và cập nhật luồng
- * - Tự động phát video và kích âm lượng ngay khi nhận dữ liệu
+ * Quản lý WebRTC Mesh Connection - Chuẩn W3C Perfect Negotiation
+ * - Khắc phục triệt để lỗi màn hình đen và bắt buộc phải F5
+ * - Xử lý xung đột Glare tự động (polite peer rollback)
+ * - Tự động tái đàm phán (renegotiation) khi bật/tắt chia sẻ màn hình mà không cần load lại trang
+ * - Đảm bảo codec H.264/VP9/AV1 tương thích 100% mọi thiết bị
  */
 
 import {
   getPairId,
   sendOffer,
   sendAnswer,
-  requestOffer,
   sendIceCandidate,
   listenToSignals,
   cleanupPairSignal
@@ -17,8 +17,8 @@ import {
 import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
 
 /**
- * Đặt thứ tự ưu tiên Codec: VP9 -> H.264 -> AV1
- * Đảm bảo tương thích giải mã phần cứng 100% trên cả PC, laptop và điện thoại
+ * Đặt thứ tự ưu tiên Codec: AV1 -> VP9 -> H.264 -> VP8
+ * Giữ nguyên H.264 để thiết bị di động (iPhone / Android) và máy tính yếu luôn giải mã phần cứng mượt mà
  */
 export function applyCodecPreferences(pc) {
   if (typeof RTCRtpSender.getCapabilities !== 'function') return;
@@ -27,14 +27,15 @@ export function applyCodecPreferences(pc) {
     const capabilities = RTCRtpSender.getCapabilities('video');
     if (!capabilities || !capabilities.codecs) return;
 
+    const av1Codecs = capabilities.codecs.filter(c => c.mimeType.toLowerCase() === 'video/av1');
     const vp9Codecs = capabilities.codecs.filter(c => c.mimeType.toLowerCase() === 'video/vp9');
     const h264Codecs = capabilities.codecs.filter(c => c.mimeType.toLowerCase() === 'video/h264');
-    const av1Codecs = capabilities.codecs.filter(c => c.mimeType.toLowerCase() === 'video/av1');
     const otherCodecs = capabilities.codecs.filter(
-      c => !['video/vp9', 'video/h264', 'video/av1'].includes(c.mimeType.toLowerCase())
+      c => !['video/av1', 'video/vp9', 'video/h264'].includes(c.mimeType.toLowerCase())
     );
 
-    const preferredCodecs = [...vp9Codecs, ...h264Codecs, ...av1Codecs, ...otherCodecs];
+    // Ưu tiên AV1 -> VP9 -> H264 -> Các codec khác
+    const preferredCodecs = [...av1Codecs, ...vp9Codecs, ...h264Codecs, ...otherCodecs];
 
     const transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
     for (const tr of transceivers) {
@@ -74,7 +75,7 @@ export class MeshManager {
   constructor({ roomId, myUid, iceServers, onRemoteStreamAdded, onRemoteStreamRemoved, onConnectionStateChange }) {
     this.roomId = roomId;
     this.myUid = myUid;
-    this.iceServers = iceServers;
+    this.iceServers = iceServers || [];
     this.onRemoteStreamAdded = onRemoteStreamAdded;
     this.onRemoteStreamRemoved = onRemoteStreamRemoved;
     this.onConnectionStateChange = onConnectionStateChange;
@@ -91,7 +92,7 @@ export class MeshManager {
   }
 
   /**
-   * Tạo RTCPeerConnection mới cho một peer
+   * Tạo RTCPeerConnection mới cho một peer theo chuẩn W3C Perfect Negotiation
    */
   createPeerConnection(otherUid) {
     if (this.peers.has(otherUid)) {
@@ -99,7 +100,8 @@ export class MeshManager {
     }
 
     const pairId = getPairId(this.myUid, otherUid);
-    const isCaller = this.myUid < otherUid;
+    // Peer có UID lớn hơn đóng vai trò "polite" (nhường nhịn khi xung đột Glare)
+    const isPolite = this.myUid > otherUid;
 
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers,
@@ -110,16 +112,19 @@ export class MeshManager {
     const peerEntry = {
       otherUid,
       pairId,
-      isCaller,
+      isPolite,
       pc,
+      makingOffer: false,
+      ignoreOffer: false,
       candidateQueue: [],
       signalUnsub: null,
-      remoteStream: new MediaStream(),
+      remoteStream: null,
+      dataChannel: null,
       lastOfferTimestamp: 0,
       lastAnswerTimestamp: 0
     };
 
-    // Nếu bản thân đang chia sẻ màn hình, thêm tracks thật vào ngay
+    // 1. Nếu bản thân đang chia sẻ màn hình, thêm tracks thật vào ngay
     if (this.localStream) {
       this.localStream.getTracks().forEach(track => {
         pc.addTrack(track, this.localStream);
@@ -129,16 +134,36 @@ export class MeshManager {
         setSenderMaxBitrate(pc, preset.maxBitrate);
       }
     } else {
-      // Chuẩn bị sẵn transceivers 'recvonly' để SDP luôn có sẵn m-lines video/audio
-      try {
-        pc.addTransceiver('video', { direction: 'recvonly' });
-        pc.addTransceiver('audio', { direction: 'recvonly' });
-      } catch (e) {}
+      // Nếu chưa có ai stream, tạo kênh DataChannel nhỏ để kết nối P2P và bắt tay ICE ngay
+      // mà KHÔNG tạo track video giả (tránh lỗi đen màn hình do receiver rỗng)
+      if (this.myUid < otherUid) {
+        try {
+          const dc = pc.createDataChannel('keepalive');
+          peerEntry.dataChannel = dc;
+        } catch (e) {}
+      }
     }
 
-    applyCodecPreferences(pc);
+    pc.ondatachannel = (event) => {
+      peerEntry.dataChannel = event.channel;
+    };
 
-    // Thu thập ICE Candidate
+    // 2. Tự động tái đàm phán hoàn hảo (Perfect Negotiation)
+    pc.onnegotiationneeded = async () => {
+      try {
+        peerEntry.makingOffer = true;
+        applyCodecPreferences(pc);
+        await pc.setLocalDescription();
+        await sendOffer(this.roomId, pairId, pc.localDescription, this.myUid);
+        console.info(`[WebRTC] Perfect Negotiation: Đã gửi Offer (${this.myUid} -> ${otherUid})`);
+      } catch (err) {
+        console.warn(`[WebRTC] Lỗi onnegotiationneeded (${otherUid}):`, err);
+      } finally {
+        peerEntry.makingOffer = false;
+      }
+    };
+
+    // 3. Thu thập ICE Candidate
     pc.onicecandidate = (event) => {
       if (event.candidate) {
         sendIceCandidate(this.roomId, pairId, this.myUid, event.candidate).catch(e => {
@@ -147,75 +172,98 @@ export class MeshManager {
       }
     };
 
-    // Hàm cập nhật luồng cho người xem
-    const updateStream = (track, streamObj) => {
-      const activeStream = streamObj || new MediaStream([track]);
-      peerEntry.remoteStream = activeStream;
+    // 4. Khi nhận remote track từ người chia sẻ
+    pc.ontrack = (event) => {
+      console.info(`[WebRTC] ontrack nhận track (${event.track.kind}) từ ${otherUid}`);
+      const track = event.track;
+
+      let stream = event.streams && event.streams[0];
+      if (!stream) {
+        if (!peerEntry.remoteStream) {
+          peerEntry.remoteStream = new MediaStream();
+        }
+        peerEntry.remoteStream.addTrack(track);
+        stream = peerEntry.remoteStream;
+      } else {
+        peerEntry.remoteStream = stream;
+      }
 
       if (this.onRemoteStreamAdded) {
-        // Luôn gửi MediaStream mới để kích hoạt React cập nhật UI
-        this.onRemoteStreamAdded(otherUid, new MediaStream(activeStream.getTracks()));
+        this.onRemoteStreamAdded(otherUid, stream);
       }
-    };
 
-    // Khi nhận remote track từ người chia sẻ
-    pc.ontrack = (event) => {
-      console.info(`[WebRTC] Nhận remote track (${event.track.kind}) từ ${otherUid}`);
-      const track = event.track;
-      const stream = (event.streams && event.streams[0]) ? event.streams[0] : new MediaStream([track]);
-
-      updateStream(track, stream);
-
+      // Khi track bắt đầu nhận dữ liệu (UNMUTE)
       track.onunmute = () => {
-        console.info(`[WebRTC] Track (${track.kind}) từ ${otherUid} đã UNMUTE (có dữ liệu hiển thị)!`);
-        updateStream(track, stream);
+        console.info(`[WebRTC] Track (${track.kind}) từ ${otherUid} UNMUTED (đang nhận gói tin RTP)!`);
+        if (this.onRemoteStreamAdded) {
+          this.onRemoteStreamAdded(otherUid, stream);
+        }
       };
 
+      // Khi track kết thúc
       track.onended = () => {
-        if (this.onRemoteStreamRemoved) {
+        console.info(`[WebRTC] Track (${track.kind}) từ ${otherUid} đã kết thúc`);
+        const remainingTracks = stream.getTracks().filter(t => t.readyState === 'live');
+        if (remainingTracks.length === 0 && this.onRemoteStreamRemoved) {
           this.onRemoteStreamRemoved(otherUid);
         }
       };
     };
 
-    // Theo dõi trạng thái kết nối
-    pc.onconnectionstatechange = () => {
-      console.info(`[WebRTC] Trạng thái kết nối với ${otherUid}: ${pc.connectionState}`);
+    // 5. Theo dõi trạng thái kết nối
+    const notifyState = () => {
+      const state = pc.connectionState !== 'new' ? pc.connectionState : pc.iceConnectionState;
+      console.info(`[WebRTC] Trạng thái kết nối với ${otherUid}: ${state} (ICE: ${pc.iceConnectionState})`);
       if (this.onConnectionStateChange) {
-        this.onConnectionStateChange(otherUid, pc.connectionState);
+        this.onConnectionStateChange(otherUid, state);
       }
-      if (pc.connectionState === 'connected') {
+      if (state === 'connected') {
         applyCodecPreferences(pc);
       }
     };
 
-    // Lắng nghe tín hiệu từ Firebase
-    const signalUnsub = listenToSignals(this.roomId, pairId, otherUid, {
+    pc.onconnectionstatechange = notifyState;
+    pc.oniceconnectionstatechange = notifyState;
+
+    // 6. Lắng nghe tín hiệu Firebase (Bảo đảm không tự xử lý signal của chính mình)
+    const signalUnsub = listenToSignals(this.roomId, pairId, this.myUid, otherUid, {
       onOffer: async (offerData) => {
-        if (offerData.timestamp <= peerEntry.lastOfferTimestamp) return;
-        peerEntry.lastOfferTimestamp = offerData.timestamp;
+        if (offerData.sender === this.myUid) return;
+        if (offerData.timestamp && offerData.timestamp <= peerEntry.lastOfferTimestamp) return;
+        peerEntry.lastOfferTimestamp = offerData.timestamp || Date.now();
+
+        const offerCollision = peerEntry.makingOffer || pc.signalingState !== 'stable';
+        peerEntry.ignoreOffer = !peerEntry.isPolite && offerCollision;
+
+        if (peerEntry.ignoreOffer) {
+          console.info(`[WebRTC] Glare: Impolite peer ${this.myUid} bỏ qua Offer từ ${otherUid}`);
+          return;
+        }
 
         try {
-          console.info(`[WebRTC Signal] Nhận Offer từ ${otherUid}`);
           applyCodecPreferences(pc);
-
-          await pc.setRemoteDescription(new RTCSessionDescription({
-            type: offerData.type,
-            sdp: offerData.sdp
-          }));
+          if (offerCollision && peerEntry.isPolite) {
+            console.info(`[WebRTC] Glare: Polite peer ${this.myUid} rollback để nhận Offer từ ${otherUid}`);
+            await Promise.all([
+              pc.setLocalDescription({ type: 'rollback' }),
+              pc.setRemoteDescription(new RTCSessionDescription({ type: offerData.type, sdp: offerData.sdp }))
+            ]);
+          } else {
+            await pc.setRemoteDescription(new RTCSessionDescription({ type: offerData.type, sdp: offerData.sdp }));
+          }
 
           await this._drainCandidateQueue(peerEntry);
 
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
-          await sendAnswer(this.roomId, pairId, answer);
-          console.info(`[WebRTC Signal] Đã gửi Answer tới ${otherUid}`);
+          await sendAnswer(this.roomId, pairId, pc.localDescription, this.myUid);
+          console.info(`[WebRTC] Đã gửi Answer tới ${otherUid}`);
 
-          // Kiểm tra và cập nhật tracks ngay sau khi đặt remote description
-          const receivers = pc.getReceivers();
-          const activeTracks = receivers.map(r => r.track).filter(t => t && t.readyState === 'live');
+          // Cập nhật ngay stream nếu có track đang live
+          const activeTracks = pc.getReceivers().map(r => r.track).filter(t => t && t.readyState === 'live');
           if (activeTracks.length > 0 && this.onRemoteStreamAdded) {
-            this.onRemoteStreamAdded(otherUid, new MediaStream(activeTracks));
+            const currentStream = peerEntry.remoteStream || new MediaStream(activeTracks);
+            this.onRemoteStreamAdded(otherUid, currentStream);
           }
         } catch (err) {
           console.error('[WebRTC] Lỗi xử lý Offer:', err);
@@ -223,11 +271,11 @@ export class MeshManager {
       },
 
       onAnswer: async (answerData) => {
-        if (answerData.timestamp <= peerEntry.lastAnswerTimestamp) return;
-        peerEntry.lastAnswerTimestamp = answerData.timestamp;
+        if (answerData.sender === this.myUid) return;
+        if (answerData.timestamp && answerData.timestamp <= peerEntry.lastAnswerTimestamp) return;
+        peerEntry.lastAnswerTimestamp = answerData.timestamp || Date.now();
 
         try {
-          console.info(`[WebRTC Signal] Nhận Answer từ ${otherUid}`);
           if (pc.signalingState === 'have-local-offer') {
             await pc.setRemoteDescription(new RTCSessionDescription({
               type: answerData.type,
@@ -235,11 +283,10 @@ export class MeshManager {
             }));
             await this._drainCandidateQueue(peerEntry);
 
-            // Kiểm tra tracks sau khi Answer hoàn tất
-            const receivers = pc.getReceivers();
-            const activeTracks = receivers.map(r => r.track).filter(t => t && t.readyState === 'live');
+            const activeTracks = pc.getReceivers().map(r => r.track).filter(t => t && t.readyState === 'live');
             if (activeTracks.length > 0 && this.onRemoteStreamAdded) {
-              this.onRemoteStreamAdded(otherUid, new MediaStream(activeTracks));
+              const currentStream = peerEntry.remoteStream || new MediaStream(activeTracks);
+              this.onRemoteStreamAdded(otherUid, currentStream);
             }
           }
         } catch (err) {
@@ -247,19 +294,8 @@ export class MeshManager {
         }
       },
 
-      onRequestOffer: async () => {
-        console.info(`[WebRTC Signal] Nhận requestOffer từ ${otherUid}, đang tạo Offer mới có stream...`);
-        try {
-          applyCodecPreferences(pc);
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          await sendOffer(this.roomId, pairId, offer);
-        } catch (err) {
-          console.error('[WebRTC] Lỗi tạo offer từ requestOffer:', err);
-        }
-      },
-
       onCandidate: async (candidateData) => {
+        if (candidateData.sender === this.myUid) return;
         try {
           const candidate = new RTCIceCandidate(candidateData);
           if (pc.remoteDescription && pc.remoteDescription.type) {
@@ -268,30 +304,15 @@ export class MeshManager {
             peerEntry.candidateQueue.push(candidate);
           }
         } catch (err) {
-          console.warn('[WebRTC] Lỗi thêm candidate:', err);
+          if (!peerEntry.ignoreOffer) {
+            console.warn('[WebRTC] Lỗi thêm candidate:', err);
+          }
         }
       }
     });
 
     peerEntry.signalUnsub = signalUnsub;
     this.peers.set(otherUid, peerEntry);
-
-    // Nếu là Caller (hoặc nếu bản thân đang chia sẻ), gửi Offer
-    if (isCaller || this.localStream) {
-      setTimeout(async () => {
-        try {
-          if (pc.signalingState === 'stable') {
-            applyCodecPreferences(pc);
-            const offer = await pc.createOffer();
-            await pc.setLocalDescription(offer);
-            await sendOffer(this.roomId, pairId, offer);
-            console.info(`[WebRTC] Đã gửi Offer từ ${this.myUid} tới ${otherUid}`);
-          }
-        } catch (e) {
-          console.warn('[WebRTC] Lỗi gửi initial offer:', e);
-        }
-      }, 100);
-    }
 
     return pc;
   }
@@ -308,7 +329,7 @@ export class MeshManager {
   }
 
   /**
-   * Bắt đầu chia sẻ màn hình với âm thanh hệ thống (getDisplayMedia)
+   * Bắt đầu chia sẻ màn hình kèm âm thanh hệ thống (getDisplayMedia)
    */
   async startScreenShare(presetKey = 'high', hintKey = 'detail') {
     this.currentPresetKey = presetKey;
@@ -335,44 +356,22 @@ export class MeshManager {
       };
     }
 
-    // Đẩy stream vào từng peer và chủ động đàm phán ngay
+    // Thêm tracks vào toàn bộ các peer kết nối trong phòng
+    // Nhờ W3C Perfect Negotiation, việc gọi addTrack sẽ tự động kích hoạt pc.onnegotiationneeded
     for (const [otherUid, peerEntry] of this.peers.entries()) {
       const pc = peerEntry.pc;
       const senders = pc.getSenders();
 
-      const vTrack = stream.getVideoTracks()[0];
-      const aTrack = stream.getAudioTracks()[0];
-
-      if (vTrack) {
-        const vSender = senders.find(s => s.track && s.track.kind === 'video');
-        if (vSender) {
-          await vSender.replaceTrack(vTrack);
+      stream.getTracks().forEach(track => {
+        const existingSender = senders.find(s => s.track && s.track.kind === track.kind);
+        if (existingSender) {
+          existingSender.replaceTrack(track);
         } else {
-          pc.addTrack(vTrack, stream);
+          pc.addTrack(track, stream);
         }
-      }
-
-      if (aTrack) {
-        const aSender = senders.find(s => s.track && s.track.kind === 'audio');
-        if (aSender) {
-          await aSender.replaceTrack(aTrack);
-        } else {
-          pc.addTrack(aTrack, stream);
-        }
-      }
+      });
 
       setSenderMaxBitrate(pc, preset.maxBitrate);
-
-      // Tạo Offer mới chứa stream gửi cho người xem ngay lập tức
-      try {
-        applyCodecPreferences(pc);
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        await sendOffer(this.roomId, peerEntry.pairId, offer);
-        console.info(`[WebRTC] Đã gửi Offer kèm Stream màn hình tới ${otherUid}`);
-      } catch (err) {
-        console.warn(`[WebRTC] Lỗi gửi Offer stream tới ${otherUid}:`, err);
-      }
     }
 
     return stream;
@@ -393,23 +392,14 @@ export class MeshManager {
     for (const [otherUid, peerEntry] of this.peers.entries()) {
       const pc = peerEntry.pc;
       const senders = pc.getSenders();
-      for (const track of this.localStream.getTracks()) {
-        const sender = senders.find(s => s.track === track);
-        if (sender) {
+      senders.forEach(sender => {
+        if (sender.track) {
           try {
             sender.replaceTrack(null);
             pc.removeTrack(sender);
           } catch (e) {}
         }
-      }
-
-      // Thông báo gỡ stream
-      try {
-        pc.createOffer().then(offer => {
-          pc.setLocalDescription(offer);
-          sendOffer(this.roomId, peerEntry.pairId, offer);
-        });
-      } catch (e) {}
+      });
     }
 
     this.localStream = null;

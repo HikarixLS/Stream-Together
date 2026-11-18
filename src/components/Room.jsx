@@ -23,8 +23,14 @@ export default function Room({ roomId, userName, onLeave }) {
     [myUid]: { uid: myUid, name: userName, isSharing: false, joinedAt: Date.now() }
   }));
   const [remoteStreams, setRemoteStreams] = useState({}); // uid -> MediaStream
+  const [connectionStates, setConnectionStates] = useState({}); // uid -> string
   const [localStream, setLocalStream] = useState(null);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
+  const isScreenSharingRef = useRef(false);
+
+  useEffect(() => {
+    isScreenSharingRef.current = isScreenSharing;
+  }, [isScreenSharing]);
 
   // Spotlight ID (hoặc null nếu ở chế độ Grid)
   const [spotlightId, setSpotlightId] = useState(null);
@@ -79,6 +85,10 @@ export default function Room({ roomId, userName, onLeave }) {
         },
         onConnectionStateChange: (otherUid, state) => {
           console.info(`[Room] Peer ${otherUid} state: ${state}`);
+          setConnectionStates(prev => ({
+            ...prev,
+            [otherUid]: state
+          }));
         }
       });
 
@@ -108,7 +118,7 @@ export default function Room({ roomId, userName, onLeave }) {
         (allPeers) => {
           setPeers(prev => ({
             ...prev,
-            [myUid]: { uid: myUid, name: userName, isSharing: isScreenSharing, joinedAt: Date.now() },
+            [myUid]: { uid: myUid, name: userName, isSharing: isScreenSharingRef.current, joinedAt: Date.now() },
             ...(allPeers || {})
           }));
         }
@@ -233,6 +243,7 @@ export default function Room({ roomId, userName, onLeave }) {
         stream: stream,
         qualityLabel: null,
         contentHintLabel: null,
+        connectionState: connectionStates[peerUid] || 'connected',
       });
     }
   }
@@ -288,7 +299,7 @@ export default function Room({ roomId, userName, onLeave }) {
             {/* Trung tâm Spotlight */}
             <div className="flex-1 w-full min-h-0">
               <StreamPlayer
-                key={`${spotlightStream.id}_${spotlightStream.stream?.getVideoTracks()[0]?.id || 'novid'}`}
+                key={`${spotlightStream.id}_${spotlightStream.stream?.id}_${spotlightStream.stream?.getVideoTracks()[0]?.id || 'novid'}`}
                 id={spotlightStream.id}
                 stream={spotlightStream.stream}
                 name={spotlightStream.name}
@@ -297,6 +308,7 @@ export default function Room({ roomId, userName, onLeave }) {
                 onToggleSpotlight={() => handleToggleSpotlight(spotlightStream.id)}
                 qualityLabel={spotlightStream.qualityLabel}
                 contentHintLabel={spotlightStream.contentHintLabel}
+                connectionState={spotlightStream.connectionState}
               />
             </div>
 
@@ -306,7 +318,7 @@ export default function Room({ roomId, userName, onLeave }) {
                 {otherStreams.map(s => (
                   <div key={s.id} className="h-full aspect-video shrink-0">
                     <StreamPlayer
-                      key={`${s.id}_${s.stream?.getVideoTracks()[0]?.id || 'novid'}`}
+                      key={`${s.id}_${s.stream?.id}_${s.stream?.getVideoTracks()[0]?.id || 'novid'}`}
                       id={s.id}
                       stream={s.stream}
                       name={s.name}
@@ -315,6 +327,7 @@ export default function Room({ roomId, userName, onLeave }) {
                       onToggleSpotlight={() => handleToggleSpotlight(s.id)}
                       qualityLabel={s.qualityLabel}
                       contentHintLabel={s.contentHintLabel}
+                      connectionState={s.connectionState}
                     />
                   </div>
                 ))}
@@ -334,7 +347,7 @@ export default function Room({ roomId, userName, onLeave }) {
           >
             {activeStreams.map(s => (
               <StreamPlayer
-                key={`${s.id}_${s.stream?.getVideoTracks()[0]?.id || 'novid'}`}
+                key={`${s.id}_${s.stream?.id}_${s.stream?.getVideoTracks()[0]?.id || 'novid'}`}
                 id={s.id}
                 stream={s.stream}
                 name={s.name}
@@ -343,6 +356,7 @@ export default function Room({ roomId, userName, onLeave }) {
                 onToggleSpotlight={() => handleToggleSpotlight(s.id)}
                 qualityLabel={s.qualityLabel}
                 contentHintLabel={s.contentHintLabel}
+                connectionState={s.connectionState}
               />
             ))}
           </div>

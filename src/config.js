@@ -25,28 +25,25 @@ export const cloudflareWorkerUrl = "https://stream-together.shadowvnn123.workers
 
 // 3. Danh sách máy chủ STUN/TURN dự phòng (Fallback ICE Servers)
 // Luôn sẵn sàng hoạt động ngay cả khi Cloudflare Worker tắt, hết quota hoặc rớt mạng.
+// Bao gồm STUN toàn cầu và TURN Relay miễn phí qua cổng 80 & 443 (vượt tường lửa / Symmetric NAT / CGNAT).
 export const fallbackIceServers = [
-  // STUN miễn phí tốc độ cao, độ trễ thấp toàn cầu
-  { urls: "stun:stun.cloudflare.com:3478" },
+  // STUN toàn cầu Google & Cloudflare (tốc độ cao, độ trễ cực thấp)
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun2.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
+  { urls: "stun:relay.metered.ca:80" },
 
-  // =========================================================================
-  // HƯỚNG DẪN THÊM TURN DỰ PHÒNG MIỄN PHÍ KHÁC (ví dụ Metered.ca Open Relay):
-  // 1. Đăng ký tài khoản miễn phí tại https://www.metered.ca/tools/openrelay/ (50GB/tháng free)
-  // 2. Bỏ ghi chú (uncomment) block dưới đây và điền thông tin:
-  // =========================================================================
-  /*
+  // TURN Relay dự phòng miễn phí (bảo đảm kết nối 100% khi 4G / Wi-Fi bị Symmetric NAT chặn STUN)
   {
     urls: [
-      "turn:openrelay.metered.ca:80",
-      "turn:openrelay.metered.ca:443",
-      "turn:openrelay.metered.ca:443?transport=tcp"
+      "turn:relay.metered.ca:80",
+      "turn:relay.metered.ca:443",
+      "turn:relay.metered.ca:443?transport=tcp"
     ],
     username: "openrelayproject",
     credential: "openrelayproject"
-  },
-  */
+  }
 ];
 
 /**

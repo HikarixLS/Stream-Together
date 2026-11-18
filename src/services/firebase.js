@@ -115,11 +115,12 @@ export function getPairId(uidA, uidB) {
 /**
  * Gửi SDP Offer
  */
-export async function sendOffer(roomId, pairId, offer) {
+export async function sendOffer(roomId, pairId, offer, senderUid) {
   const offerRef = ref(db, `rooms/${roomId}/signals/${pairId}/offer`);
   await set(offerRef, {
     sdp: offer.sdp,
     type: offer.type,
+    sender: senderUid || '',
     timestamp: Date.now()
   });
 }
@@ -127,11 +128,12 @@ export async function sendOffer(roomId, pairId, offer) {
 /**
  * Gửi SDP Answer
  */
-export async function sendAnswer(roomId, pairId, answer) {
+export async function sendAnswer(roomId, pairId, answer, senderUid) {
   const answerRef = ref(db, `rooms/${roomId}/signals/${pairId}/answer`);
   await set(answerRef, {
     sdp: answer.sdp,
     type: answer.type,
+    sender: senderUid || '',
     timestamp: Date.now()
   });
 }
@@ -152,13 +154,34 @@ export async function requestOffer(roomId, pairId, fromUid) {
  */
 export async function sendIceCandidate(roomId, pairId, myUid, candidate) {
   const candidateRef = push(ref(db, `rooms/${roomId}/signals/${pairId}/candidates/${myUid}`));
-  await set(candidateRef, candidate.toJSON());
+  const data = typeof candidate.toJSON === 'function' ? candidate.toJSON() : candidate;
+  await set(candidateRef, {
+    ...data,
+    sender: myUid,
+    timestamp: Date.now()
+  });
 }
 
 /**
  * Lắng nghe tín hiệu từ pairId
+ * Lọc chính xác tin nhắn của chính mình để tránh xung đột Glare / tự xử lý tin nhắn của mình
  */
-export function listenToSignals(roomId, pairId, remoteUid, callbacks) {
+export function listenToSignals(roomId, pairId, myUidOrRemoteUid, remoteUidOrCallback, maybeCallbacks) {
+  let myUid = '';
+  let remoteUid = '';
+  let callbacks = {};
+
+  if (typeof remoteUidOrCallback === 'object') {
+    // Gọi theo dạng cũ: (roomId, pairId, remoteUid, callbacks)
+    remoteUid = myUidOrRemoteUid;
+    callbacks = remoteUidOrCallback;
+  } else {
+    // Gọi theo dạng mới: (roomId, pairId, myUid, remoteUid, callbacks)
+    myUid = myUidOrRemoteUid;
+    remoteUid = remoteUidOrCallback;
+    callbacks = maybeCallbacks || {};
+  }
+
   const offerRef = ref(db, `rooms/${roomId}/signals/${pairId}/offer`);
   const answerRef = ref(db, `rooms/${roomId}/signals/${pairId}/answer`);
   const requestOfferRef = ref(db, `rooms/${roomId}/signals/${pairId}/requestOffer`);
@@ -167,6 +190,8 @@ export function listenToSignals(roomId, pairId, remoteUid, callbacks) {
   const unsubOffer = onValue(offerRef, (snapshot) => {
     const val = snapshot.val();
     if (val && callbacks.onOffer) {
+      // Bỏ qua nếu là Offer do chính bản thân gửi đi
+      if (myUid && val.sender === myUid) return;
       callbacks.onOffer(val);
     }
   });
@@ -174,6 +199,8 @@ export function listenToSignals(roomId, pairId, remoteUid, callbacks) {
   const unsubAnswer = onValue(answerRef, (snapshot) => {
     const val = snapshot.val();
     if (val && callbacks.onAnswer) {
+      // Bỏ qua nếu là Answer do chính bản thân gửi đi
+      if (myUid && val.sender === myUid) return;
       callbacks.onAnswer(val);
     }
   });
@@ -188,6 +215,7 @@ export function listenToSignals(roomId, pairId, remoteUid, callbacks) {
   const unsubCandidates = onChildAdded(remoteCandidatesRef, (snapshot) => {
     const candidateData = snapshot.val();
     if (candidateData && callbacks.onCandidate) {
+      if (myUid && candidateData.sender === myUid) return;
       callbacks.onCandidate(candidateData);
     }
   });

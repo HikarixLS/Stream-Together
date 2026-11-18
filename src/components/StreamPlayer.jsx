@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Volume2, VolumeX, Maximize, Minimize, Star, Monitor } from 'lucide-react';
+import { Volume2, VolumeX, Maximize, Minimize, Star, Monitor, Play, Loader2, Wifi, AlertTriangle } from 'lucide-react';
 import { audioController } from '../services/audio';
 
 export default function StreamPlayer({
@@ -11,6 +11,7 @@ export default function StreamPlayer({
   onToggleSpotlight,
   qualityLabel,
   contentHintLabel,
+  connectionState = 'connected'
 }) {
   const videoRef = useRef(null);
   const containerRef = useRef(null);
@@ -19,39 +20,73 @@ export default function StreamPlayer({
   const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [hasAudio, setHasAudio] = useState(false);
+  const [isVideoReady, setIsVideoReady] = useState(false);
+  const [isAutoplayBlocked, setIsAutoplayBlocked] = useState(false);
 
-  // Gắn MediaStream vào thẻ <video>
+  // Gắn MediaStream vào thẻ <video> và theo dõi trạng thái hiển thị khung hình
   useEffect(() => {
-    if (videoRef.current && stream) {
-      videoRef.current.srcObject = stream;
-      
-      const tryPlay = () => {
-        if (videoRef.current) {
-          videoRef.current.play().catch(() => {});
-        }
-      };
-
-      tryPlay();
-
-      stream.getVideoTracks().forEach(track => {
-        track.onunmute = tryPlay;
-      });
-
-      const audioTracks = stream.getAudioTracks();
-      setHasAudio(audioTracks.length > 0);
-
-      // Nếu là remote stream và có audio, khởi tạo Web Audio GainNode
-      if (!isLocal && audioTracks.length > 0) {
-        audioController.attachStream(id, stream, volume / 100);
-      }
+    const video = videoRef.current;
+    if (!video || !stream) {
+      setIsVideoReady(false);
+      return;
     }
 
+    video.srcObject = stream;
+
+    const checkVideoReady = () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0 && !video.paused) {
+        setIsVideoReady(true);
+        setIsAutoplayBlocked(false);
+      }
+    };
+
+    const tryPlay = async () => {
+      try {
+        await video.play();
+        checkVideoReady();
+      } catch (err) {
+        if (err.name === 'NotAllowedError') {
+          setIsAutoplayBlocked(true);
+        }
+      }
+    };
+
+    tryPlay();
+
+    // Lắng nghe khi track video bắt đầu có dữ liệu giải mã
+    stream.getVideoTracks().forEach(track => {
+      track.onunmute = () => {
+        tryPlay();
+      };
+    });
+
+    const audioTracks = stream.getAudioTracks();
+    setHasAudio(audioTracks.length > 0);
+
+    // Nếu là remote stream và có audio, khởi tạo Web Audio GainNode
+    if (!isLocal && audioTracks.length > 0) {
+      audioController.attachStream(id, stream, volume / 100);
+    }
+
+    const intervalId = setInterval(checkVideoReady, 500);
+
     return () => {
+      clearInterval(intervalId);
       if (!isLocal) {
         audioController.detachStream(id);
       }
     };
   }, [stream, isLocal, id]);
+
+  const handleManualPlay = () => {
+    audioController.getAudioContext();
+    if (videoRef.current) {
+      videoRef.current.play().then(() => {
+        setIsAutoplayBlocked(false);
+        setIsVideoReady(true);
+      }).catch(e => console.warn('Manual play error:', e));
+    }
+  };
 
   // Cập nhật âm lượng Web Audio khi kéo thanh trượt (0% - 200%)
   const handleVolumeChange = (e) => {
@@ -101,13 +136,8 @@ export default function StreamPlayer({
   return (
     <div
       ref={containerRef}
-      onClick={() => {
-        audioController.getAudioContext();
-        if (videoRef.current && videoRef.current.paused) {
-          videoRef.current.play().catch(() => {});
-        }
-      }}
-      className={`relative group bg-slate-900/90 rounded-2xl overflow-hidden border transition-all duration-300 shadow-2xl flex flex-col justify-center items-center ${
+      onClick={handleManualPlay}
+      className={`relative group bg-slate-950 rounded-2xl overflow-hidden border transition-all duration-300 shadow-2xl flex flex-col justify-center items-center ${
         isSpotlight
           ? 'w-full h-full border-indigo-500/50 ring-2 ring-indigo-500/30'
           : 'w-full h-full min-h-[260px] border-slate-800 hover:border-slate-700'
@@ -119,18 +149,57 @@ export default function StreamPlayer({
         autoPlay
         playsInline
         muted
-        onLoadedMetadata={(e) => {
-          e.target.play().catch(() => {});
+        onLoadedMetadata={() => {
+          if (videoRef.current) {
+            videoRef.current.play().catch(() => {});
+            if (videoRef.current.videoWidth > 0) setIsVideoReady(true);
+          }
         }}
-        onCanPlay={(e) => {
-          e.target.play().catch(() => {});
+        onCanPlay={() => {
+          if (videoRef.current) {
+            videoRef.current.play().catch(() => {});
+            if (videoRef.current.videoWidth > 0) setIsVideoReady(true);
+          }
         }}
+        onPlaying={() => setIsVideoReady(true)}
         className="w-full h-full object-contain bg-black"
       />
 
+      {/* Loading Overlay: Hiển thị khi stream chưa nhận được frame hình đầu tiên (tránh đen kịt gây hoang mang) */}
+      {!isLocal && !isVideoReady && !isAutoplayBlocked && (
+        <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center gap-3 p-4 z-20 pointer-events-none">
+          <div className="w-12 h-12 rounded-2xl bg-indigo-600/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400">
+            <Loader2 className="w-6 h-6 animate-spin" />
+          </div>
+          <div className="text-center">
+            <p className="text-xs font-semibold text-slate-200">
+              Đang kết nối luồng hình ảnh của {name}...
+            </p>
+            <p className="text-[11px] text-slate-400 mt-1">
+              Đang tối ưu độ phân giải và đồng bộ âm thanh
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Nút bấm Phát thủ công nếu trình duyệt chặn Autoplay */}
+      {isAutoplayBlocked && (
+        <div className="absolute inset-0 bg-slate-950/90 backdrop-blur-md flex flex-col items-center justify-center gap-3 p-4 z-20">
+          <button
+            onClick={handleManualPlay}
+            className="w-16 h-16 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white flex items-center justify-center shadow-lg shadow-indigo-600/40 transition-transform active:scale-95 group"
+          >
+            <Play className="w-7 h-7 ml-1 fill-white" />
+          </button>
+          <p className="text-xs font-medium text-slate-300">
+            Chạm hoặc bấm vào đây để xem trực tiếp
+          </p>
+        </div>
+      )}
+
       {/* Header Overlay: Thông tin người phát & Huy hiệu Live */}
       <div className="absolute top-3 left-3 right-3 flex items-center justify-between pointer-events-none opacity-90 group-hover:opacity-100 transition-opacity z-10">
-        <div className="flex items-center gap-2 bg-slate-950/80 backdrop-blur-md px-3 py-1.5 rounded-full border border-slate-800 text-xs shadow-lg">
+        <div className="flex items-center gap-2 bg-slate-950/85 backdrop-blur-md px-3 py-1.5 rounded-full border border-slate-800 text-xs shadow-lg">
           <span className="relative flex h-2 w-2">
             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span>
             <span className="relative inline-flex rounded-full h-2 w-2 bg-red-500"></span>
@@ -148,10 +217,24 @@ export default function StreamPlayer({
               {qualityLabel}
             </span>
           )}
+          {!isLocal && connectionState && (
+            <span
+              className={`text-[10px] font-medium border-l border-slate-700 pl-2 ${
+                connectionState === 'connected'
+                  ? 'text-emerald-400'
+                  : connectionState === 'failed'
+                  ? 'text-red-400'
+                  : 'text-amber-400'
+              }`}
+              title={`Trạng thái mạng P2P: ${connectionState}`}
+            >
+              {connectionState === 'connected' ? 'P2P Live' : connectionState === 'failed' ? 'Mạng yếu / NAT' : 'Đang nối'}
+            </span>
+          )}
         </div>
 
         {/* Nút Spotlight & Fullscreen */}
-        <div className="flex items-center gap-1.5 pointer-events-auto bg-slate-950/80 backdrop-blur-md p-1 rounded-full border border-slate-800 shadow-lg">
+        <div className="flex items-center gap-1.5 pointer-events-auto bg-slate-950/85 backdrop-blur-md p-1 rounded-full border border-slate-800 shadow-lg">
           {onToggleSpotlight && (
             <button
               onClick={onToggleSpotlight}
@@ -206,7 +289,7 @@ export default function StreamPlayer({
                 step="5"
                 value={isMuted ? 0 : volume}
                 onChange={handleVolumeChange}
-                className="w-24 h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer"
+                className="w-24 h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
                 title={`Khuếch đại âm lượng: ${volume}%`}
               />
               <span
