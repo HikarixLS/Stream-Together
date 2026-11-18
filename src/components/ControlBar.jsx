@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Users,
   Share2,
@@ -10,7 +10,10 @@ import {
   Globe,
   Radio,
   Tv,
-  TvMinimalPlay
+  TvMinimalPlay,
+  Link as LinkIcon,
+  Hash,
+  ChevronDown
 } from 'lucide-react';
 import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
 
@@ -29,14 +32,46 @@ export default function ControlBar({
   iceServerMode = 'STUN / Backup TURN',
   isCloudflareTurn = false,
 }) {
-  const [copied, setCopied] = useState(false);
   const [showMembers, setShowMembers] = useState(false);
+  const [showInviteMenu, setShowInviteMenu] = useState(false);
+  const [copiedType, setCopiedType] = useState(null); // 'link' | 'code' | null
 
-  // Copy link phòng
+  const membersRef = useRef(null);
+  const inviteRef = useRef(null);
+
+  // Đóng popover khi bấm ra ngoài
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (membersRef.current && !membersRef.current.contains(e.target)) {
+        setShowMembers(false);
+      }
+      if (inviteRef.current && !inviteRef.current.contains(e.target)) {
+        setShowInviteMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  // 1. Sao chép liên kết phòng (URL đầy đủ)
   const handleCopyLink = () => {
-    navigator.clipboard.writeText(window.location.href);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2500);
+    const fullUrl = window.location.href;
+    navigator.clipboard.writeText(fullUrl);
+    setCopiedType('link');
+    setTimeout(() => {
+      setCopiedType(null);
+      setShowInviteMenu(false);
+    }, 1800);
+  };
+
+  // 2. Sao chép mã phòng (Room ID)
+  const handleCopyCode = () => {
+    navigator.clipboard.writeText(roomId);
+    setCopiedType('code');
+    setTimeout(() => {
+      setCopiedType(null);
+      setShowInviteMenu(false);
+    }, 1800);
   };
 
   const currentPresetObj = QUALITY_PRESETS[currentPreset] || QUALITY_PRESETS.high;
@@ -47,74 +82,138 @@ export default function ControlBar({
   return (
     <footer className="w-full bg-slate-950/90 backdrop-blur-xl border-t border-slate-800/80 px-4 py-3 z-30 shrink-0">
       <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
-        {/* Left: Danh sách thành viên */}
-        <div className="relative flex items-center gap-2">
-          <button
-            onClick={() => setShowMembers(!showMembers)}
-            className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-xs text-slate-200 transition-all active:scale-95"
-            title="Xem danh sách người trong phòng"
-          >
-            <Users className="w-4 h-4 text-indigo-400" />
-            <span className="font-semibold">{totalMembers} thành viên</span>
-          </button>
+        {/* Left: Danh sách thành viên & Mời bạn bè */}
+        <div className="flex items-center gap-2">
+          {/* Nút xem thành viên */}
+          <div className="relative" ref={membersRef}>
+            <button
+              onClick={() => setShowMembers(!showMembers)}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-xs text-slate-200 transition-all active:scale-95"
+              title="Xem danh sách người trong phòng"
+            >
+              <Users className="w-4 h-4 text-indigo-400" />
+              <span className="font-semibold">{totalMembers} thành viên</span>
+            </button>
 
-          {/* Popover danh sách thành viên */}
-          {showMembers && (
-            <div className="absolute bottom-12 left-0 w-64 bg-slate-900 border border-slate-800 rounded-xl shadow-2xl p-3 z-50">
-              <div className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2 px-1">
-                Người trong phòng ({totalMembers})
-              </div>
-              <div className="space-y-1.5 max-h-48 overflow-y-auto">
-                {Object.values(peers).map((peer) => {
-                  const isMe = peer.uid === myUid;
-                  return (
-                    <div
-                      key={peer.uid}
-                      className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-950/50 border border-slate-800/50 text-xs"
-                    >
-                      <div className="flex items-center gap-2 truncate">
-                        <div className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-                        <span className="text-slate-200 truncate font-medium">
-                          {peer.name || 'Người dùng'}
-                        </span>
-                        {isMe && (
-                          <span className="text-[10px] bg-indigo-500/20 text-indigo-300 px-1 rounded">
-                            Bạn
+            {/* Popover danh sách thành viên */}
+            {showMembers && (
+              <div className="absolute bottom-12 left-0 w-64 bg-slate-900/95 backdrop-blur-xl border border-slate-800 rounded-2xl shadow-2xl p-3 z-50">
+                <div className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2 px-1">
+                  Người trong phòng ({totalMembers})
+                </div>
+                <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                  {Object.values(peers).map((peer) => {
+                    const isMe = peer.uid === myUid;
+                    return (
+                      <div
+                        key={peer.uid}
+                        className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-950/50 border border-slate-800/50 text-xs"
+                      >
+                        <div className="flex items-center gap-2 truncate">
+                          <div className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                          <span className="text-slate-200 truncate font-medium">
+                            {peer.name || 'Người dùng'}
+                          </span>
+                          {isMe && (
+                            <span className="text-[10px] bg-indigo-500/20 text-indigo-300 px-1 rounded">
+                              Bạn
+                            </span>
+                          )}
+                        </div>
+
+                        {peer.isSharing && (
+                          <span className="flex items-center gap-1 text-[10px] font-bold text-red-400 bg-red-500/10 px-1.5 py-0.5 rounded shrink-0">
+                            <Radio className="w-2.5 h-2.5 animate-pulse" />
+                            Live
                           </span>
                         )}
                       </div>
-
-                      {peer.isSharing && (
-                        <span className="flex items-center gap-1 text-[10px] font-bold text-red-400 bg-red-500/10 px-1.5 py-0.5 rounded shrink-0">
-                          <Radio className="w-2.5 h-2.5 animate-pulse" />
-                          Live
-                        </span>
-                      )}
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          )}
-
-          {/* Copy link mời */}
-          <button
-            onClick={handleCopyLink}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-xs text-slate-300 hover:text-white transition-all active:scale-95"
-            title="Sao chép liên kết phòng để gửi cho bạn bè"
-          >
-            {copied ? (
-              <>
-                <Check className="w-3.5 h-3.5 text-emerald-400" />
-                <span className="text-emerald-400 font-medium">Đã sao chép!</span>
-              </>
-            ) : (
-              <>
-                <Copy className="w-3.5 h-3.5 text-slate-400" />
-                <span>Mời bạn bè</span>
-              </>
             )}
-          </button>
+          </div>
+
+          {/* Nút Mời bạn bè với 2 lựa chọn: Sao chép link hoặc Sao chép mã phòng */}
+          <div className="relative" ref={inviteRef}>
+            <button
+              onClick={() => setShowInviteMenu(!showInviteMenu)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-xs text-slate-300 hover:text-white transition-all active:scale-95"
+              title="Mời bạn bè tham gia phòng"
+            >
+              {copiedType ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="text-emerald-400 font-medium">
+                    {copiedType === 'link' ? 'Đã sao chép link!' : 'Đã sao chép mã!'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Share2 className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>Mời bạn bè</span>
+                  <ChevronDown className={`w-3 h-3 text-slate-400 transition-transform ${showInviteMenu ? 'rotate-180' : ''}`} />
+                </>
+              )}
+            </button>
+
+            {/* Menu 2 tùy chọn mời bạn bè */}
+            {showInviteMenu && (
+              <div className="absolute bottom-12 left-0 w-64 bg-slate-900/95 backdrop-blur-xl border border-slate-800 rounded-2xl shadow-2xl p-2 z-50 flex flex-col gap-1">
+                <div className="px-3 py-1.5 text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center justify-between border-b border-slate-800/80 mb-1">
+                  <span>Mời vào phòng</span>
+                  <span className="font-mono text-indigo-400 normal-case font-semibold">{roomId}</span>
+                </div>
+
+                {/* Tùy chọn 1: Sao chép liên kết (URL đầy đủ) */}
+                <button
+                  onClick={handleCopyLink}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-xl hover:bg-slate-800/80 transition-all text-left group active:scale-[0.98]"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-7 h-7 rounded-lg bg-indigo-600/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400 group-hover:scale-105 transition-transform">
+                      <LinkIcon className="w-3.5 h-3.5" />
+                    </div>
+                    <div>
+                      <div className="text-xs font-semibold text-slate-200">Sao chép liên kết</div>
+                      <div className="text-[10px] text-slate-400">Gửi link vào thẳng phòng</div>
+                    </div>
+                  </div>
+                  {copiedType === 'link' ? (
+                    <span className="flex items-center gap-1 text-[11px] font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-md">
+                      <Check className="w-3 h-3" /> Đã chép
+                    </span>
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 text-slate-500 group-hover:text-slate-300" />
+                  )}
+                </button>
+
+                {/* Tùy chọn 2: Sao chép mã phòng (Room ID) */}
+                <button
+                  onClick={handleCopyCode}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-xl hover:bg-slate-800/80 transition-all text-left group active:scale-[0.98]"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-7 h-7 rounded-lg bg-emerald-600/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 group-hover:scale-105 transition-transform">
+                      <Hash className="w-3.5 h-3.5" />
+                    </div>
+                    <div>
+                      <div className="text-xs font-semibold text-slate-200">Sao chép mã phòng</div>
+                      <div className="text-[10px] text-slate-400 font-mono truncate max-w-[120px]">{roomId}</div>
+                    </div>
+                  </div>
+                  {copiedType === 'code' ? (
+                    <span className="flex items-center gap-1 text-[11px] font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-md">
+                      <Check className="w-3 h-3" /> Đã chép
+                    </span>
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 text-slate-500 group-hover:text-slate-300" />
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Center: Nút Share Screen & Đổi nhanh chất lượng */}
