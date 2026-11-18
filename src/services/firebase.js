@@ -3,6 +3,7 @@ import {
   getDatabase,
   ref,
   set,
+  get,
   remove,
   onValue,
   onChildAdded,
@@ -20,16 +21,20 @@ export const db = getDatabase(app);
 
 /**
  * Đăng ký người dùng vào phòng và cài đặt dọn dẹp tự động khi disconnect
- * Giới hạn name tối đa 30 ký tự để khớp hoàn hảo với Firebase Security Rules
+ * Hỗ trợ quyền role: 'admin' | 'member' và roomPassword
  * @param {string} roomId
  * @param {string} uid
  * @param {string} name
+ * @param {string} role 'admin' | 'member'
+ * @param {string} roomPassword Mật khẩu phòng nếu có
  */
-export async function registerPeer(roomId, uid, name) {
+export async function registerPeer(roomId, uid, name, role = 'member', roomPassword = '') {
   const peerRef = ref(db, `rooms/${roomId}/peers/${uid}`);
   const peerData = {
     uid,
     name: (name || 'Người dùng').trim().slice(0, 30) || 'Người dùng',
+    role: role || 'member',
+    roomPassword: (roomPassword || '').trim(),
     isSharing: false,
     joinedAt: Date.now()
   };
@@ -41,6 +46,44 @@ export async function registerPeer(roomId, uid, name) {
   await onDisconnect(peerRef).remove();
 
   return peerRef;
+}
+
+/**
+ * Lấy thông tin phòng hiện tại (kiểm tra mật khẩu & quyền admin)
+ * @param {string} roomId
+ */
+export async function getRoomInfo(roomId) {
+  try {
+    const peersRef = ref(db, `rooms/${roomId}/peers`);
+    const snapshot = await get(peersRef);
+    const peers = snapshot.val() || {};
+    const peerList = Object.values(peers);
+
+    const adminPeer = peerList.find(p => p.role === 'admin' || Boolean(p.roomPassword)) || peerList[0];
+    const password = adminPeer?.roomPassword || '';
+
+    return {
+      exists: peerList.length > 0,
+      hasPassword: Boolean(password),
+      password: password,
+      adminUid: adminPeer?.uid || null,
+      peerCount: peerList.length
+    };
+  } catch (err) {
+    console.warn('[Firebase] Lỗi getRoomInfo:', err);
+    return { exists: false, hasPassword: false, password: '', adminUid: null, peerCount: 0 };
+  }
+}
+
+/**
+ * Cập nhật mật khẩu phòng (dành cho Admin)
+ * @param {string} roomId
+ * @param {string} uid
+ * @param {string} newPassword
+ */
+export async function updateRoomPassword(roomId, uid, newPassword) {
+  const passRef = ref(db, `rooms/${roomId}/peers/${uid}/roomPassword`);
+  await set(passRef, (newPassword || '').trim());
 }
 
 /**

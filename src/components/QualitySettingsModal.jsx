@@ -1,5 +1,5 @@
-import React from 'react';
-import { X, Check, Zap, AlertTriangle, Film, Gamepad2, Sparkles } from 'lucide-react';
+import React, { useState } from 'react';
+import { X, Check, Zap, AlertTriangle, Film, Gamepad2, Sparkles, Server, Shield, Globe, Lock } from 'lucide-react';
 import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
 
 export default function QualitySettingsModal({
@@ -11,7 +11,55 @@ export default function QualitySettingsModal({
   onChangeHint,
   isStreaming = false
 }) {
+  const [showTurnSetup, setShowTurnSetup] = useState(false);
+  const [turnUrl, setTurnUrl] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('st_custom_turn') || '[]');
+      return saved[0]?.urls?.[0] || saved[0]?.urls || '';
+    } catch (e) { return ''; }
+  });
+  const [turnUsername, setTurnUsername] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('st_custom_turn') || '[]');
+      return saved[0]?.username || '';
+    } catch (e) { return ''; }
+  });
+  const [turnCredential, setTurnCredential] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('st_custom_turn') || '[]');
+      return saved[0]?.credential || '';
+    } catch (e) { return ''; }
+  });
+  const [turnSuccess, setTurnSuccess] = useState(false);
+
   if (!isOpen) return null;
+
+  const handleSaveTurn = (e) => {
+    e.preventDefault();
+    if (turnUrl.trim()) {
+      const newConfig = [
+        {
+          urls: turnUrl.trim(),
+          username: turnUsername.trim(),
+          credential: turnCredential.trim()
+        }
+      ];
+      localStorage.setItem('st_custom_turn', JSON.stringify(newConfig));
+    } else {
+      localStorage.removeItem('st_custom_turn');
+    }
+    setTurnSuccess(true);
+    setTimeout(() => setTurnSuccess(false), 2000);
+  };
+
+  const handleClearTurn = () => {
+    setTurnUrl('');
+    setTurnUsername('');
+    setTurnCredential('');
+    localStorage.removeItem('st_custom_turn');
+    setTurnSuccess(true);
+    setTimeout(() => setTurnSuccess(false), 2000);
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
@@ -133,6 +181,97 @@ export default function QualitySettingsModal({
                 );
               })}
             </div>
+          </div>
+
+          {/* 3. Cài đặt Máy chủ TURN dự phòng (Vượt tường lửa Viettel vs FPT) */}
+          <div className="border border-slate-800 rounded-xl overflow-hidden bg-slate-950/40">
+            <button
+              type="button"
+              onClick={() => setShowTurnSetup(!showTurnSetup)}
+              className="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-semibold text-slate-300 hover:bg-slate-850/50 transition-colors"
+            >
+              <div className="flex items-center gap-2">
+                <Server className="w-4 h-4 text-indigo-400" />
+                <span>3. Cấu hình máy chủ TURN riêng (Khắc phục chặn Viettel / FPT)</span>
+              </div>
+              <span className="text-[11px] text-indigo-400 font-mono">
+                {showTurnSetup ? 'Thu gọn ▲' : 'Mở rộng ▼'}
+              </span>
+            </button>
+
+            {showTurnSetup && (
+              <form onSubmit={handleSaveTurn} className="p-4 border-t border-slate-800 space-y-3 bg-slate-950/80">
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Khi xem giữa 2 nhà mạng khác nhau (như Viettel và FPT), STUN có thể bị chặn bởi CGNAT. Bạn có thể dán thông số TURN Server (như Metered.ca, Coturn hoặc Cloudflare) vào đây:
+                </p>
+
+                {turnSuccess && (
+                  <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs font-medium flex items-center gap-1.5">
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Đã lưu cấu hình TURN vào trình duyệt!</span>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                    TURN Server URL
+                  </label>
+                  <input
+                    type="text"
+                    value={turnUrl}
+                    onChange={(e) => setTurnUrl(e.target.value)}
+                    placeholder="vd: turn:relay.metered.ca:443 hoặc turn:turn.cloudflare.com:443"
+                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 placeholder-slate-600 focus:outline-none focus:border-indigo-500 text-xs font-mono"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                      Username
+                    </label>
+                    <input
+                      type="text"
+                      value={turnUsername}
+                      onChange={(e) => setTurnUsername(e.target.value)}
+                      placeholder="Username..."
+                      className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 placeholder-slate-600 focus:outline-none focus:border-indigo-500 text-xs font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                      Credential / Password
+                    </label>
+                    <input
+                      type="password"
+                      value={turnCredential}
+                      onChange={(e) => setTurnCredential(e.target.value)}
+                      placeholder="Password..."
+                      className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 placeholder-slate-600 focus:outline-none focus:border-indigo-500 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs transition-all active:scale-95"
+                  >
+                    Lưu cấu hình TURN
+                  </button>
+                  {turnUrl && (
+                    <button
+                      type="button"
+                      onClick={handleClearTurn}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs transition-all"
+                    >
+                      Xóa cấu hình
+                    </button>
+                  )}
+                </div>
+              </form>
+            )}
           </div>
 
           {/* Codec note */}

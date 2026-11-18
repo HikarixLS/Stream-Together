@@ -13,7 +13,10 @@ import {
   TvMinimalPlay,
   Link as LinkIcon,
   Hash,
-  ChevronDown
+  ChevronDown,
+  Crown,
+  Lock,
+  Key
 } from 'lucide-react';
 import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
 
@@ -21,6 +24,9 @@ export default function ControlBar({
   roomId,
   peers,
   myUid,
+  isAdmin = false,
+  roomPassword = '',
+  onOpenPasswordModal,
   isScreenSharing,
   onToggleScreenShare,
   currentPreset,
@@ -104,18 +110,30 @@ export default function ControlBar({
                 <div className="space-y-1.5 max-h-48 overflow-y-auto">
                   {Object.values(peers).map((peer) => {
                     const isMe = peer.uid === myUid;
+                    const peerIsAdmin = peer.role === 'admin';
                     return (
                       <div
                         key={peer.uid}
-                        className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-950/50 border border-slate-800/50 text-xs"
+                        className="flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-slate-950/60 border border-slate-800/60 text-xs"
                       >
                         <div className="flex items-center gap-2 truncate">
-                          <div className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                          <div className={`w-2 h-2 rounded-full shrink-0 ${peerIsAdmin ? 'bg-amber-400' : 'bg-emerald-500'}`} />
                           <span className="text-slate-200 truncate font-medium">
                             {peer.name || 'Người dùng'}
                           </span>
+                          {peerIsAdmin && (
+                            <span className="flex items-center gap-0.5 text-[10px] font-bold text-amber-300 bg-amber-500/20 px-1.5 py-0.5 rounded">
+                              <Crown className="w-2.5 h-2.5" />
+                              Admin
+                            </span>
+                          )}
+                          {!peerIsAdmin && (
+                            <span className="text-[10px] text-slate-400 bg-slate-800/60 px-1 rounded">
+                              Thành viên
+                            </span>
+                          )}
                           {isMe && (
-                            <span className="text-[10px] bg-indigo-500/20 text-indigo-300 px-1 rounded">
+                            <span className="text-[10px] bg-indigo-500/20 text-indigo-300 px-1 rounded font-semibold">
                               Bạn
                             </span>
                           )}
@@ -134,6 +152,22 @@ export default function ControlBar({
               </div>
             )}
           </div>
+
+          {/* Nút Cài mật khẩu dành riêng cho Admin */}
+          {isAdmin && (
+            <button
+              onClick={onOpenPasswordModal}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition-all active:scale-95 ${
+                roomPassword
+                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20'
+                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+              }`}
+              title={roomPassword ? `Phòng có mật khẩu: ${roomPassword}` : 'Đặt mật khẩu cho phòng'}
+            >
+              <Lock className="w-3.5 h-3.5 text-amber-400" />
+              <span className="hidden sm:inline">{roomPassword ? 'Đã khóa' : 'Mật khẩu'}</span>
+            </button>
+          )}
 
           {/* Nút Mời bạn bè với 2 lựa chọn: Sao chép link hoặc Sao chép mã phòng */}
           <div className="relative" ref={inviteRef}>

@@ -52,6 +52,22 @@ export const fallbackIceServers = [
  * @returns {Promise<{ iceServers: RTCIceServer[], isCloudflareTurn: boolean, mode: string, error?: string }>}
  */
 export async function getIceServers() {
+  // 1. Kiểm tra cấu hình TURN tùy chỉnh trong localStorage (nếu người dùng tự nhập)
+  try {
+    const customConfigStr = localStorage.getItem('st_custom_turn');
+    if (customConfigStr) {
+      const parsed = JSON.parse(customConfigStr);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        console.info('[ICE Config] Sử dụng máy chủ TURN tùy chỉnh từ cấu hình cá nhân!');
+        return {
+          iceServers: [...parsed, ...fallbackIceServers],
+          isCloudflareTurn: false,
+          mode: 'Custom TURN / STUN'
+        };
+      }
+    }
+  } catch (e) {}
+
   if (!cloudflareWorkerUrl) {
     console.info("[ICE Config] Cloudflare Worker URL trống -> Sử dụng chế độ miễn phí STUN / Backup TURN.");
     return {

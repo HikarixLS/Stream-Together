@@ -22,6 +22,21 @@ export default function StreamPlayer({
   const [hasAudio, setHasAudio] = useState(false);
   const [isVideoReady, setIsVideoReady] = useState(false);
   const [isAutoplayBlocked, setIsAutoplayBlocked] = useState(false);
+  const [isTakingLong, setIsTakingLong] = useState(false);
+
+  // Theo dõi thời gian kết nối luồng
+  useEffect(() => {
+    if (isVideoReady || isLocal) {
+      setIsTakingLong(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (!isVideoReady) {
+        setIsTakingLong(true);
+      }
+    }, 10000);
+    return () => clearTimeout(timer);
+  }, [isVideoReady, isLocal]);
 
   // Gắn MediaStream vào thẻ <video> và theo dõi trạng thái hiển thị khung hình
   useEffect(() => {
@@ -167,18 +182,33 @@ export default function StreamPlayer({
 
       {/* Loading Overlay: Hiển thị khi stream chưa nhận được frame hình đầu tiên (tránh đen kịt gây hoang mang) */}
       {!isLocal && !isVideoReady && !isAutoplayBlocked && (
-        <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center gap-3 p-4 z-20 pointer-events-none">
+        <div className="absolute inset-0 bg-slate-950/85 backdrop-blur-sm flex flex-col items-center justify-center gap-3 p-4 z-20 pointer-events-none">
           <div className="w-12 h-12 rounded-2xl bg-indigo-600/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400">
             <Loader2 className="w-6 h-6 animate-spin" />
           </div>
-          <div className="text-center">
-            <p className="text-xs font-semibold text-slate-200">
-              Đang kết nối luồng hình ảnh của {name}...
-            </p>
-            <p className="text-[11px] text-slate-400 mt-1">
-              Đang tối ưu độ phân giải và đồng bộ âm thanh
-            </p>
-          </div>
+          {isTakingLong || connectionState === 'failed' ? (
+            <div className="max-w-xs text-center bg-amber-500/10 border border-amber-500/20 rounded-2xl p-4 pointer-events-auto">
+              <div className="flex items-center justify-center gap-1.5 text-amber-400 font-bold text-xs mb-1.5">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>Mạng khác ISP đang chặn kết nối</span>
+              </div>
+              <p className="text-[11px] text-slate-300 leading-relaxed mb-2">
+                Giữa 2 mạng (như Viettel và FPT) bị chặn bởi tường lửa Symmetric NAT/CGNAT. Kết nối cần máy chủ <strong>Cloudflare TURN</strong> hoặc TURN Server dự phòng để chuyển tiếp gói tin.
+              </p>
+              <p className="text-[10px] text-amber-400 font-medium">
+                👉 Vui lòng kiểm tra lại Cloudflare Worker hoặc cấu hình TURN Server
+              </p>
+            </div>
+          ) : (
+            <div className="text-center">
+              <p className="text-xs font-semibold text-slate-200">
+                Đang kết nối luồng hình ảnh của {name}...
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                Đang tối ưu độ phân giải và đồng bộ âm thanh
+              </p>
+            </div>
+          )}
         </div>
       )}
 

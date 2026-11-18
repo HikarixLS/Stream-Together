@@ -30,6 +30,8 @@ export default function App() {
   // Nếu người dùng vào qua link mời trực tiếp và chưa có tên hiển thị
   const [needsNamePrompt, setNeedsNamePrompt] = useState(false);
   const [tempName, setTempName] = useState('');
+  const [isCreator, setIsCreator] = useState(false);
+  const [initialPassword, setInitialPassword] = useState('');
 
   // Lắng nghe thay đổi URL Hash
   useEffect(() => {
@@ -51,8 +53,10 @@ export default function App() {
     }
   }, [roomId, userName]);
 
-  const handleJoinRoom = (targetRoomId, chosenName) => {
+  const handleJoinRoom = (targetRoomId, chosenName, creator = false, pass = '') => {
     setUserName(chosenName);
+    setIsCreator(creator);
+    setInitialPassword(pass);
     localStorage.setItem('st_username', chosenName);
     window.location.hash = targetRoomId;
     setRoomId(targetRoomId);
@@ -65,6 +69,8 @@ export default function App() {
       window.location.hash = '';
     }
     setRoomId(null);
+    setIsCreator(false);
+    setInitialPassword('');
   };
 
   const handleConfirmName = (e) => {
@@ -123,7 +129,15 @@ export default function App() {
 
   // 2. Vào phòng
   if (roomId && userName) {
-    return <Room roomId={roomId} userName={userName} onLeave={handleLeaveRoom} />;
+    return (
+      <Room
+        roomId={roomId}
+        userName={userName}
+        isCreator={isCreator}
+        initialPassword={initialPassword}
+        onLeave={handleLeaveRoom}
+      />
+    );
   }
 
   // 3. Trang chủ

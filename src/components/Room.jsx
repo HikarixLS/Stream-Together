@@ -3,7 +3,9 @@ import {
   registerPeer,
   listenToPeers,
   updatePeerSharingStatus,
-  leaveRoom
+  leaveRoom,
+  getRoomInfo,
+  updateRoomPassword
 } from '../services/firebase';
 import { getIceServers, QUALITY_PRESETS, CONTENT_HINTS } from '../config';
 import { MeshManager } from '../services/webrtc';
@@ -11,16 +13,36 @@ import { audioController } from '../services/audio';
 import StreamPlayer from './StreamPlayer';
 import ControlBar from './ControlBar';
 import QualitySettingsModal from './QualitySettingsModal';
-import { Tv, Sparkles, Loader2, AlertCircle } from 'lucide-react';
+import AdminPasswordModal from './AdminPasswordModal';
+import { Tv, Sparkles, AlertCircle, Lock, Key, ArrowRight } from 'lucide-react';
 
-export default function Room({ roomId, userName, onLeave }) {
+export default function Room({ roomId, userName, isCreator = false, initialPassword = '', onLeave }) {
   // Sinh myUid ngẫu nhiên duy nhất cho phiên này
   const [myUid] = useState(() => {
     return 'u_' + Math.random().toString(36).substring(2, 9);
   });
 
+  const [isAdmin, setIsAdmin] = useState(isCreator);
+  const [roomPassword, setRoomPassword] = useState(initialPassword);
+
+  // Trạng thái khóa phòng bằng mật khẩu
+  const [isLockedByPassword, setIsLockedByPassword] = useState(false);
+  const [expectedPassword, setExpectedPassword] = useState('');
+  const [unlockInput, setUnlockInput] = useState('');
+  const [unlockError, setUnlockError] = useState('');
+
+  // Admin password modal
+  const [showAdminPasswordModal, setShowAdminPasswordModal] = useState(false);
+
   const [peers, setPeers] = useState(() => ({
-    [myUid]: { uid: myUid, name: userName, isSharing: false, joinedAt: Date.now() }
+    [myUid]: {
+      uid: myUid,
+      name: userName,
+      role: isCreator ? 'admin' : 'member',
+      roomPassword: initialPassword || '',
+      isSharing: false,
+      joinedAt: Date.now()
+    }
   }));
   const [remoteStreams, setRemoteStreams] = useState({}); // uid -> MediaStream
   const [connectionStates, setConnectionStates] = useState({}); // uid -> string
@@ -51,19 +73,53 @@ export default function Room({ roomId, userName, onLeave }) {
 
   const meshManagerRef = useRef(null);
 
-  // 1. Khởi tạo ICE Servers & WebRTC MeshManager
+  // 1. Kiểm tra thông tin phòng & Quyền Admin / Mật khẩu
   useEffect(() => {
     let isMounted = true;
+    let unsubPeers = null;
 
     async function init() {
       setIsLoadingIce(true);
+
+      // Kiểm tra mật khẩu phòng nếu có
+      const roomInfo = await getRoomInfo(roomId);
+      if (!isMounted) return;
+
+      let effectiveRole = 'member';
+      let effectivePass = initialPassword;
+
+      if (isCreator || !roomInfo.exists) {
+        // Người tạo phòng đầu tiên luôn là Admin
+        effectiveRole = 'admin';
+        setIsAdmin(true);
+        setRoomPassword(initialPassword);
+        setIsLockedByPassword(false);
+      } else {
+        // Tham gia phòng có sẵn
+        setIsAdmin(false);
+        if (roomInfo.hasPassword) {
+          setExpectedPassword(roomInfo.password);
+          if (initialPassword && initialPassword === roomInfo.password) {
+            setIsLockedByPassword(false);
+            effectivePass = initialPassword;
+          } else {
+            // Cần nhập mật khẩu mới được vào WebRTC
+            setIsLockedByPassword(true);
+            setIsLoadingIce(false);
+            return;
+          }
+        } else {
+          setIsLockedByPassword(false);
+        }
+      }
+
       const config = await getIceServers();
       if (!isMounted) return;
 
       setIceConfig(config);
       setIsLoadingIce(false);
 
-      // Khởi tạo Mesh Manager
+      // Khởi tạo Mesh Manager theo chuẩn Perfect Negotiation
       const mesh = new MeshManager({
         roomId,
         myUid,
@@ -80,7 +136,6 @@ export default function Room({ roomId, userName, onLeave }) {
             delete next[otherUid];
             return next;
           });
-          // Nếu stream đang spotlight bị tắt, hủy spotlight
           setSpotlightId(current => current === otherUid ? null : current);
         },
         onConnectionStateChange: (otherUid, state) => {
@@ -94,16 +149,16 @@ export default function Room({ roomId, userName, onLeave }) {
 
       meshManagerRef.current = mesh;
 
-      // 2. Đăng ký Peer vào Firebase Realtime Database
+      // Đăng ký Peer vào Firebase Realtime Database
       try {
-        await registerPeer(roomId, myUid, userName);
+        await registerPeer(roomId, myUid, userName, effectiveRole, effectivePass);
       } catch (err) {
         console.error('[Room] Lỗi đăng ký peer:', err);
-        setErrorMessage('Không thể kết nối Firebase Realtime Database. Vui lòng kiểm tra cấu hình mạng.');
+        setErrorMessage('Không thể kết nối Firebase Realtime Database. Vui lòng kiểm tra mạng.');
       }
 
-      // 3. Lắng nghe danh sách peers trong phòng
-      const unsubPeers = listenToPeers(
+      // Lắng nghe danh sách peers trong phòng
+      unsubPeers = listenToPeers(
         roomId,
         (newPeer) => {
           if (newPeer.uid !== myUid) {
@@ -118,33 +173,118 @@ export default function Room({ roomId, userName, onLeave }) {
         (allPeers) => {
           setPeers(prev => ({
             ...prev,
-            [myUid]: { uid: myUid, name: userName, isSharing: isScreenSharingRef.current, joinedAt: Date.now() },
+            [myUid]: {
+              uid: myUid,
+              name: userName,
+              role: effectiveRole,
+              roomPassword: effectivePass,
+              isSharing: isScreenSharingRef.current,
+              joinedAt: Date.now()
+            },
             ...(allPeers || {})
           }));
         }
       );
-
-      return () => {
-        unsubPeers();
-      };
     }
 
-    const cleanupInit = init();
+    init();
 
     return () => {
       isMounted = false;
+      if (unsubPeers) unsubPeers();
       if (meshManagerRef.current) {
         meshManagerRef.current.destroy();
       }
       audioController.cleanup();
       leaveRoom(roomId, myUid);
     };
-  }, [roomId, myUid, userName]);
+  }, [roomId, myUid, userName, isCreator, initialPassword]);
+
+  // Xử lý mở khóa phòng khi nhập mật khẩu
+  const handleUnlockRoom = async (e) => {
+    e.preventDefault();
+    if (!unlockInput.trim()) return;
+
+    if (unlockInput.trim() === expectedPassword) {
+      setIsLockedByPassword(false);
+      setUnlockError('');
+
+      // Khởi tạo phiên WebRTC ngay sau khi mở khóa thành công
+      const config = await getIceServers();
+      setIceConfig(config);
+
+      const mesh = new MeshManager({
+        roomId,
+        myUid,
+        iceServers: config.iceServers,
+        onRemoteStreamAdded: (otherUid, stream) => {
+          setRemoteStreams(prev => ({
+            ...prev,
+            [otherUid]: new MediaStream(stream.getTracks())
+          }));
+        },
+        onRemoteStreamRemoved: (otherUid) => {
+          setRemoteStreams(prev => {
+            const next = { ...prev };
+            delete next[otherUid];
+            return next;
+          });
+          setSpotlightId(current => current === otherUid ? null : current);
+        },
+        onConnectionStateChange: (otherUid, state) => {
+          setConnectionStates(prev => ({
+            ...prev,
+            [otherUid]: state
+          }));
+        }
+      });
+      meshManagerRef.current = mesh;
+
+      await registerPeer(roomId, myUid, userName, 'member', unlockInput.trim());
+
+      listenToPeers(
+        roomId,
+        (newPeer) => {
+          if (newPeer.uid !== myUid) {
+            mesh.createPeerConnection(newPeer.uid);
+          }
+        },
+        (removedUid) => {
+          mesh.removePeer(removedUid);
+        },
+        (allPeers) => {
+          setPeers(prev => ({
+            ...prev,
+            [myUid]: {
+              uid: myUid,
+              name: userName,
+              role: 'member',
+              roomPassword: unlockInput.trim(),
+              isSharing: isScreenSharingRef.current,
+              joinedAt: Date.now()
+            },
+            ...(allPeers || {})
+          }));
+        }
+      );
+    } else {
+      setUnlockError('Mật khẩu phòng không chính xác. Vui lòng kiểm tra lại!');
+    }
+  };
+
+  // Admin lưu / đổi mật khẩu phòng
+  const handleSaveAdminPassword = async (newPass) => {
+    setRoomPassword(newPass);
+    await updateRoomPassword(roomId, myUid, newPass);
+    setPeers(prev => ({
+      ...prev,
+      [myUid]: { ...prev[myUid], roomPassword: newPass }
+    }));
+  };
 
   // Xử lý Bắt đầu / Dừng chia sẻ màn hình
   const handleToggleScreenShare = async () => {
     if (isScreenSharing) {
-      // Dừng chia sẻ
       if (meshManagerRef.current) {
         meshManagerRef.current.stopScreenShare();
       }
@@ -155,7 +295,6 @@ export default function Room({ roomId, userName, onLeave }) {
         setSpotlightId(null);
       }
     } else {
-      // Bắt đầu chia sẻ
       try {
         setErrorMessage('');
         if (!meshManagerRef.current) return;
@@ -165,7 +304,6 @@ export default function Room({ roomId, userName, onLeave }) {
         setIsScreenSharing(true);
         await updatePeerSharingStatus(roomId, myUid, true);
 
-        // Lắng nghe khi người dùng bấm "Stop sharing" trên thanh browser
         const videoTrack = stream.getVideoTracks()[0];
         if (videoTrack) {
           videoTrack.onended = async () => {
@@ -205,7 +343,7 @@ export default function Room({ roomId, userName, onLeave }) {
     setSpotlightId(prev => prev === id ? null : id);
   };
 
-  // Rời phòng lập tức không để mạng làm treo UI
+  // Rời phòng lập tức
   const handleLeaveRoom = () => {
     try {
       if (meshManagerRef.current) {
@@ -219,6 +357,74 @@ export default function Room({ roomId, userName, onLeave }) {
     onLeave();
   };
 
+  // Nếu phòng đang bị khóa bởi mật khẩu và người dùng chưa mở khóa
+  if (isLockedByPassword) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4 selection:bg-indigo-600 selection:text-white">
+        <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl">
+          <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 mb-4 shadow-inner">
+            <Lock className="w-6 h-6" />
+          </div>
+
+          <h2 className="text-xl font-bold text-white mb-1">
+            Phòng yêu cầu mật khẩu
+          </h2>
+          <p className="text-xs text-slate-400 mb-6 font-mono">
+            Mã phòng: <span className="text-indigo-400 font-semibold">{roomId}</span>
+          </p>
+
+          {unlockError && (
+            <div className="mb-4 p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs font-medium">
+              {unlockError}
+            </div>
+          )}
+
+          <form onSubmit={handleUnlockRoom} className="space-y-4">
+            <div>
+              <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-2">
+                Nhập mật khẩu phòng để vào xem
+              </label>
+              <div className="relative">
+                <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                  <Key className="w-4 h-4" />
+                </span>
+                <input
+                  type="password"
+                  autoFocus
+                  value={unlockInput}
+                  onChange={(e) => {
+                    setUnlockInput(e.target.value);
+                    if (unlockError) setUnlockError('');
+                  }}
+                  placeholder="Nhập mật khẩu phòng..."
+                  className="w-full pl-9 pr-4 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all text-sm"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={onLeave}
+                className="py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs transition-all"
+              >
+                Quay lại
+              </button>
+              <button
+                type="submit"
+                disabled={!unlockInput.trim()}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold text-xs shadow-lg shadow-indigo-600/30 transition-all flex items-center justify-center gap-2"
+              >
+                <span>Mở khóa phòng</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   // Danh sách các luồng đang hoạt động (Local + Remotes)
   const activeStreams = [];
   if (localStream) {
@@ -229,12 +435,12 @@ export default function Room({ roomId, userName, onLeave }) {
       stream: localStream,
       qualityLabel: QUALITY_PRESETS[currentPreset]?.badge,
       contentHintLabel: CONTENT_HINTS[currentHint]?.label,
+      connectionState: 'connected'
     });
   }
 
   for (const [peerUid, stream] of Object.entries(remoteStreams)) {
     const peerInfo = peers[peerUid];
-    // Chỉ hiển thị khung stream trên sân khấu nếu thành viên đó thực sự đang chia sẻ (isSharing === true)
     if (peerInfo && peerInfo.isSharing) {
       activeStreams.push({
         id: peerUid,
@@ -368,6 +574,9 @@ export default function Room({ roomId, userName, onLeave }) {
         roomId={roomId}
         peers={peers}
         myUid={myUid}
+        isAdmin={isAdmin}
+        roomPassword={roomPassword}
+        onOpenPasswordModal={() => setShowAdminPasswordModal(true)}
         isScreenSharing={isScreenSharing}
         onToggleScreenShare={handleToggleScreenShare}
         currentPreset={currentPreset}
@@ -389,6 +598,14 @@ export default function Room({ roomId, userName, onLeave }) {
         currentHint={currentHint}
         onChangeHint={handleChangeHint}
         isStreaming={isScreenSharing}
+      />
+
+      {/* Modal Cài đặt Mật khẩu dành cho Admin */}
+      <AdminPasswordModal
+        isOpen={showAdminPasswordModal}
+        onClose={() => setShowAdminPasswordModal(false)}
+        currentPassword={roomPassword}
+        onSavePassword={handleSaveAdminPassword}
       />
     </div>
   );
