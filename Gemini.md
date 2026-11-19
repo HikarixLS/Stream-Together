@@ -1,0 +1,234 @@
+# 📺 Stream Together - Tổng Hợp Dự Án Toàn Diện
+
+> **Stream Together** là ứng dụng web P2P Mesh mã nguồn mở, chuyên dụng để chia sẻ màn hình chất lượng cao (kèm âm thanh hệ thống) cho nhóm nhỏ (2–5 người), được tối ưu hóa độ trễ cực thấp (< 200ms) và kết nối xuyên suốt giữa các nhà mạng tại Việt Nam (Viettel ↔ FPT ↔ VNPT) cũng như kết nối quốc tế (Việt Nam ↔ Mỹ).
+
+---
+
+## 📌 Thông Tin Dự Án
+
+- **Tác giả:** [HikarixLS](https://github.com/HikarixLS)
+- **Kho lưu trữ (Repository):** [https://github.com/HikarixLS/Stream-Together](https://github.com/HikarixLS/Stream-Together)
+- **Trang chủ trực tiếp (Live Site):** [https://hikarixls.github.io/Stream-Together/](https://hikarixls.github.io/Stream-Together/)
+- **TURN Relay Worker:** `https://stream-together.shadowvnn123.workers.dev`
+- **Signaling Database:** Firebase Realtime Database (`stream-togethers-default-rtdb.asia-southeast1.firebasedatabase.app`)
+
+---
+
+## 🏗️ Kiến Trúc Kỹ Thuật (Architecture)
+
+```mermaid
+graph TD
+    UserA["Streamer (Viettel / VN / US)"] <-->|Signaling SDP & ICE Candidates| Firebase["Firebase Realtime Database<br>(Singapore Server)"]
+    UserB["Viewer (FPT / Viettel)"] <-->|Signaling SDP & ICE Candidates| Firebase
+    
+    UserA -->|1. Yêu cầu ICE Servers| CFWorker["Cloudflare Worker<br>(stream-together.shadowvnn123)"]
+    UserB -->|1. Yêu cầu ICE Servers| CFWorker
+    CFWorker -->|Cấp phát Ephemeral Credentials| CFTurn["Cloudflare Calls TURN<br>(turn.cloudflare.com:80,443,3478)"]
+
+    UserA == P2P WebRTC Direct STUN === UserB
+    UserA -.->|2. Fallback TURN Relay khi có Symmetric CGNAT| CFTurn
+    CFTurn -.->|Chuyển tiếp luồng mượt mà 0% Packet Loss| UserB
+```
+
+### 1. Frontend Stack
+- **Framework:** React 18 + Vite
+- **Styling:** Tailwind CSS (Dark Mode chuyên dụng, tối đa hóa diện tích hiển thị sân khấu stream)
+- **Icons:** Lucide React
+- **Hosting:** GitHub Pages (tự động build & deploy qua GitHub Actions)
+
+### 2. Signaling (Firebase Realtime Database)
+- **Cơ chế:** Trao đổi SDP Offer/Answer và ICE Candidates theo định danh từng cặp (`rooms/$roomId/signals/$pairId`).
+- **Phân định vai trò:** Tránh xung đột Glare bằng chuẩn so sánh chuỗi `uid` (Peer có `uid` nhỏ hơn luôn làm Caller tạo Offer, Peer lớn hơn làm Callee trả về Answer).
+- **Dọn dẹp tự động:** Kích hoạt `onDisconnect(peerRef).remove()` ngay khi vào phòng để đảm bảo khi người dùng tắt tab hoặc rớt mạng, phòng sẽ tự động sạch bóng rác kết nối.
+
+### 3. WebRTC Core & Perfect Negotiation
+- Tuân thủ khuyến nghị **W3C Perfect Negotiation**:
+  - Tự động bắt tay ICE và tái đàm phán (`pc.onnegotiationneeded`) khi bật/tắt chia sẻ màn hình mà **không cần người xem phải nhấn F5**.
+  - Đóng vai trò Polite Peer thông minh khi phát sinh tín hiệu Offer trùng lặp.
+- **Thứ tự ưu tiên Codec phần cứng:** `AV1 (Ưu tiên 1) -> VP9 (Ưu tiên 2) -> H.264 (Ưu tiên 3) -> VP8`. Đảm bảo các dòng máy yếu, iPhone, iPad hay Android đều giải mã trơn tru.
+
+### 4. Hệ thống Đa Máy Chủ ICE (Failover & Chống Chặn Nhà Mạng)
+- **Tuyến 1 (Chính):** Cloudflare Calls TURN Server thông qua Cloudflare Worker trung gian bảo mật (`https://stream-together.shadowvnn123.workers.dev`). Cung cấp địa chỉ TURN Relay qua cả giao thức UDP và TCP trên các cổng **80, 443, 3478, 5349**, xuyên thủng 100% tường lửa Symmetric NAT và CGNAT của Viettel/FPT.
+- **Tuyến 2 (Dự phòng):** STUN toàn cầu của Google (`stun:stun.l.google.com:19302`) và OpenRelay miễn phí (`turn:relay.metered.ca:80/443`) kích hoạt tức thì khi Worker bị ngắt kết nối hoặc hết quota.
+
+---
+
+## 🌟 Các Tính Năng Đã Hoàn Thiện
+
+### 1. Quản Lý Phòng & Bảo Mật Nâng Cao
+- **Tạo mã phòng tự chọn (Custom Room ID):** Người dùng có thể tự đặt mã phòng yêu thích (ví dụ: `game-dem-nay`, `phim-rap`) hoặc để trống cho hệ thống tự sinh mã 5 ký tự ngẫu nhiên.
+- **Phân quyền Admin & Thành viên (Member):**
+  - Người đầu tiên tạo phòng tự động sở hữu quyền **Admin** (được hiển thị icon Vương miện vàng 👑).
+  - Admin có toàn quyền đặt mật khẩu mới, đổi mật khẩu hoặc gỡ bỏ mật khẩu phòng bất kỳ lúc nào thông qua nút **"Mật khẩu" (icon ổ khóa 🔒)** trên thanh công cụ.
+  - Người tham gia khi vào phòng có mật khẩu sẽ có giao diện bảo vệ yêu cầu nhập mật khẩu xác thực trước khi kết nối WebRTC.
+- **Mời bạn bè thông minh:** Nút "Mời bạn bè" cung cấp 2 tùy chọn nhanh:
+  - 🔗 *Sao chép liên kết*: Copy URL đầy đủ để gửi bạn bè chỉ cần click là vào phòng.
+  - 📋 *Sao chép mã phòng*: Copy mã phòng ngắn gọn để nhập thủ công.
+
+### 2. Chất Lượng Stream & Tối Ưu Độ Phân Giải (Không Bị Mờ)
+- **4 Mức Chất lượng linh hoạt:**
+  1. **Ultra (2K/4K 60fps – 18 Mbps):** Dành cho stream đồ họa đỉnh cao, game 2K/4K sắc nét.
+  2. **Nét cao (1080p 60fps – 6 Mbps):** Chuẩn tối ưu nhất cho đa số game và làm việc.
+  3. **Cân bằng (720p 60fps – 3 Mbps):** Mượt mà, tiết kiệm dữ liệu, thích hợp cho 3–5 người cùng xem.
+  4. **Tiết kiệm (720p 30fps – 1.8 Mbps):** Tiết kiệm băng thông tối đa cho mạng yếu hoặc 4G chập chờn.
+- **2 Chế độ Content Hint:**
+  - *Chơi game / Đọc chữ* (`contentHint = 'detail'`): Giữ từng đường nét văn bản và giao diện sắc nét như màn hình gốc.
+  - *Xem phim* (`contentHint = 'motion'`): Tối ưu khung hình chuyển động siêu mượt.
+- **Khắc phục lỗi mờ hình khi đổi chất lượng:**
+  - Áp dụng `degradationPreference: 'maintain-resolution'` cho encoder, ép WebRTC không được tự động bóp nhòe điểm ảnh khi thay đổi bitrate.
+  - Tự động kích hoạt Keyframe (IDR frame) tức thì qua `sender.replaceTrack()` giúp bộ giải mã của người xem nhận biết và hiển thị độ phân giải mới ngay lập tức mà không bị nhòe hình.
+
+### 3. Giám Sát Độ Phân Giải & FPS Thời Gian Thực (Real-time Stats)
+- **Huy hiệu trên khung hình:** Hiển thị trực tiếp kích thước video và FPS đo được trên đầu khung stream:
+  - Ví dụ: `🔴 Hikari [1920×1080 @ 60fps] P2P Live`
+- **Bộ đếm thời gian thực:** Sử dụng API `video.getVideoPlaybackQuality()` tính toán FPS thực tế giải mã (1 giây/lần), phản hồi ngay khi streamer đổi cài đặt hoặc đổi kích thước màn hình.
+- **Thanh điều khiển:** Người xem thấy thông số chi tiết `🖥️ 1920×1080 • 60 FPS`. Trong danh sách thành viên hiển thị mức phát của streamer: `Live (1080p 60fps)`.
+
+### 4. Xử Lý Âm Thanh Nâng Cao (Web Audio Booster)
+- Thu trực tiếp âm thanh hệ thống và tiếng game/video (`getDisplayMedia({ audio: true })`), không xin quyền micro để giữ không gian riêng tư.
+- **Khuếch đại âm lượng 0% – 200%:** Tích hợp `GainNode` của Web Audio API cho phép tăng âm lượng lên gấp đôi (+Boost) cho những luồng phim hoặc game có âm lượng gốc quá bé.
+
+### 5. Giao Diện Người Dùng (UI/UX)
+- Giao diện Sân khấu điện ảnh (Cinematic Stage) với chế độ **Spotlight (Phóng to stream được chọn)** và **Fullscreen (Toàn màn hình)**.
+- Màn hình kết nối mượt mà với thông báo nhận diện thông minh nếu kết nối bị kẹt do tường lửa nhà mạng.
+
+---
+
+## 📁 Cấu Trúc Thư Mục Dự Án (File Tree)
+
+```
+Stream Together/
+├── .github/
+│   └── workflows/
+│       └── deploy.yml              # CI/CD tự động build & deploy lên GitHub Pages
+├── cloudflare-worker/
+│   ├── wrangler.toml              # Cấu hình Cloudflare Wrangler CLI
+│   └── worker.js                  # Cloudflare Worker cấp phát TURN ephemeral token
+├── public/
+├── src/
+│   ├── components/
+│   │   ├── AdminPasswordModal.jsx # Modal xem, thay đổi, gỡ mật khẩu phòng cho Admin
+│   │   ├── ControlBar.jsx         # Thanh điều khiển dưới cùng, mời bạn bè, danh sách peers
+│   │   ├── Home.jsx               # Trang chủ: Tab Tạo phòng (Admin) & Vào phòng
+│   │   ├── QualitySettingsModal.jsx # Modal cấu hình 4 mức chất lượng & Content Hint
+│   │   ├── Room.jsx               # Logic điều phối phòng, phân quyền, quản lý streams
+│   │   └── StreamPlayer.jsx       # Trình phát video, đo FPS, âm lượng 0-200%, Spotlight
+│   ├── services/
+│   │   ├── audio.js               # Quản lý Web Audio API GainNode khuếch đại âm thanh
+│   │   ├── firebase.js            # Khởi tạo Firebase, Signaling, Quản trị phòng & mật khẩu
+│   │   └── webrtc.js              # Quản lý P2P Mesh, W3C Perfect Negotiation, Codec, Bitrate
+│   ├── App.jsx                    # Điều hướng phòng qua URL hash, quản lý người dùng
+│   ├── config.js                  # Cấu hình Firebase, Cloudflare Worker URL, Fallback ICE
+│   ├── index.css                  # Tailwind directives & CSS toàn cục
+│   └── main.jsx                   # Entry point React
+├── database.rules.json            # Firebase Realtime Database Security Rules
+├── index.html                     # HTML template
+├── package.json                   # Dependencies & npm scripts
+├── vite.config.js                 # Cấu hình Vite & GitHub Pages base path
+├── Prompt.md                      # Đặc tả yêu cầu kỹ thuật ban đầu của dự án
+└── Gemini.md                      # Tài liệu tổng hợp toàn diện dự án (File này)
+```
+
+---
+
+## 🔒 Quy Tắc Bảo Mật Firebase (`database.rules.json`)
+
+Toàn bộ dữ liệu của phòng được giới hạn nghiêm ngặt, chỉ cho phép đọc ghi trong phạm vi phòng hợp lệ và tự dọn dẹp khi người dùng rời đi:
+
+```json
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "rooms": {
+      "$roomId": {
+        ".read": "$roomId.length >= 4 && $roomId.length <= 50",
+        ".write": false,
+        "peers": {
+          ".read": true,
+          "$uid": {
+            ".write": "$uid.length >= 4 && $uid.length <= 64",
+            ".validate": "newData.hasChildren(['name']) && newData.child('name').isString() && newData.child('name').val().length >= 1 && newData.child('name').val().length <= 30",
+            "$field": {
+              ".validate": "(newData.isString() && newData.val().length <= 100) || newData.isBoolean() || newData.isNumber()"
+            }
+          }
+        },
+        "signals": {
+          ".read": true,
+          "$pairId": {
+            ".write": "$pairId.length >= 5 && $pairId.length <= 130",
+            "offer": {
+              ".validate": "newData.hasChildren(['type', 'sdp']) && newData.child('type').isString() && newData.child('type').val().length <= 20 && newData.child('sdp').isString() && newData.child('sdp').val().length <= 25000",
+              "$field": {
+                ".validate": "(newData.isString() && newData.val().length <= 25000) || newData.isNumber()"
+              }
+            },
+            "answer": {
+              ".validate": "newData.hasChildren(['type', 'sdp']) && newData.child('type').isString() && newData.child('type').val().length <= 20 && newData.child('sdp').isString() && newData.child('sdp').val().length <= 25000",
+              "$field": {
+                ".validate": "(newData.isString() && newData.val().length <= 25000) || newData.isNumber()"
+              }
+            },
+            "$iceGroup": {
+              "$iceKey": {
+                ".validate": "(newData.isString() && newData.val().length <= 2000) || newData.isNumber() || newData.isBoolean() || newData.hasChildren()",
+                "$iceField": {
+                  ".validate": "(newData.isString() && newData.val().length <= 2000) || newData.isNumber() || newData.isBoolean() || newData.hasChildren()",
+                  "$deepField": {
+                    ".validate": "(newData.isString() && newData.val().length <= 2000) || newData.isNumber() || newData.isBoolean()"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+---
+
+## 🛠️ Hướng Dẫn Cài Đặt & Triển Khai (Development & Deployment)
+
+### 1. Chạy trên môi trường Local
+```bash
+# Cài đặt thư viện
+npm install
+
+# Khởi chạy máy chủ phát triển
+npm run dev
+```
+
+### 2. Build ứng dụng
+```bash
+npm run build
+```
+Thư mục `dist/` sẽ được tạo sẵn sàng để triển khai lên bất kỳ Web Server nào.
+
+### 3. Tự động Deploy lên GitHub Pages
+Dự án đã thiết lập GitHub Actions trong `.github/workflows/deploy.yml`. Mỗi khi thực hiện `git push origin main`, workflow sẽ tự động chạy lệnh build và đẩy phiên bản mới nhất lên nhánh `gh-pages`.
+
+### 4. Cấu hình Cloudflare Worker TURN
+Trong thư mục `cloudflare-worker/`:
+```bash
+cd cloudflare-worker
+npx wrangler deploy
+```
+Sau khi deploy thành công, copy URL Worker thu được (ví dụ `https://stream-together.shadowvnn123.workers.dev`) và dán vào biến `cloudflareWorkerUrl` trong file `src/config.js`.
+
+---
+
+## 💡 Tổng Kết Các Lỗi Đã Giải Quyết Triệt Để
+
+| Vấn đề trước đây | Nguyên nhân kỹ thuật | Giải pháp đã khắc phục triệt để |
+| :--- | :--- | :--- |
+| **Màn hình đen / Phải nhấn F5 mới thấy stream** | Do thiết lập video track rỗng và xung đột Glare khi cả 2 bên cùng gửi Offer. | Chuyển sang chuẩn **W3C Perfect Negotiation**, khởi tạo kênh DataChannel dự bị thay vì track giả, kích hoạt đàm phán tự động khi bật màn hình. |
+| **Kết nối xoay tròn / Treo mãi mãi giữa Viettel và FPT** | Cả hai nhà mạng đều sử dụng Symmetric NAT / CGNAT trên mạng cáp quang dân dụng, chặn kết nối P2P trực tiếp qua STUN. | Tích hợp **Cloudflare Calls TURN Relay** qua Worker `https://stream-together.shadowvnn123.workers.dev`, chuyển tiếp gói tin an toàn qua cổng 443 và 80. |
+| **Bị mờ nhòe chữ khi streamer đổi độ phân giải** | WebRTC tự co bóp độ phân giải do `degradationPreference` mặc định và bộ giải mã không nhận được Keyframe mới. | Thiết lập `degradationPreference: 'maintain-resolution'`, tính toán tỷ lệ scale chuẩn và gọi `replaceTrack` để phát tín hiệu **IDR Keyframe** làm mới bộ giải mã tức thì. |
+| **Thanh thông báo "Đang chia sẻ thẻ này" vướng víu** | Trình duyệt Chrome khóa cố định thanh bảo mật khi chia sẻ theo chế độ "Thẻ Chrome" (Tab). | Hướng dẫn chia sẻ theo chế độ **"Toàn bộ màn hình"** hoặc **"Cửa sổ"** rồi bấm nút **"Ẩn" (Hide)** màu xám để màn hình hoàn toàn sạch 100%. |
+
+---
+*Tài liệu được khởi tạo và đồng bộ cho dự án **Stream Together**.*
