@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Volume2, VolumeX, Maximize, Minimize, Star, Monitor, Play, Loader2, Wifi, AlertTriangle } from 'lucide-react';
 import { audioController } from '../services/audio';
+import { getActiveVideoCodec } from '../services/webrtc';
 
 export default function StreamPlayer({
   id,
@@ -11,7 +12,9 @@ export default function StreamPlayer({
   onToggleSpotlight,
   qualityLabel,
   contentHintLabel,
-  connectionState = 'connected'
+  connectionState = 'connected',
+  peerConnection = null,
+  onStatsUpdate = null
 }) {
   const videoRef = useRef(null);
   const containerRef = useRef(null);
@@ -27,6 +30,7 @@ export default function StreamPlayer({
     width: 0,
     height: 0,
     fps: 0,
+    codec: '',
     resLabel: ''
   });
 
@@ -44,7 +48,7 @@ export default function StreamPlayer({
     return () => clearTimeout(timer);
   }, [isVideoReady, isLocal]);
 
-  // Theo dõi độ phân giải và FPS thực tế của luồng video (Cả streamer và người xem)
+  // Theo dõi độ phân giải, FPS và Codec thực tế của luồng video (Cả streamer và người xem)
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !stream) return;
@@ -52,7 +56,7 @@ export default function StreamPlayer({
     let lastFrames = 0;
     let lastTime = performance.now();
 
-    const updateStats = () => {
+    const updateStats = async () => {
       const w = video.videoWidth;
       const h = video.videoHeight;
       if (w === 0 || h === 0) return;
@@ -80,18 +84,30 @@ export default function StreamPlayer({
       }
       if (fps <= 0) fps = 60; // Mặc định chuẩn màn hình
 
+      // Đọc Codec từ RTCPeerConnection (outbound-rtp hoặc inbound-rtp)
+      let currentCodec = '';
+      if (peerConnection) {
+        currentCodec = await getActiveVideoCodec(peerConnection);
+      }
+
       let label = `${h}p`;
       if (h >= 2160) label = '4K';
       else if (h >= 1440) label = '2K';
       else if (h >= 1080) label = '1080p';
       else if (h >= 720) label = '720p';
 
-      setStreamStats({
+      const statsObj = {
         width: w,
         height: h,
         fps,
-        resLabel: `${label} (${w}×${h}) @ ${fps} FPS`
-      });
+        codec: currentCodec,
+        resLabel: `${label} (${w}×${h}) @ ${fps} FPS${currentCodec ? ` • ${currentCodec}` : ''}`
+      };
+
+      setStreamStats(statsObj);
+      if (typeof onStatsUpdate === 'function') {
+        onStatsUpdate(statsObj);
+      }
     };
 
     video.addEventListener('resize', updateStats);
@@ -102,7 +118,7 @@ export default function StreamPlayer({
       video.removeEventListener('resize', updateStats);
       clearInterval(intervalId);
     };
-  }, [stream]);
+  }, [stream, peerConnection]);
 
   // Gắn MediaStream vào thẻ <video> và theo dõi trạng thái hiển thị khung hình
   useEffect(() => {
@@ -313,12 +329,18 @@ export default function StreamPlayer({
           {streamStats.width > 0 ? (
             <span
               className="flex items-center gap-1.5 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 shadow-sm"
-              title={`Độ phân giải thực tế: ${streamStats.width}×${streamStats.height} - Tần số quét: ${streamStats.fps} FPS`}
+              title={`Độ phân giải thực tế: ${streamStats.width}×${streamStats.height} - Tần số quét: ${streamStats.fps} FPS${streamStats.codec ? ` - Codec: ${streamStats.codec}` : ''}`}
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
               <span>{streamStats.width}×{streamStats.height}</span>
               <span className="text-indigo-400/60">@</span>
               <span className="text-emerald-400">{streamStats.fps}fps</span>
+              {streamStats.codec && (
+                <>
+                  <span className="text-indigo-400/60">•</span>
+                  <span className="text-amber-300 font-bold">{streamStats.codec}</span>
+                </>
+              )}
             </span>
           ) : qualityLabel ? (
             <span className="text-[10px] text-slate-400 border-l border-slate-700 pl-2">
@@ -428,13 +450,19 @@ export default function StreamPlayer({
               )}
             </div>
 
-            {/* Độ phân giải & FPS cho người xem */}
+            {/* Độ phân giải, FPS & Codec cho người xem */}
             {streamStats.width > 0 && (
               <div className="hidden sm:flex items-center gap-1.5 bg-slate-950/90 backdrop-blur-md px-3 py-2 rounded-xl border border-slate-800/80 text-xs font-mono text-slate-300 shadow-2xl">
                 <Monitor className="w-3.5 h-3.5 text-indigo-400" />
                 <span className="font-semibold text-slate-200">{streamStats.width}×{streamStats.height}</span>
                 <span className="text-slate-500">•</span>
                 <span className="text-emerald-400 font-bold">{streamStats.fps} FPS</span>
+                {streamStats.codec && (
+                  <>
+                    <span className="text-slate-500">•</span>
+                    <span className="text-amber-300 font-bold">{streamStats.codec}</span>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -443,7 +471,9 @@ export default function StreamPlayer({
             <Monitor className="w-3.5 h-3.5 text-indigo-400" />
             <span>Đang phát:</span>
             <span className="font-mono font-bold text-indigo-300">
-              {streamStats.width > 0 ? `${streamStats.width}×${streamStats.height} @ ${streamStats.fps} FPS` : (qualityLabel || '1080p 60fps')}
+              {streamStats.width > 0 
+                ? `${streamStats.width}×${streamStats.height} • ${streamStats.fps} FPS${streamStats.codec ? ` • ${streamStats.codec}` : ''}` 
+                : (qualityLabel || '1080p 60fps')}
             </span>
             {hasAudio && (
               <span className="text-emerald-400 text-[10px] font-medium bg-emerald-500/10 px-1.5 py-0.5 rounded">

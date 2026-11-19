@@ -16,7 +16,8 @@ import {
   ChevronDown,
   Crown,
   Lock,
-  Key
+  Key,
+  Monitor
 } from 'lucide-react';
 import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
 
@@ -37,6 +38,7 @@ export default function ControlBar({
   onLeaveRoom,
   iceServerMode = 'STUN / Backup TURN',
   isCloudflareTurn = false,
+  activeStats = null,
 }) {
   const [showMembers, setShowMembers] = useState(false);
   const [showInviteMenu, setShowInviteMenu] = useState(false);
@@ -255,7 +257,7 @@ export default function ControlBar({
           </div>
         </div>
 
-        {/* Center: Nút Share Screen & Đổi nhanh chất lượng */}
+        {/* Center: Nút Share Screen & Đổi nhanh chất lượng & Thông số kỹ thuật */}
         <div className="flex items-center gap-2">
           {/* Nút chính: Chia sẻ màn hình */}
           <button
@@ -265,6 +267,11 @@ export default function ControlBar({
                 ? 'bg-red-600 hover:bg-red-500 text-white shadow-red-600/20'
                 : 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-600/25 ring-1 ring-indigo-400/30'
             }`}
+            title={
+              isScreenSharing
+                ? 'Dừng chia sẻ màn hình'
+                : 'Chia sẻ màn hình (Mẹo: Chọn Cửa sổ → tích Chia sẻ âm thanh cửa sổ → bấm Ẩn thanh nổi để Fullscreen sạch và không lọt tiếng Discord/app nền)'
+            }
           >
             {isScreenSharing ? (
               <>
@@ -292,6 +299,19 @@ export default function ControlBar({
               {currentPresetObj.bitrateLabel}
             </span>
           </button>
+
+          {/* Dòng thông số kỹ thuật thực tế dưới thanh điều khiển: 🖥️ 1920×1080 • 60 FPS • AV1 */}
+          {activeStats && activeStats.width > 0 && (
+            <div
+              className="hidden lg:flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-mono text-slate-300 shadow-sm"
+              title="Thông số kỹ thuật thực tế: Độ phân giải • FPS • Codec"
+            >
+              <Monitor className="w-3.5 h-3.5 text-indigo-400" />
+              <span>
+                {activeStats.width}×{activeStats.height} • {activeStats.fps} FPS{activeStats.codec ? ` • ${activeStats.codec}` : ''}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Right: Trạng thái Network ICE & Nút Rời phòng */}

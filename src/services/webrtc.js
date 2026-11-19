@@ -17,6 +17,54 @@ import {
 import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
 
 /**
+ * Đọc định dạng Codec video thực tế đang hoạt động từ WebRTC getStats()
+ * @param {RTCPeerConnection} pc
+ * @returns {Promise<string>} Tên codec viết hoa (ví dụ 'AV1', 'VP9', 'H264', 'VP8') hoặc '' nếu chưa có
+ */
+export async function getActiveVideoCodec(pc) {
+  if (!pc || typeof pc.getStats !== 'function') return '';
+  try {
+    const stats = await pc.getStats();
+    let codecId = null;
+
+    // Duyệt qua report outbound-rtp hoặc inbound-rtp với kind === 'video'
+    for (const report of stats.values()) {
+      if (
+        (report.type === 'outbound-rtp' || report.type === 'inbound-rtp') &&
+        (report.kind === 'video' || report.mediaType === 'video') &&
+        report.codecId
+      ) {
+        codecId = report.codecId;
+        break;
+      }
+    }
+
+    if (codecId && stats.has(codecId)) {
+      const codecReport = stats.get(codecId);
+      if (codecReport && codecReport.mimeType) {
+        // mimeType dạng "video/AV1", "video/H264", "video/VP9", "video/VP8"
+        const parts = codecReport.mimeType.split('/');
+        return (parts[1] || parts[0]).toUpperCase();
+      }
+    }
+
+    // Fallback: tìm trong các codec reports
+    for (const report of stats.values()) {
+      if (report.type === 'codec' && report.mimeType && report.mimeType.toLowerCase().startsWith('video/')) {
+        const parts = report.mimeType.split('/');
+        const name = (parts[1] || parts[0]).toUpperCase();
+        if (['AV1', 'VP9', 'H264', 'VP8'].includes(name)) {
+          return name;
+        }
+      }
+    }
+  } catch (err) {
+    console.debug('[WebRTC] getActiveVideoCodec error:', err);
+  }
+  return '';
+}
+
+/**
  * Đặt thứ tự ưu tiên Codec: AV1 -> VP9 -> H.264 -> VP8
  * Giữ nguyên H.264 để thiết bị di động (iPhone / Android) và máy tính yếu luôn giải mã phần cứng mượt mà
  */
@@ -152,6 +200,23 @@ export class MeshManager {
 
   updateIceServers(iceServers) {
     this.iceServers = iceServers;
+  }
+
+  /**
+   * Lấy RTCPeerConnection của một peer cụ thể theo otherUid
+   */
+  getPeerConnection(otherUid) {
+    return this.peers.get(otherUid)?.pc || null;
+  }
+
+  /**
+   * Lấy một RTCPeerConnection bất kỳ đang hoạt động (dùng cho Streamer đọc codec đang encode gửi đi)
+   */
+  getAnyPeerConnection() {
+    for (const peerEntry of this.peers.values()) {
+      if (peerEntry.pc) return peerEntry.pc;
+    }
+    return null;
   }
 
   /**
@@ -391,6 +456,8 @@ export class MeshManager {
 
   /**
    * Bắt đầu chia sẻ màn hình kèm âm thanh hệ thống (getDisplayMedia)
+   * Nâng cấp: Tách riêng âm thanh cửa sổ (windowAudio), gợi ý Cửa sổ (displaySurface: 'window'),
+   * loại bỏ tab hiện tại (selfBrowserSurface: 'exclude'), và hỗ trợ chuyển cửa sổ linh hoạt (surfaceSwitching: 'include').
    */
   async startScreenShare(presetKey = 'high', hintKey = 'detail') {
     this.currentPresetKey = presetKey;
@@ -398,15 +465,46 @@ export class MeshManager {
     const preset = QUALITY_PRESETS[presetKey] || QUALITY_PRESETS.high;
     const hint = CONTENT_HINTS[hintKey] || CONTENT_HINTS.detail;
 
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: {
-        width: { max: 3840, ideal: 3840 },
-        height: { max: 2160, ideal: 2160 },
-        frameRate: { max: 60, ideal: 60 },
-        displaySurface: 'monitor',
-      },
-      audio: true
-    });
+    const videoConstraints = {
+      width: { max: 3840, ideal: 3840 },
+      height: { max: 2160, ideal: 2160 },
+      frameRate: { max: 60, ideal: 60 },
+      displaySurface: 'window',
+    };
+
+    const audioConstraints = {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    };
+
+    let stream = null;
+    try {
+      // 1. Cấu hình nâng cao: Tách riêng âm thanh cửa sổ (Chrome 133+ trên Windows 11) & Fullscreen sạch
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: videoConstraints,
+        audio: audioConstraints,
+        windowAudio: 'window',
+        selfBrowserSurface: 'exclude',
+        surfaceSwitching: 'include',
+      });
+    } catch (err) {
+      // Nếu người dùng chủ động bấm Hủy / từ chối quyền, ném lỗi ra ngoài ngay lập tức (không chạy fallback)
+      if (err.name === 'NotAllowedError' || err.name === 'AbortError') {
+        throw err;
+      }
+      console.warn('[WebRTC] Trình duyệt không hỗ trợ windowAudio hoặc tham số nâng cao, tự động chuyển về cấu hình chuẩn:', err);
+      // Fallback tương thích ngược cho trình duyệt / HĐH cũ
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { max: 3840, ideal: 3840 },
+          height: { max: 2160, ideal: 2160 },
+          frameRate: { max: 60, ideal: 60 },
+          displaySurface: 'window',
+        },
+        audio: true,
+      });
+    }
 
     this.localStream = stream;
     this.isScreenSharing = true;

@@ -61,6 +61,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
   const [currentPreset, setCurrentPreset] = useState('high');
   const [currentHint, setCurrentHint] = useState('detail');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [activeStats, setActiveStats] = useState(null); // { width, height, fps, codec }
 
   // ICE Status
   const [iceConfig, setIceConfig] = useState({
@@ -497,9 +498,12 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
             <h3 className="text-lg font-bold text-slate-100 mb-2">
               Sân khấu đang chờ người phát
             </h3>
-            <p className="text-xs text-slate-400 leading-relaxed mb-6">
+            <p className="text-xs text-slate-400 leading-relaxed mb-4">
               Chưa có thành viên nào chia sẻ màn hình. Hãy bấm nút dưới đây để stream game, phim hoặc bài thuyết trình kèm âm thanh cho cả phòng cùng xem.
             </p>
+            <div className="mb-6 px-3.5 py-2.5 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-xs text-indigo-300 max-w-sm text-left leading-relaxed">
+              💡 <strong>Mẹo chia sẻ:</strong> Chọn tab <strong>Cửa sổ (Window)</strong> → tích <strong>Chia sẻ âm thanh cửa sổ</strong> → bấm <strong>Ẩn</strong> thanh nổi để Fullscreen sạch 100% và không dính tiếng Discord/app nền.
+            </div>
 
             <button
               onClick={handleToggleScreenShare}
@@ -525,6 +529,12 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 qualityLabel={spotlightStream.qualityLabel}
                 contentHintLabel={spotlightStream.contentHintLabel}
                 connectionState={spotlightStream.connectionState}
+                peerConnection={
+                  spotlightStream.isLocal
+                    ? meshManagerRef.current?.getAnyPeerConnection()
+                    : meshManagerRef.current?.getPeerConnection(spotlightStream.id)
+                }
+                onStatsUpdate={(stats) => setActiveStats(stats)}
               />
             </div>
 
@@ -544,6 +554,11 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                       qualityLabel={s.qualityLabel}
                       contentHintLabel={s.contentHintLabel}
                       connectionState={s.connectionState}
+                      peerConnection={
+                        s.isLocal
+                          ? meshManagerRef.current?.getAnyPeerConnection()
+                          : meshManagerRef.current?.getPeerConnection(s.id)
+                      }
                     />
                   </div>
                 ))}
@@ -561,7 +576,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 : 'grid-cols-1 sm:grid-cols-2'
             }`}
           >
-            {activeStreams.map(s => (
+            {activeStreams.map((s, idx) => (
               <StreamPlayer
                 key={`${s.id}_${s.stream?.id}_${s.stream?.getVideoTracks()[0]?.id || 'novid'}`}
                 id={s.id}
@@ -573,6 +588,12 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 qualityLabel={s.qualityLabel}
                 contentHintLabel={s.contentHintLabel}
                 connectionState={s.connectionState}
+                peerConnection={
+                  s.isLocal
+                    ? meshManagerRef.current?.getAnyPeerConnection()
+                    : meshManagerRef.current?.getPeerConnection(s.id)
+                }
+                onStatsUpdate={idx === 0 ? (stats) => setActiveStats(stats) : undefined}
               />
             ))}
           </div>
@@ -597,6 +618,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         onLeaveRoom={handleLeaveRoom}
         iceServerMode={iceConfig.mode}
         isCloudflareTurn={iceConfig.isCloudflareTurn}
+        activeStats={activeStats}
       />
 
       {/* Modal Cài đặt 4 Mức Chất lượng Stream (Đổi trực tiếp khi live) */}
