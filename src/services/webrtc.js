@@ -464,92 +464,7 @@ void main() {
 }
 
 /**
- * Chèn thông số Google WebRTC Bitrate vào các dòng a=fmtp của video codec trong SDP
- * Ép BWE (Bandwidth Estimation) của Chrome khởi động ngay ở mức băng thông cao,
- * tránh tình trạng BWE khởi động ở 300 kbps khi màn hình tĩnh làm chia đôi độ phân giải (864x540).
- * @param {string} sdp
- * @param {object|string} presetOrKey
- * @returns {string} sdp đã được chèn bitrate
- */
-export function injectBitrateIntoSdp(sdp, presetOrKey = 'high') {
-  if (!sdp || typeof sdp !== 'string') return sdp;
-
-  const preset = typeof presetOrKey === 'string'
-    ? (QUALITY_PRESETS[presetOrKey] || QUALITY_PRESETS.high)
-    : (presetOrKey || QUALITY_PRESETS.high);
-
-  const bitrate = preset.bitrate || preset.maxBitrate || 6000000;
-  const minKbps = Math.max(1500, Math.round((bitrate / 1000) * 0.5));
-  const startKbps = Math.max(2500, Math.round((bitrate / 1000) * 0.8));
-  const maxKbps = Math.round(bitrate / 1000);
-
-  const bitrateParams = `x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
-
-  const lines = sdp.split(/\r\n|\n/);
-  const resultLines = [];
-  let inVideoMedia = false;
-  const videoPayloadsWithFmtp = new Set();
-
-  for (const line of lines) {
-    if (line.startsWith('m=')) {
-      inVideoMedia = line.startsWith('m=video');
-    }
-    if (inVideoMedia && line.startsWith('a=fmtp:')) {
-      const match = line.match(/^a=fmtp:(\d+)/);
-      if (match) {
-        videoPayloadsWithFmtp.add(match[1]);
-      }
-    }
-  }
-
-  inVideoMedia = false;
-  for (const line of lines) {
-    if (line.startsWith('m=')) {
-      inVideoMedia = line.startsWith('m=video');
-      resultLines.push(line);
-      continue;
-    }
-
-    if (inVideoMedia && line.startsWith('a=fmtp:')) {
-      const match = line.match(/^a=fmtp:(\d+)\s*(.*)$/);
-      if (match) {
-        const pt = match[1];
-        let rest = match[2] || '';
-
-        rest = rest
-          .replace(/x-google-min-bitrate=\d+;?/g, '')
-          .replace(/x-google-start-bitrate=\d+;?/g, '')
-          .replace(/x-google-max-bitrate=\d+;?/g, '')
-          .replace(/;+/g, ';')
-          .replace(/^;|;$/g, '');
-
-        const newFmtp = rest ? `a=fmtp:${pt} ${rest};${bitrateParams}` : `a=fmtp:${pt} ${bitrateParams}`;
-        resultLines.push(newFmtp);
-        continue;
-      }
-    }
-
-    resultLines.push(line);
-
-    if (inVideoMedia && line.startsWith('a=rtpmap:')) {
-      const match = line.match(/^a=rtpmap:(\d+)\s+([A-Za-z0-9\-]+)\//);
-      if (match) {
-        const pt = match[1];
-        const name = match[2].toUpperCase();
-        if (['AV1', 'VP9', 'H264', 'VP8'].includes(name) && !videoPayloadsWithFmtp.has(pt)) {
-          resultLines.push(`a=fmtp:${pt} ${bitrateParams}`);
-          videoPayloadsWithFmtp.add(pt);
-        }
-      }
-    }
-  }
-
-  return resultLines.join('\r\n') + '\r\n';
-}
-
-/**
- * Chuẩn hóa hàm áp dụng Encoding Preset cho RTCRtpSender.
- * Gọi đúng thời điểm pc.signalingState === 'stable'.
+ * Chuẩn hóa hàm áp dụng Encoding Preset cho RTCRtpSender bằng API chuẩn W3C (Không sửa SDP).
  * Tính scaleResolutionDownBy dựa trên kích thước thật của track so với target width,
  * giữ degradationPreference = 'maintain-resolution'.
  * @param {RTCPeerConnection} pc
@@ -557,30 +472,26 @@ export function injectBitrateIntoSdp(sdp, presetOrKey = 'high') {
  * @param {string} hintKey
  */
 export async function applyEncodingPreset(pc, presetOrKey = 'high', hintKey = 'detail') {
-  if (!pc) return;
+  if (!pc || typeof pc.getSenders !== 'function') return;
   try {
-    const senders = pc.getSenders ? pc.getSenders() : [];
+    const senders = pc.getSenders();
     const sender = senders.find(s => s.track && s.track.kind === 'video');
     if (!sender || !sender.track) return;
-    if (pc.signalingState !== 'stable') {
-      console.debug('[WebRTC] signalingState chưa stable, bỏ qua và chờ sự kiện stable...');
-      return;
-    }
 
     const preset = typeof presetOrKey === 'string'
       ? (QUALITY_PRESETS[presetOrKey] || QUALITY_PRESETS.high)
       : (presetOrKey || QUALITY_PRESETS.high);
 
-    const trackSettings = typeof sender.track.getSettings === 'function' ? sender.track.getSettings() : {};
-    const actualWidth = trackSettings.width || 1920;
+    const settings = typeof sender.track.getSettings === 'function' ? sender.track.getSettings() : {};
+    const actualWidth = settings.width || 1920;
     const targetWidth = preset.width || preset.constraints?.width?.ideal || 1920;
     const presetBitrate = preset.bitrate || preset.maxBitrate || 6000000;
     const targetFps = preset.fps || preset.constraints?.frameRate?.ideal || 60;
 
-    // Tính hệ số thu nhỏ chuẩn xác:
-    // - Mức Ultra (2K/4K): scaleDown = 1 (đã upscale hoặc màn hình >= 2560px)
+    // Tính scaleDown:
+    // - Mức Ultra: scaleDown = 1
     // - Các mức còn lại: actualWidth > targetWidth ? actualWidth / targetWidth : 1
-    //   (ví dụ màn 1728x1080 ở mức 1080p có 1728 <= 1920 nên scaleDown = 1; ở mức 720p có 1728 / 1280 = 1.35)
+    // (Màn hình 1728x1080 hoặc 1920x1080 ở mức 1080p luôn có scaleDown = 1, không bị chia đôi)
     let scaleDown = 1;
     if (preset.id === 'ultra') {
       scaleDown = 1;
@@ -589,7 +500,9 @@ export async function applyEncodingPreset(pc, presetOrKey = 'high', hintKey = 'd
       if (scaleDown < 1.05) scaleDown = 1;
     }
 
-    const params = sender.getParameters();
+    const params = sender.getParameters ? sender.getParameters() : null;
+    if (!params) return;
+
     if (!params.encodings || params.encodings.length === 0) {
       params.encodings = [{}];
     }
@@ -599,8 +512,12 @@ export async function applyEncodingPreset(pc, presetOrKey = 'high', hintKey = 'd
     params.encodings[0].maxBitrate = presetBitrate;
     params.encodings[0].maxFramerate = targetFps;
 
-    await sender.setParameters(params);
-    console.info(`[WebRTC] applyEncodingPreset: ${preset.name} | scaleDown: ${scaleDown} (${actualWidth}px -> target ${targetWidth}px) | FPS: ${targetFps} | Bitrate: ${(presetBitrate / 1e6).toFixed(1)} Mbps`);
+    try {
+      await sender.setParameters(params);
+      console.info(`[WebRTC] applyEncodingPreset: ${preset.name} | scaleDown: ${scaleDown} (${actualWidth}px -> target ${targetWidth}px) | FPS: ${targetFps} | Bitrate: ${(presetBitrate / 1e6).toFixed(1)} Mbps`);
+    } catch (setParamErr) {
+      console.debug('[WebRTC] sender.setParameters tạm thời chưa áp dụng (có thể đang đàm phán):', setParamErr);
+    }
   } catch (err) {
     console.warn('[WebRTC] Lỗi applyEncodingPreset:', err);
   }
@@ -750,12 +667,14 @@ export class MeshManager {
         await applyVideoCodecPreferences(pc, isSender);
 
         const offer = await pc.createOffer();
-        const currentPreset = QUALITY_PRESETS[this.currentPresetKey] || QUALITY_PRESETS.high;
-        const sdp = isSender ? injectBitrateIntoSdp(offer.sdp, currentPreset) : offer.sdp;
-        await pc.setLocalDescription({ type: 'offer', sdp });
+        await pc.setLocalDescription(offer);
 
         await sendOffer(this.roomId, pairId, pc.localDescription, this.myUid);
         console.info(`[WebRTC] Perfect Negotiation: Đã gửi Offer (${this.myUid} -> ${otherUid}) | isSender: ${isSender}`);
+
+        if (isSender) {
+          await applyEncodingPreset(pc, this.currentPresetKey, this.currentHintKey);
+        }
       } catch (err) {
         console.warn(`[WebRTC] Lỗi onnegotiationneeded (${otherUid}):`, err);
       } finally {
@@ -871,12 +790,14 @@ export class MeshManager {
           await applyVideoCodecPreferences(pc, isSender);
 
           const answer = await pc.createAnswer();
-          const currentPreset = QUALITY_PRESETS[this.currentPresetKey] || QUALITY_PRESETS.high;
-          const sdp = isSender ? injectBitrateIntoSdp(answer.sdp, currentPreset) : answer.sdp;
-          await pc.setLocalDescription({ type: 'answer', sdp });
+          await pc.setLocalDescription(answer);
 
           await sendAnswer(this.roomId, pairId, pc.localDescription, this.myUid);
           console.info(`[WebRTC] Đã gửi Answer tới ${otherUid} | isSender: ${isSender}`);
+
+          if (isSender) {
+            await applyEncodingPreset(pc, this.currentPresetKey, this.currentHintKey);
+          }
 
           // Cập nhật ngay stream nếu có track đang live
           const activeTracks = pc.getReceivers().map(r => r.track).filter(t => t && t.readyState === 'live');
@@ -901,6 +822,11 @@ export class MeshManager {
               sdp: answerData.sdp
             }));
             await this._drainCandidateQueue(peerEntry);
+
+            const isSender = Boolean(this.isScreenSharing && this.localStream);
+            if (isSender) {
+              await applyEncodingPreset(pc, this.currentPresetKey, this.currentHintKey);
+            }
 
             const activeTracks = pc.getReceivers().map(r => r.track).filter(t => t && t.readyState === 'live');
             if (activeTracks.length > 0 && this.onRemoteStreamAdded) {
