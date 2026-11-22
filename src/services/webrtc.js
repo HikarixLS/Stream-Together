@@ -129,104 +129,130 @@ export async function getActiveLatencyMs(pc) {
   return null;
 }
 
-// Cache thứ tự Codec ưu tiên phần cứng GPU
-let cachedPreferredCodecs = null;
+// Cache kiểm tra hỗ trợ phần cứng AV1 encoder (RTX 40/50 Series)
+let cachedHasHardwareAV1 = null;
 
 /**
- * Kiểm tra tăng tốc phần cứng GPU qua navigator.mediaCapabilities
- * Tự động xếp các codec có GPU (H264, VP9 trên GTX 16 Series) lên đầu, đẩy codec chỉ có CPU (AV1) xuống sau
+ * Kiểm tra xem máy có nhân cứng mã hóa AV1 (RTX 40/50 Series) qua navigator.mediaCapabilities
+ * Không truyền scalabilityMode để tránh lỗi Chrome báo sai powerEfficient: false trên RTX 40 Series
+ * @returns {Promise<boolean>}
  */
-export async function getHardwareSortedCodecs() {
-  if (cachedPreferredCodecs) return cachedPreferredCodecs;
+export async function checkHardwareAV1Encoding() {
+  if (cachedHasHardwareAV1 !== null) return cachedHasHardwareAV1;
 
-  if (typeof RTCRtpSender.getCapabilities !== 'function') return [];
-  const capabilities = RTCRtpSender.getCapabilities('video');
-  if (!capabilities || !capabilities.codecs) return [];
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.mediaCapabilities ||
+    typeof navigator.mediaCapabilities.encodingInfo !== 'function'
+  ) {
+    cachedHasHardwareAV1 = false;
+    return false;
+  }
 
-  const codecs = capabilities.codecs;
-  const av1Codecs = codecs.filter(c => c.mimeType.toLowerCase() === 'video/av1');
-  const vp9Codecs = codecs.filter(c => c.mimeType.toLowerCase() === 'video/vp9');
-  const h264Codecs = codecs.filter(c => c.mimeType.toLowerCase() === 'video/h264');
-  const otherCodecs = codecs.filter(
-    c => !['video/av1', 'video/vp9', 'video/h264'].includes(c.mimeType.toLowerCase())
-  );
-
-  const checkPowerEfficient = async (contentType) => {
-    if (!navigator.mediaCapabilities || typeof navigator.mediaCapabilities.encodingInfo !== 'function') {
-      return false;
-    }
+  try {
+    const av1Check = await navigator.mediaCapabilities.encodingInfo({
+      type: 'webrtc',
+      video: {
+        contentType: 'video/AV1',
+        width: 1920,
+        height: 1080,
+        bitrate: 6000000,
+        framerate: 60,
+      },
+    });
+    cachedHasHardwareAV1 = Boolean(av1Check.supported && av1Check.powerEfficient);
+  } catch (e) {
     try {
-      const info = await navigator.mediaCapabilities.encodingInfo({
+      const fallbackCheck = await navigator.mediaCapabilities.encodingInfo({
         type: 'webrtc',
         video: {
-          contentType,
+          contentType: 'video/AV1; codecs="av01.0.08M.10"',
           width: 1920,
           height: 1080,
           bitrate: 6000000,
-          framerate: 60
-        }
+          framerate: 60,
+        },
       });
-      return info.powerEfficient === true;
+      cachedHasHardwareAV1 = Boolean(fallbackCheck.supported && fallbackCheck.powerEfficient);
     } catch {
-      return false;
+      cachedHasHardwareAV1 = false;
     }
-  };
-
-  let av1Hw = false;
-  let vp9Hw = false;
-  let h264Hw = false;
-
-  try {
-    [av1Hw, vp9Hw, h264Hw] = await Promise.all([
-      av1Codecs.length > 0 ? checkPowerEfficient('video/AV1; codecs="av01.0.08M.10"') : false,
-      vp9Codecs.length > 0 ? checkPowerEfficient('video/VP9; codecs="vp09.00.10.08"') : false,
-      h264Codecs.length > 0 ? checkPowerEfficient('video/H264; codecs="42e01f"') : false
-    ]);
-  } catch (e) {
-    console.debug('[WebRTC] MediaCapabilities check error:', e);
   }
 
-  console.info(`[WebRTC Codec GPU Check] H264: ${h264Hw ? 'GPU' : 'CPU'}, VP9: ${vp9Hw ? 'GPU' : 'CPU'}, AV1: ${av1Hw ? 'GPU' : 'CPU'}`);
-
-  const hwGroup = [];
-  const swGroup = [];
-
-  // Thứ tự ưu tiên phần cứng chuẩn
-  if (av1Hw) hwGroup.push(...av1Codecs); else swGroup.push(...av1Codecs);
-  if (vp9Hw) hwGroup.push(...vp9Codecs); else swGroup.push(...vp9Codecs);
-  if (h264Hw) hwGroup.push(...h264Codecs); else swGroup.push(...h264Codecs);
-
-  if (hwGroup.length === 0) {
-    // Nếu cả 3 đều không báo hw, ưu tiên H264 -> VP9 -> AV1 để tránh CPU quá tải
-    cachedPreferredCodecs = [...h264Codecs, ...vp9Codecs, ...av1Codecs, ...otherCodecs];
-  } else {
-    // Đẩy codec có GPU lên đầu danh sách
-    cachedPreferredCodecs = [...hwGroup, ...swGroup, ...otherCodecs];
-  }
-
-  return cachedPreferredCodecs;
+  console.info(`[WebRTC] Hardware AV1 Encoder (RTX 40/50 Series): ${cachedHasHardwareAV1 ? 'Có (GPU)' : 'Không (CPU / GTX 16 / RTX 20/30)'}`);
+  return cachedHasHardwareAV1;
 }
 
 /**
- * Đặt thứ tự ưu tiên Codec dựa trên khả năng tăng tốc GPU thực tế của máy
+ * Đặt thứ tự ưu tiên Codec cho RTCPeerConnection phân tách rõ giữa Sender và Receiver:
+ * - Phía Người xem (isSender === false):
+ *   + Tuyệt đối KHÔNG dùng decodingInfo().powerEfficient để đẩy AV1/VP9 xuống dưới H264 (vì dav1d trên CPU rất nhẹ).
+ *   + Luôn giữ cố định: AV1 -> VP9 -> H264 -> VP8 (kèm video/rtx, video/red, video/ulpfec) để sẵn sàng nhận AV1 từ RTX 4070.
+ * - Phía Người phát (isSender === true):
+ *   + RTX 40/50 Series (hasHardwareAV1 === true): AV1 -> VP9 -> H264 -> VP8
+ *   + GTX 16 / RTX 20 / RTX 30 Series (hasHardwareAV1 === false): VP9 -> H264 -> VP8 -> AV1 (đẩy AV1 phần mềm xuống cuối)
+ * @param {RTCPeerConnection} pc
+ * @param {boolean} isSender
  */
-export async function applyCodecPreferences(pc) {
+export async function applyVideoCodecPreferences(pc, isSender = false) {
+  if (!pc) return;
+
   try {
-    const preferredCodecs = await getHardwareSortedCodecs();
-    if (!preferredCodecs || preferredCodecs.length === 0) return;
+    let codecs = null;
+    if (typeof RTCRtpReceiver.getCapabilities === 'function') {
+      codecs = RTCRtpReceiver.getCapabilities('video')?.codecs;
+    }
+    if (!codecs && typeof RTCRtpSender.getCapabilities === 'function') {
+      codecs = RTCRtpSender.getCapabilities('video')?.codecs;
+    }
+    if (!codecs || codecs.length === 0) return;
+
+    let primaryOrder = ['video/av1', 'video/vp9', 'video/h264', 'video/vp8'];
+
+    if (isSender) {
+      const hasHardwareAV1 = await checkHardwareAV1Encoding();
+      if (hasHardwareAV1) {
+        primaryOrder = ['video/av1', 'video/vp9', 'video/h264', 'video/vp8'];
+      } else {
+        primaryOrder = ['video/vp9', 'video/h264', 'video/vp8', 'video/av1'];
+      }
+    } else {
+      // Phía Người xem (Viewer): Luôn sẵn sàng nhận AV1 chất lượng cao
+      primaryOrder = ['video/av1', 'video/vp9', 'video/h264', 'video/vp8'];
+    }
+
+    // Sắp xếp các codec theo thứ tự primaryOrder, giữ lại đầy đủ video/rtx, video/red, video/ulpfec
+    const sortedCodecs = [];
+    for (const mime of primaryOrder) {
+      const matching = codecs.filter(c => c.mimeType.toLowerCase() === mime.toLowerCase());
+      sortedCodecs.push(...matching);
+    }
+    const otherCodecs = codecs.filter(
+      c => !primaryOrder.some(mime => mime.toLowerCase() === c.mimeType.toLowerCase())
+    );
+    sortedCodecs.push(...otherCodecs);
 
     const transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
     for (const tr of transceivers) {
-      if (tr.receiver && tr.receiver.track && tr.receiver.track.kind === 'video') {
-        if (typeof tr.setCodecPreferences === 'function') {
-          tr.setCodecPreferences(preferredCodecs);
+      const isVideo =
+        (tr.receiver && tr.receiver.track && tr.receiver.track.kind === 'video') ||
+        (tr.sender && tr.sender.track && tr.sender.track.kind === 'video');
+
+      if (isVideo && typeof tr.setCodecPreferences === 'function') {
+        try {
+          tr.setCodecPreferences(sortedCodecs);
+        } catch (e) {
+          console.debug('[WebRTC] setCodecPreferences failed on transceiver:', e);
         }
       }
     }
   } catch (err) {
-    console.warn('[WebRTC] Không thể đặt codec preferences:', err);
+    console.warn('[WebRTC] Lỗi applyVideoCodecPreferences:', err);
   }
 }
+
+// Alias tương thích ngược
+export const applyCodecPreferences = applyVideoCodecPreferences;
 
 /**
  * Bộ phóng đại GPU 2K Upscaler sử dụng WebGL2 và Web Worker
@@ -628,6 +654,7 @@ export class MeshManager {
         pc.addTrack(track, this.localStream);
       });
       const videoTrack = this.localStream.getVideoTracks()[0];
+      applyVideoCodecPreferences(pc, true);
       applySenderQualitySettings(pc, videoTrack, this.currentPresetKey, this.currentHintKey);
     } else {
       // Nếu chưa có ai stream, tạo kênh DataChannel nhỏ để kết nối P2P và bắt tay ICE ngay
@@ -648,10 +675,11 @@ export class MeshManager {
     pc.onnegotiationneeded = async () => {
       try {
         peerEntry.makingOffer = true;
-        applyCodecPreferences(pc);
+        const isSender = Boolean(this.isScreenSharing && this.localStream);
+        await applyVideoCodecPreferences(pc, isSender);
         await pc.setLocalDescription();
         await sendOffer(this.roomId, pairId, pc.localDescription, this.myUid);
-        console.info(`[WebRTC] Perfect Negotiation: Đã gửi Offer (${this.myUid} -> ${otherUid})`);
+        console.info(`[WebRTC] Perfect Negotiation: Đã gửi Offer (${this.myUid} -> ${otherUid}) | isSender: ${isSender}`);
       } catch (err) {
         console.warn(`[WebRTC] Lỗi onnegotiationneeded (${otherUid}):`, err);
       } finally {
@@ -714,7 +742,8 @@ export class MeshManager {
         this.onConnectionStateChange(otherUid, state);
       }
       if (state === 'connected') {
-        applyCodecPreferences(pc);
+        const isSender = Boolean(this.isScreenSharing && this.localStream);
+        applyVideoCodecPreferences(pc, isSender);
       }
     };
 
@@ -737,7 +766,6 @@ export class MeshManager {
         }
 
         try {
-          applyCodecPreferences(pc);
           if (offerCollision && peerEntry.isPolite) {
             console.info(`[WebRTC] Glare: Polite peer ${this.myUid} rollback để nhận Offer từ ${otherUid}`);
             await Promise.all([
@@ -750,10 +778,15 @@ export class MeshManager {
 
           await this._drainCandidateQueue(peerEntry);
 
+          // Bắt buộc: Phía nhận (Callee) ngay sau pc.setRemoteDescription(offer) và TRƯỚC khi gọi pc.createAnswer()
+          // đảm bảo transceiver vừa được tạo từ SDP Offer của đối phương được cập nhật ngay thứ tự ưu tiên
+          const isSender = Boolean(this.isScreenSharing && this.localStream);
+          await applyVideoCodecPreferences(pc, isSender);
+
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           await sendAnswer(this.roomId, pairId, pc.localDescription, this.myUid);
-          console.info(`[WebRTC] Đã gửi Answer tới ${otherUid}`);
+          console.info(`[WebRTC] Đã gửi Answer tới ${otherUid} | isSender: ${isSender}`);
 
           // Cập nhật ngay stream nếu có track đang live
           const activeTracks = pc.getReceivers().map(r => r.track).filter(t => t && t.readyState === 'live');
@@ -923,7 +956,7 @@ export class MeshManager {
         }
       });
 
-      applyCodecPreferences(pc);
+      await applyVideoCodecPreferences(pc, true);
       await applySenderQualitySettings(pc, this.activeVideoTrack, presetKey, hintKey);
     }
 
@@ -1026,7 +1059,7 @@ export class MeshManager {
             await videoSender.replaceTrack(this.activeVideoTrack);
           } catch (e) {}
         }
-        applyCodecPreferences(pc);
+        await applyVideoCodecPreferences(pc, true);
         await applySenderQualitySettings(pc, this.activeVideoTrack, presetKey, this.currentHintKey);
       }
     }
@@ -1040,11 +1073,12 @@ export class MeshManager {
    */
   async resetStream() {
     console.info('[WebRTC] Resetting stream connection...');
+    const isSender = Boolean(this.isScreenSharing && this.localStream);
     for (const [otherUid, peerEntry] of this.peers.entries()) {
       const pc = peerEntry.pc;
       if (!pc) continue;
 
-      applyCodecPreferences(pc);
+      await applyVideoCodecPreferences(pc, isSender);
 
       if (this.activeVideoTrack) {
         await applySenderQualitySettings(pc, this.activeVideoTrack, this.currentPresetKey, this.currentHintKey);

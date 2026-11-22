@@ -84,8 +84,10 @@ graph TD
 ### 3. Giám Sát Thông Số Kỹ Thuật Thời Gian Thực (Real-time Stats: Res, FPS, Codec, Latency)
 - **Huy hiệu trực tiếp trên khung hình & thanh điều khiển:**
   - Ví dụ: `🔴 Hikari [2560×1440 @ 60fps • H264 • 18ms] P2P Live`
-- **Nhận diện Codec phần cứng GPU:**
-  - Sử dụng `navigator.mediaCapabilities.encodingInfo` tự động ưu tiên các codec có tăng tốc phần cứng GPU (`H264`, `VP9` trên NVIDIA GTX 16 Series / Turing) và đẩy codec thuần CPU (như AV1) xuống sau để tránh quá tải CPU.
+- **Nhận diện Codec phần cứng GPU & Phân tách rõ vai trò Streamer vs Viewer:**
+  - **Phía Người phát (Streamer):** Kiểm tra tăng tốc phần cứng AV1 encode bằng `navigator.mediaCapabilities.encodingInfo` (cấu hình sạch không truyền `scalabilityMode` để tránh lỗi Chrome). Card có nhân cứng AV1 (NVIDIA RTX 40/50 Series như RTX 4070) ưu tiên `AV1 -> VP9 -> H264 -> VP8`; card không có nhân cứng AV1 (GTX 16 / RTX 20/30 Series) tự động đổi sang `VP9 -> H264 -> VP8 -> AV1` để chống quá tải CPU.
+  - **Phía Người xem (Viewer):** Tuyệt đối không dùng `decodingInfo().powerEfficient` để hạ bậc AV1 (vì CPU giải mã `dav1d` rất nhẹ). Viewer luôn giữ cố định ưu tiên nhận `AV1 -> VP9 -> H264 -> VP8` kèm codec phụ trợ (`video/rtx`, `video/red`, `video/ulpfec`).
+  - **Thời điểm áp dụng `setCodecPreferences()` chuẩn xác:** Được gọi ngay sau khi `pc.addTrack()` (hoặc trước `setLocalDescription()` khi làm Caller) và ngay sau `await pc.setRemoteDescription(offer)` trước `createAnswer()` khi làm Callee, ngăn chặn triệt để tình trạng Viewer kéo tụt luồng AV1 của RTX 4070 xuống H264.
   - Đọc chính xác codec đang encode/decode từ `pc.getStats()`, tự động gắn nhãn `(CPU)` nếu codec rơi về encoder phần mềm (`libaom`, `libvpx`, `openh264`, `dav1d`).
 - **Đo độ trễ mạng trực tiếp (`ms`):**
   - Trích xuất thời gian Round Trip Time (`currentRoundTripTime * 1000`) từ candidate-pair WebRTC đang hoạt động và cập nhật mỗi giây.
