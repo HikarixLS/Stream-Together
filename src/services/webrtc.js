@@ -464,77 +464,150 @@ void main() {
 }
 
 /**
- * Áp dụng toàn diện cấu hình độ phân giải, bitrate, framerate và degradationPreference cho RTCRtpSender.
- * Giúp người xem KHÔNG BỊ MỜ khi streamer đổi qua lại các mức chất lượng (Ultra, High, Balanced, Saver).
+ * Chèn thông số Google WebRTC Bitrate vào các dòng a=fmtp của video codec trong SDP
+ * Ép BWE (Bandwidth Estimation) của Chrome khởi động ngay ở mức băng thông cao,
+ * tránh tình trạng BWE khởi động ở 300 kbps khi màn hình tĩnh làm chia đôi độ phân giải (864x540).
+ * @param {string} sdp
+ * @param {object|string} presetOrKey
+ * @returns {string} sdp đã được chèn bitrate
  */
-export async function applySenderQualitySettings(pc, videoTrack, presetKey = 'high', hintKey = 'detail') {
+export function injectBitrateIntoSdp(sdp, presetOrKey = 'high') {
+  if (!sdp || typeof sdp !== 'string') return sdp;
+
+  const preset = typeof presetOrKey === 'string'
+    ? (QUALITY_PRESETS[presetOrKey] || QUALITY_PRESETS.high)
+    : (presetOrKey || QUALITY_PRESETS.high);
+
+  const bitrate = preset.bitrate || preset.maxBitrate || 6000000;
+  const minKbps = Math.max(1500, Math.round((bitrate / 1000) * 0.5));
+  const startKbps = Math.max(2500, Math.round((bitrate / 1000) * 0.8));
+  const maxKbps = Math.round(bitrate / 1000);
+
+  const bitrateParams = `x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
+
+  const lines = sdp.split(/\r\n|\n/);
+  const resultLines = [];
+  let inVideoMedia = false;
+  const videoPayloadsWithFmtp = new Set();
+
+  for (const line of lines) {
+    if (line.startsWith('m=')) {
+      inVideoMedia = line.startsWith('m=video');
+    }
+    if (inVideoMedia && line.startsWith('a=fmtp:')) {
+      const match = line.match(/^a=fmtp:(\d+)/);
+      if (match) {
+        videoPayloadsWithFmtp.add(match[1]);
+      }
+    }
+  }
+
+  inVideoMedia = false;
+  for (const line of lines) {
+    if (line.startsWith('m=')) {
+      inVideoMedia = line.startsWith('m=video');
+      resultLines.push(line);
+      continue;
+    }
+
+    if (inVideoMedia && line.startsWith('a=fmtp:')) {
+      const match = line.match(/^a=fmtp:(\d+)\s*(.*)$/);
+      if (match) {
+        const pt = match[1];
+        let rest = match[2] || '';
+
+        rest = rest
+          .replace(/x-google-min-bitrate=\d+;?/g, '')
+          .replace(/x-google-start-bitrate=\d+;?/g, '')
+          .replace(/x-google-max-bitrate=\d+;?/g, '')
+          .replace(/;+/g, ';')
+          .replace(/^;|;$/g, '');
+
+        const newFmtp = rest ? `a=fmtp:${pt} ${rest};${bitrateParams}` : `a=fmtp:${pt} ${bitrateParams}`;
+        resultLines.push(newFmtp);
+        continue;
+      }
+    }
+
+    resultLines.push(line);
+
+    if (inVideoMedia && line.startsWith('a=rtpmap:')) {
+      const match = line.match(/^a=rtpmap:(\d+)\s+([A-Za-z0-9\-]+)\//);
+      if (match) {
+        const pt = match[1];
+        const name = match[2].toUpperCase();
+        if (['AV1', 'VP9', 'H264', 'VP8'].includes(name) && !videoPayloadsWithFmtp.has(pt)) {
+          resultLines.push(`a=fmtp:${pt} ${bitrateParams}`);
+          videoPayloadsWithFmtp.add(pt);
+        }
+      }
+    }
+  }
+
+  return resultLines.join('\r\n') + '\r\n';
+}
+
+/**
+ * Chuẩn hóa hàm áp dụng Encoding Preset cho RTCRtpSender.
+ * Gọi đúng thời điểm pc.signalingState === 'stable'.
+ * Tính scaleResolutionDownBy dựa trên kích thước thật của track so với target width,
+ * giữ degradationPreference = 'maintain-resolution'.
+ * @param {RTCPeerConnection} pc
+ * @param {object|string} presetOrKey
+ * @param {string} hintKey
+ */
+export async function applyEncodingPreset(pc, presetOrKey = 'high', hintKey = 'detail') {
+  if (!pc) return;
   try {
-    const senders = pc.getSenders();
-    const videoSender = senders.find(s => s.track && s.track.kind === 'video');
-    if (!videoSender) return;
+    const senders = pc.getSenders ? pc.getSenders() : [];
+    const sender = senders.find(s => s.track && s.track.kind === 'video');
+    if (!sender || !sender.track) return;
+    if (pc.signalingState !== 'stable') {
+      console.debug('[WebRTC] signalingState chưa stable, bỏ qua và chờ sự kiện stable...');
+      return;
+    }
 
-    const preset = QUALITY_PRESETS[presetKey] || QUALITY_PRESETS.high;
-    const trackSettings = videoTrack && typeof videoTrack.getSettings === 'function' ? videoTrack.getSettings() : null;
-    const nativeHeight = trackSettings?.height || (typeof window !== 'undefined' && window.screen ? window.screen.height : 1080);
-    const targetHeight = preset.constraints?.height?.ideal || 1080;
+    const preset = typeof presetOrKey === 'string'
+      ? (QUALITY_PRESETS[presetOrKey] || QUALITY_PRESETS.high)
+      : (presetOrKey || QUALITY_PRESETS.high);
 
-    // Tính tỷ lệ hạ độ phân giải scaleResolutionDownBy chuẩn xác
-    // Ví dụ: màn hình 1080p -> Balanced 720p: 1080/720 = 1.5
-    // Khi streamer đổi lại 1080p -> High: scaleDown = 1 (trở lại nét căng 100% không bị mờ)
+    const trackSettings = typeof sender.track.getSettings === 'function' ? sender.track.getSettings() : {};
+    const actualWidth = trackSettings.width || 1920;
+    const targetWidth = preset.width || preset.constraints?.width?.ideal || 1920;
+    const presetBitrate = preset.bitrate || preset.maxBitrate || 6000000;
+    const targetFps = preset.fps || preset.constraints?.frameRate?.ideal || 60;
+
+    // Tính hệ số thu nhỏ chuẩn xác:
+    // - Mức Ultra (2K/4K): scaleDown = 1 (đã upscale hoặc màn hình >= 2560px)
+    // - Các mức còn lại: actualWidth > targetWidth ? actualWidth / targetWidth : 1
+    //   (ví dụ màn 1728x1080 ở mức 1080p có 1728 <= 1920 nên scaleDown = 1; ở mức 720p có 1728 / 1280 = 1.35)
     let scaleDown = 1;
-    if (nativeHeight > targetHeight && targetHeight > 0) {
-      scaleDown = Number((nativeHeight / targetHeight).toFixed(2));
+    if (preset.id === 'ultra') {
+      scaleDown = 1;
+    } else if (actualWidth > targetWidth) {
+      scaleDown = Number((actualWidth / targetWidth).toFixed(2));
       if (scaleDown < 1.05) scaleDown = 1;
     }
 
-    const params = videoSender.getParameters();
+    const params = sender.getParameters();
     if (!params.encodings || params.encodings.length === 0) {
       params.encodings = [{}];
     }
 
-    // 1. Bitrate tối đa
-    params.encodings[0].maxBitrate = preset.maxBitrate;
-    // 2. Tỷ lệ scale hình ảnh chuẩn
+    params.degradationPreference = hintKey === 'motion' ? 'maintain-framerate' : 'maintain-resolution';
     params.encodings[0].scaleResolutionDownBy = scaleDown;
-    // 3. Tần số quét (FPS)
-    const targetFps = preset.constraints?.frameRate?.ideal || 60;
+    params.encodings[0].maxBitrate = presetBitrate;
     params.encodings[0].maxFramerate = targetFps;
 
-    // 4. Khắc phục triệt để lỗi mờ hình do WebRTC tự động bóp độ phân giải:
-    // 'maintain-resolution' ép WebRTC luôn giữ nguyên độ phân giải điểm ảnh sắc nét khi mạng biến động
-    // 'maintain-framerate' dành cho game hành động cực nhanh khi người dùng chọn 'motion'
-    if (hintKey === 'motion') {
-      params.degradationPreference = 'maintain-framerate';
-    } else {
-      params.degradationPreference = 'maintain-resolution';
-    }
-
-    await videoSender.setParameters(params);
-    console.info(`[WebRTC] Áp dụng chất lượng sender: ${preset.name} | scaleDown: ${scaleDown} | FPS: ${targetFps} | Bitrate: ${(preset.maxBitrate / 1e6).toFixed(1)} Mbps`);
-
-    // 5. Kích hoạt Keyframe (IDR) tức thì: Chromium bỏ qua replaceTrack nếu track giống hệt.
-    // Ép phát sinh Keyframe IDR thực sự bằng cách replace sang cloned track rồi chuyển lại active track.
-    // Giúp decoder của người xem nhận biết độ phân giải mới ngay lập tức mà không bị nhòe hình hoặc kẹt buffer cũ
-    if (videoTrack) {
-      try {
-        if (typeof videoTrack.clone === 'function') {
-          const clonedTrack = videoTrack.clone();
-          await videoSender.replaceTrack(clonedTrack);
-          await videoSender.replaceTrack(videoTrack);
-          clonedTrack.stop();
-        } else {
-          await videoSender.replaceTrack(videoTrack);
-        }
-      } catch (e) {
-        try {
-          await videoSender.replaceTrack(videoTrack);
-        } catch {}
-      }
-    }
+    await sender.setParameters(params);
+    console.info(`[WebRTC] applyEncodingPreset: ${preset.name} | scaleDown: ${scaleDown} (${actualWidth}px -> target ${targetWidth}px) | FPS: ${targetFps} | Bitrate: ${(presetBitrate / 1e6).toFixed(1)} Mbps`);
   } catch (err) {
-    console.warn('[WebRTC] Lỗi thiết lập sender quality:', err);
+    console.warn('[WebRTC] Lỗi applyEncodingPreset:', err);
   }
 }
+
+// Giữ hàm tương thích ngược
+export const applySenderQualitySettings = (pc, videoTrack, presetKey, hintKey) => applyEncodingPreset(pc, presetKey, hintKey);
 
 /**
  * Đặt giới hạn bitrate cho RTCRtpSender video (Hàm tiện ích tương thích ngược)
@@ -653,9 +726,7 @@ export class MeshManager {
       this.localStream.getTracks().forEach(track => {
         pc.addTrack(track, this.localStream);
       });
-      const videoTrack = this.localStream.getVideoTracks()[0];
       applyVideoCodecPreferences(pc, true);
-      applySenderQualitySettings(pc, videoTrack, this.currentPresetKey, this.currentHintKey);
     } else {
       // Nếu chưa có ai stream, tạo kênh DataChannel nhỏ để kết nối P2P và bắt tay ICE ngay
       // mà KHÔNG tạo track video giả (tránh lỗi đen màn hình do receiver rỗng)
@@ -677,7 +748,12 @@ export class MeshManager {
         peerEntry.makingOffer = true;
         const isSender = Boolean(this.isScreenSharing && this.localStream);
         await applyVideoCodecPreferences(pc, isSender);
-        await pc.setLocalDescription();
+
+        const offer = await pc.createOffer();
+        const currentPreset = QUALITY_PRESETS[this.currentPresetKey] || QUALITY_PRESETS.high;
+        const sdp = isSender ? injectBitrateIntoSdp(offer.sdp, currentPreset) : offer.sdp;
+        await pc.setLocalDescription({ type: 'offer', sdp });
+
         await sendOffer(this.roomId, pairId, pc.localDescription, this.myUid);
         console.info(`[WebRTC] Perfect Negotiation: Đã gửi Offer (${this.myUid} -> ${otherUid}) | isSender: ${isSender}`);
       } catch (err) {
@@ -734,7 +810,7 @@ export class MeshManager {
       };
     };
 
-    // 5. Theo dõi trạng thái kết nối
+    // 5. Theo dõi trạng thái kết nối & Signaling State
     const notifyState = () => {
       const state = pc.connectionState !== 'new' ? pc.connectionState : pc.iceConnectionState;
       console.info(`[WebRTC] Trạng thái kết nối với ${otherUid}: ${state} (ICE: ${pc.iceConnectionState})`);
@@ -749,6 +825,17 @@ export class MeshManager {
 
     pc.onconnectionstatechange = notifyState;
     pc.oniceconnectionstatechange = notifyState;
+
+    // Khi signalingState chuyển sang 'stable', áp dụng ngay encoding preset
+    pc.onsignalingstatechange = async () => {
+      console.info(`[WebRTC] signalingState với ${otherUid}: ${pc.signalingState}`);
+      if (pc.signalingState === 'stable') {
+        const isSender = Boolean(this.isScreenSharing && this.localStream);
+        if (isSender) {
+          await applyEncodingPreset(pc, this.currentPresetKey, this.currentHintKey);
+        }
+      }
+    };
 
     // 6. Lắng nghe tín hiệu Firebase (Bảo đảm không tự xử lý signal của chính mình)
     const signalUnsub = listenToSignals(this.roomId, pairId, this.myUid, otherUid, {
@@ -784,7 +871,10 @@ export class MeshManager {
           await applyVideoCodecPreferences(pc, isSender);
 
           const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
+          const currentPreset = QUALITY_PRESETS[this.currentPresetKey] || QUALITY_PRESETS.high;
+          const sdp = isSender ? injectBitrateIntoSdp(answer.sdp, currentPreset) : answer.sdp;
+          await pc.setLocalDescription({ type: 'answer', sdp });
+
           await sendAnswer(this.roomId, pairId, pc.localDescription, this.myUid);
           console.info(`[WebRTC] Đã gửi Answer tới ${otherUid} | isSender: ${isSender}`);
 
@@ -957,7 +1047,9 @@ export class MeshManager {
       });
 
       await applyVideoCodecPreferences(pc, true);
-      await applySenderQualitySettings(pc, this.activeVideoTrack, presetKey, hintKey);
+      if (pc.signalingState === 'stable') {
+        await applyEncodingPreset(pc, presetKey, hintKey);
+      }
     }
 
     return this.localStream;
@@ -1006,10 +1098,10 @@ export class MeshManager {
   }
 
   /**
-   * Thay đổi Preset chất lượng trực tiếp trong lúc đang stream
-   * - Bật / tắt bộ phóng đại GPU 2K Upscaler khi chuyển sang hoặc rời khỏi Ultra
-   * - Áp dụng scaleResolutionDownBy, bitrate, maxFramerate và maintain-resolution tức thì
-   * - Ép phát sinh Keyframe IDR thực sự mà không cần người xem F5 lại trang
+   * Thay đổi Preset chất lượng trực tiếp trong lúc đang stream:
+   * - Tuyệt đối không gọi rawVideoTrack.applyConstraints() để giữ nguyên độ phân giải màn hình gốc
+   * - Chỉ gọi replaceTrack() khi thực sự chuyển đổi giữa 2 track khác nhau (rawTrack <-> upscaledTrack)
+   * - Khi dùng chung track (720p <-> 1080p), chỉ gọi sender.setParameters() qua applyEncodingPreset()
    */
   async updateQualityPreset(presetKey) {
     this.currentPresetKey = presetKey;
@@ -1017,13 +1109,6 @@ export class MeshManager {
     if (!preset) return;
 
     if (this.rawStream && this.rawVideoTrack) {
-      if (typeof this.rawVideoTrack.applyConstraints === 'function') {
-        try {
-          const fps = preset.constraints?.frameRate?.ideal || 60;
-          await this.rawVideoTrack.applyConstraints({ frameRate: { ideal: fps, max: fps } });
-        } catch (err) {}
-      }
-
       // Xử lý bật/tắt GPU 2K Upscaler khi đổi sang hoặc thoát khỏi mức Ultra
       const settings = typeof this.rawVideoTrack.getSettings === 'function' ? this.rawVideoTrack.getSettings() : {};
       const nativeWidth = settings.width || (typeof window !== 'undefined' && window.screen ? window.screen.width : 1920);
@@ -1043,6 +1128,7 @@ export class MeshManager {
         targetVideoTrack = this.rawVideoTrack;
       }
 
+      const hasTrackChanged = this.activeVideoTrack !== targetVideoTrack;
       this.activeVideoTrack = targetVideoTrack;
       if (this.activeVideoTrack) {
         this.activeVideoTrack.contentHint = CONTENT_HINTS[this.currentHintKey]?.hint || 'detail';
@@ -1054,21 +1140,25 @@ export class MeshManager {
       for (const [otherUid, peerEntry] of this.peers.entries()) {
         const pc = peerEntry.pc;
         const videoSender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
-        if (videoSender) {
+
+        // Chỉ gọi replaceTrack khi track thật sự thay đổi giữa rawTrack và upscaledTrack
+        if (hasTrackChanged && videoSender) {
           try {
             await videoSender.replaceTrack(this.activeVideoTrack);
           } catch (e) {}
         }
+
         await applyVideoCodecPreferences(pc, true);
-        await applySenderQualitySettings(pc, this.activeVideoTrack, presetKey, this.currentHintKey);
+        if (pc.signalingState === 'stable') {
+          await applyEncodingPreset(pc, presetKey, this.currentHintKey);
+        }
       }
     }
   }
 
   /**
    * Reset Stream để khôi phục nhanh kết nối WebRTC khi đứng hình hoặc nghẽn mạng
-   * - Kích hoạt IDR Keyframe tức thì
-   * - Tái đàm phán ICE restart
+   * - Tái đàm phán ICE restart (mang theo x-google-start-bitrate mới trong SDP)
    * - Thiết lập lại encoder parameters
    */
   async resetStream() {
@@ -1080,8 +1170,8 @@ export class MeshManager {
 
       await applyVideoCodecPreferences(pc, isSender);
 
-      if (this.activeVideoTrack) {
-        await applySenderQualitySettings(pc, this.activeVideoTrack, this.currentPresetKey, this.currentHintKey);
+      if (isSender && pc.signalingState === 'stable') {
+        await applyEncodingPreset(pc, this.currentPresetKey, this.currentHintKey);
       }
 
       if (typeof pc.restartIce === 'function') {
@@ -1110,7 +1200,9 @@ export class MeshManager {
       }
 
       for (const [otherUid, peerEntry] of this.peers.entries()) {
-        await applySenderQualitySettings(peerEntry.pc, videoTrack, this.currentPresetKey, hintKey);
+        if (peerEntry.pc.signalingState === 'stable') {
+          await applyEncodingPreset(peerEntry.pc, this.currentPresetKey, hintKey);
+        }
       }
     }
   }

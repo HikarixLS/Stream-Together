@@ -74,9 +74,9 @@ graph TD
 - **2 Chế độ Content Hint:**
   - *Chơi game / Đọc chữ* (`contentHint = 'detail'`): Giữ từng đường nét văn bản và giao diện sắc nét như màn hình gốc.
   - *Xem phim* (`contentHint = 'motion'`): Tối ưu khung hình chuyển động siêu mượt.
-- **Khắc phục lỗi mờ hình khi đổi chất lượng:**
-  - Áp dụng `degradationPreference: 'maintain-resolution'` cho encoder, ép WebRTC không được tự động bóp nhòe điểm ảnh khi thay đổi bitrate.
-  - Tự động kích hoạt Keyframe (IDR frame) tức thì qua kỹ thuật tráo track (`videoSender.replaceTrack(clonedTrack) -> replaceTrack(videoTrack)`) giúp bộ giải mã của người xem nhận biết và hiển thị độ phân giải mới ngay lập tức mà không cần F5.
+- **Khắc phục lỗi chia đôi độ phân giải & mờ hình khi đổi chất lượng:**
+  - **Ép băng thông khởi điểm qua SDP (`injectBitrateIntoSdp`):** Chèn các tham số `x-google-min-bitrate`, `x-google-start-bitrate` và `x-google-max-bitrate` vào từng dòng `a=fmtp` của video codec trong SDP Offer/Answer. Khắc phục triệt để lỗi Chrome khởi tạo BWE ở 300 kbps khi màn hình tĩnh khiến độ phân giải bị chia đôi 1/2 (ví dụ `864×540` thay vì `1728×1080`).
+  - **Giữ nguyên track gốc `rawVideoTrack` & xóa bỏ tráo `clonedTrack`:** Tuyệt đối không gọi `applyConstraints()` lên track màn hình và chỉ gọi `replaceTrack()` khi thực sự chuyển đổi giữa track gốc và track upscaled của mức Ultra. Khi đổi giữa các mức 720p/1080p, chỉ gọi `sender.setParameters()` với `scaleResolutionDownBy` và `degradationPreference: 'maintain-resolution'` tại thời điểm `signalingState === 'stable'`, giúp libwebrtc tự xuất keyframe mà không reset băng thông.
 - **Tích hợp GPU 2K Upscaler (WebGL2 + Web Worker):**
   - Tự động kích hoạt khi chọn mức **Ultra (2K/4K 60fps – 18 Mbps)** trên các màn hình ≤ 1080p, phóng đại khung hình lên 2560px qua shader unsharp mask làm nét bề mặt, khử nhòe màu chroma 4:2:0.
   - Nhịp hiển thị 60fps được điều phối bởi Web Worker độc lập, chống hiện tượng trình duyệt bóp FPS xuống 1 FPS khi streamer chuyển tab sang game/phim.

@@ -125,11 +125,13 @@ export default function StreamPlayer({
     };
 
     video.addEventListener('resize', updateStats);
+    video.addEventListener('loadedmetadata', updateStats);
     const intervalId = setInterval(updateStats, 1000);
     updateStats();
 
     return () => {
       video.removeEventListener('resize', updateStats);
+      video.removeEventListener('loadedmetadata', updateStats);
       clearInterval(intervalId);
     };
   }, [stream, peerConnection]);
