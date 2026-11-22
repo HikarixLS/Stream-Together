@@ -5,7 +5,8 @@ import {
   updatePeerSharingStatus,
   leaveRoom,
   getRoomInfo,
-  updateRoomPassword
+  updateRoomPassword,
+  getSessionUid
 } from '../services/firebase';
 import { getIceServers, QUALITY_PRESETS, CONTENT_HINTS } from '../config';
 import { MeshManager } from '../services/webrtc';
@@ -17,13 +18,16 @@ import AdminPasswordModal from './AdminPasswordModal';
 import { Tv, Sparkles, AlertCircle, Lock, Key, ArrowRight } from 'lucide-react';
 
 export default function Room({ roomId, userName, isCreator = false, initialPassword = '', onLeave }) {
-  // Sinh myUid ngẫu nhiên duy nhất cho phiên này
-  const [myUid] = useState(() => {
-    return 'u_' + Math.random().toString(36).substring(2, 9);
-  });
+  // Dùng chung session UID duy nhất trong cả phiên làm việc (sessionStorage)
+  // Đảm bảo khi F5 / Ctrl + F5, myUid không bị đổi, chống trùng lặp node trên Firebase
+  const [myUid] = useState(() => getSessionUid());
 
-  const [isAdmin, setIsAdmin] = useState(isCreator);
-  const [roomPassword, setRoomPassword] = useState(initialPassword);
+  // Khôi phục quyền Admin và Mật khẩu từ props hoặc sessionStorage
+  const isSessionAdmin = isCreator || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(`st_admin_${roomId}`) === 'true');
+  const storedPass = initialPassword || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(`st_pass_${roomId}`) || '' : '');
+
+  const [isAdmin, setIsAdmin] = useState(isSessionAdmin);
+  const [roomPassword, setRoomPassword] = useState(storedPass);
 
   // Trạng thái khóa phòng bằng mật khẩu
   const [isLockedByPassword, setIsLockedByPassword] = useState(false);
@@ -38,8 +42,8 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
     [myUid]: {
       uid: myUid,
       name: userName,
-      role: isCreator ? 'admin' : 'member',
-      roomPassword: initialPassword || '',
+      role: isSessionAdmin ? 'admin' : 'member',
+      roomPassword: storedPass || '',
       isSharing: false,
       joinedAt: Date.now()
     }
@@ -82,27 +86,33 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
     async function init() {
       setIsLoadingIce(true);
 
-      // Kiểm tra mật khẩu phòng nếu có
+      // Kiểm tra mật khẩu phòng nếu có & xác định chính xác quyền Admin
       const roomInfo = await getRoomInfo(roomId);
       if (!isMounted) return;
 
-      let effectiveRole = 'member';
-      let effectivePass = initialPassword;
+      const userIsAdmin = isSessionAdmin || (roomInfo.adminUid && roomInfo.adminUid === myUid) || !roomInfo.exists;
+      let effectiveRole = userIsAdmin ? 'admin' : 'member';
+      let effectivePass = storedPass;
 
-      if (isCreator || !roomInfo.exists) {
+      if (userIsAdmin) {
         // Người tạo phòng đầu tiên luôn là Admin
         effectiveRole = 'admin';
         setIsAdmin(true);
-        setRoomPassword(initialPassword);
+        try {
+          sessionStorage.setItem(`st_admin_${roomId}`, 'true');
+        } catch {}
+        if (!effectivePass && roomInfo.password) {
+          effectivePass = roomInfo.password;
+        }
+        setRoomPassword(effectivePass);
         setIsLockedByPassword(false);
       } else {
-        // Tham gia phòng có sẵn
+        // Tham gia phòng có sẵn (Member)
         setIsAdmin(false);
         if (roomInfo.hasPassword) {
           setExpectedPassword(roomInfo.password);
-          if (initialPassword && initialPassword === roomInfo.password) {
+          if (effectivePass && effectivePass === roomInfo.password) {
             setIsLockedByPassword(false);
-            effectivePass = initialPassword;
           } else {
             // Cần nhập mật khẩu mới được vào WebRTC
             setIsLockedByPassword(true);
@@ -170,20 +180,33 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         (removedUid) => {
           console.info(`[Room] Peer đã rời: ${removedUid}`);
           mesh.removePeer(removedUid);
+          setPeers(prev => {
+            const next = { ...prev };
+            delete next[removedUid];
+            return next;
+          });
+
+          // Tự động khôi phục nếu node của bản thân bị xóa bởi onDisconnect cũ của phiên trước chạy trễ khi F5
+          if (removedUid === myUid && isMounted) {
+            console.warn('[Room] Node của bản thân bị xóa bởi onDisconnect cũ. Tự động khôi phục ngay...');
+            registerPeer(roomId, myUid, userName, effectiveRole, effectivePass).catch(e => {
+              console.warn('[Room] Lỗi tự khôi phục peer:', e);
+            });
+          }
         },
         (allPeers) => {
-          setPeers(prev => ({
-            ...prev,
-            [myUid]: {
+          const freshPeers = { ...(allPeers || {}) };
+          if (!freshPeers[myUid]) {
+            freshPeers[myUid] = {
               uid: myUid,
               name: userName,
               role: effectiveRole,
               roomPassword: effectivePass,
               isSharing: isScreenSharingRef.current,
               joinedAt: Date.now()
-            },
-            ...(allPeers || {})
-          }));
+            };
+          }
+          setPeers(freshPeers);
         }
       );
     }
@@ -197,7 +220,11 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         meshManagerRef.current.destroy();
       }
       audioController.cleanup();
-      leaveRoom(roomId, myUid);
+      // Chú ý: Không gọi leaveRoom(roomId, myUid) tại đây khi unmount vì khi F5 / Ctrl + F5,
+      // useEffect cleanup sẽ gửi lệnh remove(peerRef) gây xung đột xóa nhầm node bản thân
+      // trong lúc trang mới đang kết nối lại.
+      // Việc dọn dẹp khi tắt tab thực sự đã có onDisconnect(peerRef).remove() đảm nhiệm,
+      // và khi người dùng chủ động nhấn 'Rời phòng', handleLeaveRoom() sẽ xóa chuẩn xác.
     };
   }, [roomId, myUid, userName, isCreator, initialPassword]);
 
@@ -252,20 +279,28 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         },
         (removedUid) => {
           mesh.removePeer(removedUid);
+          setPeers(prev => {
+            const next = { ...prev };
+            delete next[removedUid];
+            return next;
+          });
+          if (removedUid === myUid) {
+            registerPeer(roomId, myUid, userName, 'member', unlockInput.trim()).catch(() => {});
+          }
         },
         (allPeers) => {
-          setPeers(prev => ({
-            ...prev,
-            [myUid]: {
+          const freshPeers = { ...(allPeers || {}) };
+          if (!freshPeers[myUid]) {
+            freshPeers[myUid] = {
               uid: myUid,
               name: userName,
               role: 'member',
               roomPassword: unlockInput.trim(),
               isSharing: isScreenSharingRef.current,
               joinedAt: Date.now()
-            },
-            ...(allPeers || {})
-          }));
+            };
+          }
+          setPeers(freshPeers);
         }
       );
     } else {
@@ -276,6 +311,9 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
   // Admin lưu / đổi mật khẩu phòng
   const handleSaveAdminPassword = async (newPass) => {
     setRoomPassword(newPass);
+    try {
+      sessionStorage.setItem(`st_pass_${roomId}`, newPass);
+    } catch {}
     await updateRoomPassword(roomId, myUid, newPass);
     setPeers(prev => ({
       ...prev,
@@ -366,6 +404,10 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
       }
       audioController.cleanup();
       leaveRoom(roomId, myUid).catch(() => {});
+      try {
+        sessionStorage.removeItem(`st_admin_${roomId}`);
+        sessionStorage.removeItem(`st_pass_${roomId}`);
+      } catch (e) {}
     } catch (e) {
       console.warn('Lỗi khi rời phòng:', e);
     }
@@ -420,7 +462,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
             <div className="flex items-center gap-2 pt-2">
               <button
                 type="button"
-                onClick={onLeave}
+                onClick={handleLeaveRoom}
                 className="py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs transition-all"
               >
                 Quay lại

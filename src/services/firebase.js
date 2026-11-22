@@ -21,6 +21,25 @@ export const app = initializeApp(firebaseConfig);
 export const db = getDatabase(app);
 
 /**
+ * Lấy hoặc sinh UID duy nhất cho phiên làm việc (sessionStorage).
+ * Đảm bảo khi F5 hoặc Ctrl + F5 trong cùng một tab, UID không bị thay đổi,
+ * tránh tạo bản ghi trùng lặp trên Firebase Realtime Database.
+ * @returns {string} uid duy nhất của phiên
+ */
+export function getSessionUid() {
+  try {
+    let uid = sessionStorage.getItem('stream_together_uid');
+    if (!uid) {
+      uid = `user_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      sessionStorage.setItem('stream_together_uid', uid);
+    }
+    return uid;
+  } catch (e) {
+    return `user_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  }
+}
+
+/**
  * Đăng ký người dùng vào phòng và cài đặt dọn dẹp tự động khi disconnect
  * Hỗ trợ quyền role: 'admin' | 'member' và roomPassword
  * @param {string} roomId

@@ -85,7 +85,15 @@ export default function ControlBar({
   const currentPresetObj = QUALITY_PRESETS[currentPreset] || QUALITY_PRESETS.high;
   const currentHintObj = CONTENT_HINTS[currentHint] || CONTENT_HINTS.detail;
 
-  const totalMembers = Object.keys(peers).length;
+  // Sắp xếp danh sách thành viên: Bạn và Admin luôn ưu tiên hiển thị ở trên cùng
+  const memberList = Object.values(peers || {}).sort((a, b) => {
+    if (a.uid === myUid) return -1;
+    if (b.uid === myUid) return 1;
+    if (a.role === 'admin') return -1;
+    if (b.role === 'admin') return 1;
+    return (a.name || '').localeCompare(b.name || '');
+  });
+  const totalMembers = memberList.length;
 
   return (
     <footer className="w-full bg-slate-950/90 backdrop-blur-xl border-t border-slate-800/80 px-4 py-3 z-30 shrink-0">
@@ -110,7 +118,7 @@ export default function ControlBar({
                   Người trong phòng ({totalMembers})
                 </div>
                 <div className="space-y-1.5 max-h-48 overflow-y-auto">
-                  {Object.values(peers).map((peer) => {
+                  {memberList.map((peer) => {
                     const isMe = peer.uid === myUid;
                     const peerIsAdmin = peer.role === 'admin';
                     return (

@@ -238,6 +238,7 @@ Sau khi deploy thành công, copy URL Worker thu được (ví dụ `https://str
 | **Kết nối xoay tròn / Treo mãi mãi giữa Viettel và FPT** | Cả hai nhà mạng đều sử dụng Symmetric NAT / CGNAT trên mạng cáp quang dân dụng, chặn kết nối P2P trực tiếp qua STUN. | Tích hợp **Cloudflare Calls TURN Relay** qua Worker `https://stream-together.shadowvnn123.workers.dev`, chuyển tiếp gói tin an toàn qua cổng 443 và 80. |
 | **Bị mờ nhòe chữ khi streamer đổi độ phân giải** | WebRTC tự co bóp độ phân giải do `degradationPreference` mặc định và bộ giải mã không nhận được Keyframe mới. | Thiết lập `degradationPreference: 'maintain-resolution'`, tính toán tỷ lệ scale chuẩn và gọi `replaceTrack` để phát tín hiệu **IDR Keyframe** làm mới bộ giải mã tức thì. |
 | **Thanh thông báo "Đang chia sẻ thẻ này" vướng víu** | Trình duyệt Chrome khóa cố định thanh bảo mật khi chia sẻ theo chế độ "Thẻ Chrome" (Tab). | Hướng dẫn chia sẻ theo chế độ **"Toàn bộ màn hình"** hoặc **"Cửa sổ"** rồi bấm nút **"Ẩn" (Hide)** màu xám để màn hình hoàn toàn sạch 100%. |
+| **Nhân đôi Admin khi nhấn F5 / Ctrl + F5** | UID ngẫu nhiên sinh mới sau reload kèm mất cờ `isCreator` khiến Admin bị giáng xuống Member và để lại node Admin cũ trên Firebase. | Đồng nhất UID phiên qua `getSessionUid()` (`sessionStorage`), lưu cờ Admin & Mật khẩu theo phòng trong session, loại bỏ gọi `leaveRoom` trong `useEffect` cleanup để chống xung đột race condition với `set(peerRef)`. |
 
 ---
 *Tài liệu được khởi tạo và đồng bộ cho dự án **Stream Together**.*

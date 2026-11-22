@@ -1,7 +1,10 @@
 import React, { useState } from 'react';
 import { Tv, Sparkles, Shield, Volume2, ArrowRight, Zap, Users, Lock, Key, PlusCircle, LogIn } from 'lucide-react';
+import { getSessionUid } from '../services/firebase';
 
 export default function Home({ onJoinRoom }) {
+  // Đảm bảo session UID luôn sẵn sàng cho phiên làm việc hiện tại
+  useState(() => getSessionUid());
   const [tab, setTab] = useState('create'); // 'create' | 'join'
   const [name, setName] = useState(() => localStorage.getItem('st_username') || '');
 
@@ -45,6 +48,14 @@ export default function Home({ onJoinRoom }) {
     }
 
     localStorage.setItem('st_username', name.trim());
+    try {
+      sessionStorage.setItem(`st_admin_${finalRoomId}`, 'true');
+      if (createPassword.trim()) {
+        sessionStorage.setItem(`st_pass_${finalRoomId}`, createPassword.trim());
+      } else {
+        sessionStorage.removeItem(`st_pass_${finalRoomId}`);
+      }
+    } catch (e) {}
     onJoinRoom(finalRoomId, name.trim(), true, createPassword.trim());
   };
 
@@ -68,6 +79,14 @@ export default function Home({ onJoinRoom }) {
     }
 
     localStorage.setItem('st_username', name.trim());
+    try {
+      sessionStorage.removeItem(`st_admin_${sanitizedId}`);
+      if (joinPasswordInput.trim()) {
+        sessionStorage.setItem(`st_pass_${sanitizedId}`, joinPasswordInput.trim());
+      } else {
+        sessionStorage.removeItem(`st_pass_${sanitizedId}`);
+      }
+    } catch (e) {}
     onJoinRoom(sanitizedId, name.trim(), false, joinPasswordInput.trim());
   };
 

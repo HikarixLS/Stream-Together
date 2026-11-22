@@ -3,8 +3,12 @@ import Home from './components/Home';
 import Room from './components/Room';
 import { UserCheck, ArrowRight } from 'lucide-react';
 import { audioController } from './services/audio';
+import { getSessionUid } from './services/firebase';
 
 export default function App() {
+  // Đảm bảo session UID luôn sẵn sàng cho phiên làm việc hiện tại
+  useState(() => getSessionUid());
+
   const [roomId, setRoomId] = useState(() => {
     const hash = window.location.hash.replace(/^#\/?/, '').trim();
     return hash || null;
@@ -30,14 +34,45 @@ export default function App() {
   // Nếu người dùng vào qua link mời trực tiếp và chưa có tên hiển thị
   const [needsNamePrompt, setNeedsNamePrompt] = useState(false);
   const [tempName, setTempName] = useState('');
-  const [isCreator, setIsCreator] = useState(false);
-  const [initialPassword, setInitialPassword] = useState('');
+
+  // Khôi phục quyền Admin và Mật khẩu từ sessionStorage khi reload F5 / Ctrl + F5
+  const [isCreator, setIsCreator] = useState(() => {
+    const hash = window.location.hash.replace(/^#\/?/, '').trim();
+    if (!hash) return false;
+    try {
+      return sessionStorage.getItem(`st_admin_${hash}`) === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const [initialPassword, setInitialPassword] = useState(() => {
+    const hash = window.location.hash.replace(/^#\/?/, '').trim();
+    if (!hash) return '';
+    try {
+      return sessionStorage.getItem(`st_pass_${hash}`) || '';
+    } catch {
+      return '';
+    }
+  });
 
   // Lắng nghe thay đổi URL Hash
   useEffect(() => {
     const handleHashChange = () => {
       const hash = window.location.hash.replace(/^#\/?/, '').trim();
       setRoomId(hash || null);
+      if (hash) {
+        try {
+          setIsCreator(sessionStorage.getItem(`st_admin_${hash}`) === 'true');
+          setInitialPassword(sessionStorage.getItem(`st_pass_${hash}`) || '');
+        } catch {
+          setIsCreator(false);
+          setInitialPassword('');
+        }
+      } else {
+        setIsCreator(false);
+        setInitialPassword('');
+      }
     };
 
     window.addEventListener('hashchange', handleHashChange);
@@ -58,11 +93,29 @@ export default function App() {
     setIsCreator(creator);
     setInitialPassword(pass);
     localStorage.setItem('st_username', chosenName);
+    try {
+      if (creator) {
+        sessionStorage.setItem(`st_admin_${targetRoomId}`, 'true');
+      } else {
+        sessionStorage.removeItem(`st_admin_${targetRoomId}`);
+      }
+      if (pass) {
+        sessionStorage.setItem(`st_pass_${targetRoomId}`, pass);
+      } else {
+        sessionStorage.removeItem(`st_pass_${targetRoomId}`);
+      }
+    } catch (e) {}
     window.location.hash = targetRoomId;
     setRoomId(targetRoomId);
   };
 
   const handleLeaveRoom = () => {
+    if (roomId) {
+      try {
+        sessionStorage.removeItem(`st_admin_${roomId}`);
+        sessionStorage.removeItem(`st_pass_${roomId}`);
+      } catch (e) {}
+    }
     try {
       window.history.pushState(null, '', window.location.pathname);
     } catch (e) {
