@@ -85,11 +85,17 @@ export default function QualitySettingsModal({
                       </div>
                     </div>
 
-                    {/* Cảnh báo đặc biệt cho chế độ Ultra */}
+                    {/* Chú thích đặc biệt cho chế độ Ultra */}
                     {preset.id === 'ultra' && isSelected && (
-                      <div className="mt-2.5 pt-2 border-t border-amber-500/20 flex items-center gap-1.5 text-[11px] text-amber-300">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                        <span>Mẹo: Khuyên dùng cho 1–3 người xem để tránh vượt quá hạn mức TURN $0.05/GB.</span>
+                      <div className="mt-2.5 pt-2 border-t border-indigo-500/20 space-y-1.5 text-[11px]">
+                        <div className="flex items-center gap-1.5 text-indigo-300">
+                          <Zap className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+                          <span>Tích hợp <strong>GPU 2K Upscaler</strong>: Tự động nâng nét 2K bằng GPU WebGL2 cho màn hình ≤ 1080p, chống nhòe màu 4:2:0.</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 text-amber-300">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>Khuyên dùng cho 1–3 người xem để tiết kiệm băng thông.</span>
+                        </div>
                       </div>
                     )}
                   </div>

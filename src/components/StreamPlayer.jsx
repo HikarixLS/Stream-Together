@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Volume2, VolumeX, Maximize, Minimize, Star, Monitor, Play, Loader2, Wifi, AlertTriangle } from 'lucide-react';
+import { Volume2, VolumeX, Maximize, Minimize, RotateCcw, Monitor, Play, Loader2, Wifi, AlertTriangle } from 'lucide-react';
 import { audioController } from '../services/audio';
-import { getActiveVideoCodec } from '../services/webrtc';
+import { getActiveVideoCodec, getActiveLatencyMs } from '../services/webrtc';
 
 export default function StreamPlayer({
   id,
@@ -14,14 +14,18 @@ export default function StreamPlayer({
   contentHintLabel,
   connectionState = 'connected',
   peerConnection = null,
-  onStatsUpdate = null
+  onStatsUpdate = null,
+  onResetStream = null
 }) {
   const videoRef = useRef(null);
   const containerRef = useRef(null);
+  const idleTimerRef = useRef(null);
 
   const [volume, setVolume] = useState(100); // 0% -> 200%
   const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isIdleHidden, setIsIdleHidden] = useState(false);
+  const [isResetting, setIsResetting] = useState(false);
   const [hasAudio, setHasAudio] = useState(false);
   const [isVideoReady, setIsVideoReady] = useState(false);
   const [isAutoplayBlocked, setIsAutoplayBlocked] = useState(false);
@@ -31,6 +35,7 @@ export default function StreamPlayer({
     height: 0,
     fps: 0,
     codec: '',
+    latencyMs: null,
     resLabel: ''
   });
 
@@ -86,8 +91,16 @@ export default function StreamPlayer({
 
       // Đọc Codec từ RTCPeerConnection (outbound-rtp hoặc inbound-rtp)
       let currentCodec = '';
+      let currentLatency = null;
       if (peerConnection) {
-        currentCodec = await getActiveVideoCodec(peerConnection);
+        try {
+          const [codecRes, latencyRes] = await Promise.all([
+            getActiveVideoCodec(peerConnection),
+            getActiveLatencyMs(peerConnection)
+          ]);
+          currentCodec = codecRes;
+          currentLatency = latencyRes;
+        } catch (e) {}
       }
 
       let label = `${h}p`;
@@ -101,7 +114,8 @@ export default function StreamPlayer({
         height: h,
         fps,
         codec: currentCodec,
-        resLabel: `${label} (${w}×${h}) @ ${fps} FPS${currentCodec ? ` • ${currentCodec}` : ''}`
+        latencyMs: currentLatency,
+        resLabel: `${label} (${w}×${h}) @ ${fps} FPS${currentCodec ? ` • ${currentCodec}` : ''}${currentLatency !== null ? ` • ${currentLatency}ms` : ''}`
       };
 
       setStreamStats(statsObj);
@@ -224,17 +238,71 @@ export default function StreamPlayer({
 
   useEffect(() => {
     const handleFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const isFs = Boolean(document.fullscreenElement);
+      setIsFullscreen(isFs);
+      if (!isFs) {
+        setIsIdleHidden(false);
+      }
     };
     document.addEventListener('fullscreenchange', handleFsChange);
     return () => document.removeEventListener('fullscreenchange', handleFsChange);
   }, []);
+
+  // Tự động ẩn toàn bộ giao diện & con trỏ chuột sau 3 giây khi Fullscreen
+  useEffect(() => {
+    if (!isFullscreen) {
+      setIsIdleHidden(false);
+      if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
+      return;
+    }
+
+    const resetIdleTimer = () => {
+      setIsIdleHidden(false);
+      if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = setTimeout(() => {
+        setIsIdleHidden(true);
+      }, 3000);
+    };
+
+    resetIdleTimer();
+
+    const handleActivity = () => resetIdleTimer();
+    window.addEventListener('mousemove', handleActivity);
+    window.addEventListener('keydown', handleActivity);
+    window.addEventListener('touchstart', handleActivity);
+
+    return () => {
+      if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
+      window.removeEventListener('mousemove', handleActivity);
+      window.removeEventListener('keydown', handleActivity);
+      window.removeEventListener('touchstart', handleActivity);
+    };
+  }, [isFullscreen]);
+
+  // Xử lý Reset Stream
+  const handleResetClick = async (e) => {
+    e.stopPropagation();
+    if (isResetting) return;
+    setIsResetting(true);
+    if (typeof onResetStream === 'function') {
+      try {
+        await onResetStream(id, isLocal);
+      } catch (err) {
+        console.warn('Lỗi khi reset stream:', err);
+      }
+    }
+    setTimeout(() => {
+      setIsResetting(false);
+    }, 1000);
+  };
 
   return (
     <div
       ref={containerRef}
       onClick={handleManualPlay}
       className={`relative group bg-slate-950 rounded-2xl overflow-hidden border transition-all duration-300 shadow-2xl flex flex-col justify-center items-center ${
+        isFullscreen && isIdleHidden ? 'cursor-none' : ''
+      } ${
         isSpotlight
           ? 'w-full h-full border-indigo-500/50 ring-2 ring-indigo-500/30'
           : 'w-full h-full min-h-[260px] border-slate-800 hover:border-slate-700'
@@ -310,7 +378,13 @@ export default function StreamPlayer({
       )}
 
       {/* Header Overlay: Thông tin người phát & Huy hiệu Live */}
-      <div className="absolute top-3 left-3 right-3 flex items-center justify-between pointer-events-none opacity-90 group-hover:opacity-100 transition-opacity z-10">
+      <div
+        className={`absolute top-3 left-3 right-3 flex items-center justify-between transition-all duration-300 z-10 ${
+          isFullscreen && isIdleHidden
+            ? 'opacity-0 pointer-events-none'
+            : 'pointer-events-none opacity-90 group-hover:opacity-100'
+        }`}
+      >
         <div className="flex items-center gap-2 bg-slate-950/85 backdrop-blur-md px-3 py-1.5 rounded-full border border-slate-800 text-xs shadow-lg">
           <span className="relative flex h-2 w-2">
             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span>
@@ -325,11 +399,11 @@ export default function StreamPlayer({
             </span>
           )}
 
-          {/* Hiển thị Độ phân giải & FPS thực tế của người stream */}
+          {/* Hiển thị Độ phân giải & FPS & Codec & Latency thực tế */}
           {streamStats.width > 0 ? (
             <span
               className="flex items-center gap-1.5 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 shadow-sm"
-              title={`Độ phân giải thực tế: ${streamStats.width}×${streamStats.height} - Tần số quét: ${streamStats.fps} FPS${streamStats.codec ? ` - Codec: ${streamStats.codec}` : ''}`}
+              title={`Độ phân giải thực tế: ${streamStats.width}×${streamStats.height} - Tần số quét: ${streamStats.fps} FPS${streamStats.codec ? ` - Codec: ${streamStats.codec}` : ''}${streamStats.latencyMs !== null ? ` - Trễ: ${streamStats.latencyMs}ms` : ''}`}
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
               <span>{streamStats.width}×{streamStats.height}</span>
@@ -339,6 +413,12 @@ export default function StreamPlayer({
                 <>
                   <span className="text-indigo-400/60">•</span>
                   <span className="text-amber-300 font-bold">{streamStats.codec}</span>
+                </>
+              )}
+              {streamStats.latencyMs !== null && (
+                <>
+                  <span className="text-indigo-400/60">•</span>
+                  <span className="text-cyan-300 font-bold">{streamStats.latencyMs}ms</span>
                 </>
               )}
             </span>
@@ -364,21 +444,16 @@ export default function StreamPlayer({
           )}
         </div>
 
-        {/* Nút Spotlight & Fullscreen */}
+        {/* Nút Reset Stream & Fullscreen (Thay thế nút Ngôi sao Spotlight) */}
         <div className="flex items-center gap-1.5 pointer-events-auto bg-slate-950/85 backdrop-blur-md p-1 rounded-full border border-slate-800 shadow-lg">
-          {onToggleSpotlight && (
-            <button
-              onClick={onToggleSpotlight}
-              title={isSpotlight ? 'Bỏ phóng to' : 'Phóng to sân khấu (Spotlight)'}
-              className={`p-1.5 rounded-full transition-colors ${
-                isSpotlight
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800'
-              }`}
-            >
-              <Star className="w-4 h-4" />
-            </button>
-          )}
+          <button
+            onClick={handleResetClick}
+            disabled={isResetting}
+            title="Reset Stream (Khôi phục nhanh luồng phát khi đứng hình, đen màn hình)"
+            className="p-1.5 text-slate-300 hover:text-white hover:bg-slate-800 rounded-full transition-colors active:scale-95 disabled:opacity-50"
+          >
+            <RotateCcw className={`w-4 h-4 ${isResetting ? 'animate-spin text-indigo-400' : ''}`} />
+          </button>
 
           <button
             onClick={handleToggleFullscreen}
@@ -391,7 +466,13 @@ export default function StreamPlayer({
       </div>
 
       {/* Footer Overlay: Bộ chỉnh âm lượng 0% - 200% (Cho Viewer) hoặc Trạng thái phát (Cho Streamer) */}
-      <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between opacity-0 group-hover:opacity-100 transition-opacity duration-200 z-10 pointer-events-auto">
+      <div
+        className={`absolute bottom-3 left-3 right-3 flex items-center justify-between transition-all duration-300 z-10 ${
+          isFullscreen && isIdleHidden
+            ? 'opacity-0 pointer-events-none'
+            : 'opacity-0 group-hover:opacity-100 pointer-events-auto'
+        }`}
+      >
         {!isLocal ? (
           <div className="flex items-center gap-2.5">
             <div className="flex items-center gap-2.5 bg-slate-950/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-slate-800/80 shadow-2xl">
@@ -450,7 +531,7 @@ export default function StreamPlayer({
               )}
             </div>
 
-            {/* Độ phân giải, FPS & Codec cho người xem */}
+            {/* Độ phân giải, FPS, Codec & Latency cho người xem */}
             {streamStats.width > 0 && (
               <div className="hidden sm:flex items-center gap-1.5 bg-slate-950/90 backdrop-blur-md px-3 py-2 rounded-xl border border-slate-800/80 text-xs font-mono text-slate-300 shadow-2xl">
                 <Monitor className="w-3.5 h-3.5 text-indigo-400" />
@@ -463,6 +544,12 @@ export default function StreamPlayer({
                     <span className="text-amber-300 font-bold">{streamStats.codec}</span>
                   </>
                 )}
+                {streamStats.latencyMs !== null && (
+                  <>
+                    <span className="text-slate-500">•</span>
+                    <span className="text-cyan-300 font-bold">{streamStats.latencyMs}ms</span>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -472,7 +559,7 @@ export default function StreamPlayer({
             <span>Đang phát:</span>
             <span className="font-mono font-bold text-indigo-300">
               {streamStats.width > 0 
-                ? `${streamStats.width}×${streamStats.height} • ${streamStats.fps} FPS${streamStats.codec ? ` • ${streamStats.codec}` : ''}` 
+                ? `${streamStats.width}×${streamStats.height} • ${streamStats.fps} FPS${streamStats.codec ? ` • ${streamStats.codec}` : ''}${streamStats.latencyMs !== null ? ` • ${streamStats.latencyMs}ms` : ''}` 
                 : (qualityLabel || '1080p 60fps')}
             </span>
             {hasAudio && (

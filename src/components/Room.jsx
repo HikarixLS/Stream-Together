@@ -350,6 +350,14 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
     setSpotlightId(prev => prev === id ? null : id);
   };
 
+  // Khôi phục nhanh kết nối WebRTC (Reset Stream)
+  const handleResetStream = async (streamId, isLocal) => {
+    console.info(`[Room] Khôi phục luồng stream: ${streamId} (isLocal: ${isLocal})`);
+    if (meshManagerRef.current) {
+      await meshManagerRef.current.resetStream();
+    }
+  };
+
   // Rời phòng lập tức
   const handleLeaveRoom = () => {
     try {
@@ -531,10 +539,11 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 connectionState={spotlightStream.connectionState}
                 peerConnection={
                   spotlightStream.isLocal
-                    ? meshManagerRef.current?.getAnyPeerConnection()
+                    ? meshManagerRef.current?.getConnectedPeerConnection()
                     : meshManagerRef.current?.getPeerConnection(spotlightStream.id)
                 }
                 onStatsUpdate={(stats) => setActiveStats(stats)}
+                onResetStream={handleResetStream}
               />
             </div>
 
@@ -556,9 +565,10 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                       connectionState={s.connectionState}
                       peerConnection={
                         s.isLocal
-                          ? meshManagerRef.current?.getAnyPeerConnection()
+                          ? meshManagerRef.current?.getConnectedPeerConnection()
                           : meshManagerRef.current?.getPeerConnection(s.id)
                       }
+                      onResetStream={handleResetStream}
                     />
                   </div>
                 ))}
@@ -590,10 +600,11 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 connectionState={s.connectionState}
                 peerConnection={
                   s.isLocal
-                    ? meshManagerRef.current?.getAnyPeerConnection()
+                    ? meshManagerRef.current?.getConnectedPeerConnection()
                     : meshManagerRef.current?.getPeerConnection(s.id)
                 }
                 onStatsUpdate={idx === 0 ? (stats) => setActiveStats(stats) : undefined}
+                onResetStream={handleResetStream}
               />
             ))}
           </div>

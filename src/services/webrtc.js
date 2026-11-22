@@ -18,37 +18,77 @@ import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
 
 /**
  * Đọc định dạng Codec video thực tế đang hoạt động từ WebRTC getStats()
+ * Tự động kiểm tra encoderImplementation / decoderImplementation để phát hiện rơi về CPU
  * @param {RTCPeerConnection} pc
- * @returns {Promise<string>} Tên codec viết hoa (ví dụ 'AV1', 'VP9', 'H264', 'VP8') hoặc '' nếu chưa có
+ * @returns {Promise<string>} Tên codec viết hoa (ví dụ 'H264', 'VP9', 'AV1', 'AV1 (CPU)') hoặc '' nếu chưa có
  */
 export async function getActiveVideoCodec(pc) {
   if (!pc || typeof pc.getStats !== 'function') return '';
   try {
     const stats = await pc.getStats();
-    let codecId = null;
+    let targetReport = null;
 
-    // Duyệt qua report outbound-rtp hoặc inbound-rtp với kind === 'video'
+    // 1. Kiểm tra outbound-rtp (dành cho Streamer) có lưu lượng phát thực tế
     for (const report of stats.values()) {
       if (
-        (report.type === 'outbound-rtp' || report.type === 'inbound-rtp') &&
+        report.type === 'outbound-rtp' &&
         (report.kind === 'video' || report.mediaType === 'video') &&
-        report.codecId
+        report.codecId &&
+        (report.bytesSent > 0 || report.framesEncoded > 0)
       ) {
-        codecId = report.codecId;
+        targetReport = report;
         break;
       }
     }
 
-    if (codecId && stats.has(codecId)) {
-      const codecReport = stats.get(codecId);
-      if (codecReport && codecReport.mimeType) {
-        // mimeType dạng "video/AV1", "video/H264", "video/VP9", "video/VP8"
-        const parts = codecReport.mimeType.split('/');
-        return (parts[1] || parts[0]).toUpperCase();
+    // 2. Kiểm tra inbound-rtp (dành cho Viewer) có lưu lượng nhận thực tế
+    if (!targetReport) {
+      for (const report of stats.values()) {
+        if (
+          report.type === 'inbound-rtp' &&
+          (report.kind === 'video' || report.mediaType === 'video') &&
+          report.codecId &&
+          (report.bytesReceived > 0 || report.framesDecoded > 0)
+        ) {
+          targetReport = report;
+          break;
+        }
       }
     }
 
-    // Fallback: tìm trong các codec reports
+    // 3. Fallback: duyệt report rtp video bất kỳ có codecId
+    if (!targetReport) {
+      for (const report of stats.values()) {
+        if (
+          (report.type === 'outbound-rtp' || report.type === 'inbound-rtp') &&
+          (report.kind === 'video' || report.mediaType === 'video') &&
+          report.codecId
+        ) {
+          targetReport = report;
+          break;
+        }
+      }
+    }
+
+    if (targetReport && targetReport.codecId && stats.has(targetReport.codecId)) {
+      const codecReport = stats.get(targetReport.codecId);
+      if (codecReport && codecReport.mimeType) {
+        // mimeType dạng "video/H264", "video/VP9", "video/AV1", "video/VP8"
+        const parts = codecReport.mimeType.split('/');
+        const codecName = (parts[1] || parts[0]).toUpperCase();
+
+        // Kiểm tra xem codec có đang chạy bằng CPU phần mềm không
+        const impl = (targetReport.encoderImplementation || targetReport.decoderImplementation || '').toLowerCase();
+        const isCpu = impl.includes('libaom') || impl.includes('libvpx') || impl.includes('openh264') || impl.includes('dav1d') || impl.includes('software');
+
+        if (isCpu) {
+          return `${codecName} (CPU)`;
+        }
+        return codecName;
+      }
+    }
+
+    // 4. Fallback duyệt trực tiếp codec report
     for (const report of stats.values()) {
       if (report.type === 'codec' && report.mimeType && report.mimeType.toLowerCase().startsWith('video/')) {
         const parts = report.mimeType.split('/');
@@ -65,25 +105,115 @@ export async function getActiveVideoCodec(pc) {
 }
 
 /**
- * Đặt thứ tự ưu tiên Codec: AV1 -> VP9 -> H.264 -> VP8
- * Giữ nguyên H.264 để thiết bị di động (iPhone / Android) và máy tính yếu luôn giải mã phần cứng mượt mà
+ * Đọc thời gian trễ mạng (Round Trip Time) theo mili-giây từ RTCPeerConnection stats
+ * @param {RTCPeerConnection} pc
+ * @returns {Promise<number|null>} số ms hoặc null nếu chưa có
  */
-export function applyCodecPreferences(pc) {
-  if (typeof RTCRtpSender.getCapabilities !== 'function') return;
+export async function getActiveLatencyMs(pc) {
+  if (!pc || typeof pc.getStats !== 'function') return null;
+  try {
+    const stats = await pc.getStats();
+    for (const report of stats.values()) {
+      if (
+        report.type === 'candidate-pair' &&
+        (report.state === 'succeeded' || report.nominated === true)
+      ) {
+        if (typeof report.currentRoundTripTime === 'number') {
+          return Math.round(report.currentRoundTripTime * 1000);
+        }
+      }
+    }
+  } catch (e) {
+    console.debug('[WebRTC] getActiveLatencyMs error:', e);
+  }
+  return null;
+}
+
+// Cache thứ tự Codec ưu tiên phần cứng GPU
+let cachedPreferredCodecs = null;
+
+/**
+ * Kiểm tra tăng tốc phần cứng GPU qua navigator.mediaCapabilities
+ * Tự động xếp các codec có GPU (H264, VP9 trên GTX 16 Series) lên đầu, đẩy codec chỉ có CPU (AV1) xuống sau
+ */
+export async function getHardwareSortedCodecs() {
+  if (cachedPreferredCodecs) return cachedPreferredCodecs;
+
+  if (typeof RTCRtpSender.getCapabilities !== 'function') return [];
+  const capabilities = RTCRtpSender.getCapabilities('video');
+  if (!capabilities || !capabilities.codecs) return [];
+
+  const codecs = capabilities.codecs;
+  const av1Codecs = codecs.filter(c => c.mimeType.toLowerCase() === 'video/av1');
+  const vp9Codecs = codecs.filter(c => c.mimeType.toLowerCase() === 'video/vp9');
+  const h264Codecs = codecs.filter(c => c.mimeType.toLowerCase() === 'video/h264');
+  const otherCodecs = codecs.filter(
+    c => !['video/av1', 'video/vp9', 'video/h264'].includes(c.mimeType.toLowerCase())
+  );
+
+  const checkPowerEfficient = async (contentType) => {
+    if (!navigator.mediaCapabilities || typeof navigator.mediaCapabilities.encodingInfo !== 'function') {
+      return false;
+    }
+    try {
+      const info = await navigator.mediaCapabilities.encodingInfo({
+        type: 'webrtc',
+        video: {
+          contentType,
+          width: 1920,
+          height: 1080,
+          bitrate: 6000000,
+          framerate: 60
+        }
+      });
+      return info.powerEfficient === true;
+    } catch {
+      return false;
+    }
+  };
+
+  let av1Hw = false;
+  let vp9Hw = false;
+  let h264Hw = false;
 
   try {
-    const capabilities = RTCRtpSender.getCapabilities('video');
-    if (!capabilities || !capabilities.codecs) return;
+    [av1Hw, vp9Hw, h264Hw] = await Promise.all([
+      av1Codecs.length > 0 ? checkPowerEfficient('video/AV1; codecs="av01.0.08M.10"') : false,
+      vp9Codecs.length > 0 ? checkPowerEfficient('video/VP9; codecs="vp09.00.10.08"') : false,
+      h264Codecs.length > 0 ? checkPowerEfficient('video/H264; codecs="42e01f"') : false
+    ]);
+  } catch (e) {
+    console.debug('[WebRTC] MediaCapabilities check error:', e);
+  }
 
-    const av1Codecs = capabilities.codecs.filter(c => c.mimeType.toLowerCase() === 'video/av1');
-    const vp9Codecs = capabilities.codecs.filter(c => c.mimeType.toLowerCase() === 'video/vp9');
-    const h264Codecs = capabilities.codecs.filter(c => c.mimeType.toLowerCase() === 'video/h264');
-    const otherCodecs = capabilities.codecs.filter(
-      c => !['video/av1', 'video/vp9', 'video/h264'].includes(c.mimeType.toLowerCase())
-    );
+  console.info(`[WebRTC Codec GPU Check] H264: ${h264Hw ? 'GPU' : 'CPU'}, VP9: ${vp9Hw ? 'GPU' : 'CPU'}, AV1: ${av1Hw ? 'GPU' : 'CPU'}`);
 
-    // Ưu tiên AV1 -> VP9 -> H264 -> Các codec khác
-    const preferredCodecs = [...av1Codecs, ...vp9Codecs, ...h264Codecs, ...otherCodecs];
+  const hwGroup = [];
+  const swGroup = [];
+
+  // Thứ tự ưu tiên phần cứng chuẩn
+  if (av1Hw) hwGroup.push(...av1Codecs); else swGroup.push(...av1Codecs);
+  if (vp9Hw) hwGroup.push(...vp9Codecs); else swGroup.push(...vp9Codecs);
+  if (h264Hw) hwGroup.push(...h264Codecs); else swGroup.push(...h264Codecs);
+
+  if (hwGroup.length === 0) {
+    // Nếu cả 3 đều không báo hw, ưu tiên H264 -> VP9 -> AV1 để tránh CPU quá tải
+    cachedPreferredCodecs = [...h264Codecs, ...vp9Codecs, ...av1Codecs, ...otherCodecs];
+  } else {
+    // Đẩy codec có GPU lên đầu danh sách
+    cachedPreferredCodecs = [...hwGroup, ...swGroup, ...otherCodecs];
+  }
+
+  return cachedPreferredCodecs;
+}
+
+/**
+ * Đặt thứ tự ưu tiên Codec dựa trên khả năng tăng tốc GPU thực tế của máy
+ */
+export async function applyCodecPreferences(pc) {
+  try {
+    const preferredCodecs = await getHardwareSortedCodecs();
+    if (!preferredCodecs || preferredCodecs.length === 0) return;
 
     const transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
     for (const tr of transceivers) {
@@ -95,6 +225,215 @@ export function applyCodecPreferences(pc) {
     }
   } catch (err) {
     console.warn('[WebRTC] Không thể đặt codec preferences:', err);
+  }
+}
+
+/**
+ * Bộ phóng đại GPU 2K Upscaler sử dụng WebGL2 và Web Worker
+ * - Tự động phóng đại nguồn video < 2560px lên chuẩn 2K (2560px chiều rộng, chiều cao chẵn)
+ * - Sử dụng Fragment Shader làm sắc nét Unsharp Mask khử nhòe màu YUV 4:2:0
+ * - Web Worker phát nhịp 60fps chống bóp 1 FPS khi streamer chuyển sang cửa sổ game/phim khác
+ */
+export class GpuUpscaler {
+  constructor() {
+    this.canvas = null;
+    this.gl = null;
+    this.video = null;
+    this.worker = null;
+    this.workerUrl = null;
+    this.upscaledStream = null;
+    this.upscaledTrack = null;
+    this.program = null;
+    this.texture = null;
+    this.targetWidth = 2560;
+    this.targetHeight = 1440;
+    this.isRunning = false;
+  }
+
+  async start(rawTrack, rawStream) {
+    this.stop();
+
+    const settings = rawTrack.getSettings ? rawTrack.getSettings() : {};
+    const rawWidth = settings.width || 1920;
+    const rawHeight = settings.height || 1080;
+
+    // Giữ nguyên tỷ lệ khung hình và làm tròn chiều cao về số chẵn
+    const scale = 2560 / rawWidth;
+    this.targetWidth = 2560;
+    this.targetHeight = Math.round((rawHeight * scale) / 2) * 2;
+
+    console.info(`[GPU 2K Upscaler] Bật bộ phóng đại GPU WebGL2: ${rawWidth}×${rawHeight} -> ${this.targetWidth}×${this.targetHeight} 60fps`);
+
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = this.targetWidth;
+    this.canvas.height = this.targetHeight;
+    this.gl = this.canvas.getContext('webgl2', {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      preserveDrawingBuffer: false,
+      powerPreference: 'high-performance'
+    });
+
+    if (!this.gl) {
+      console.warn('[GPU 2K Upscaler] WebGL2 không khả dụng, sử dụng luồng gốc.');
+      return null;
+    }
+
+    const gl = this.gl;
+
+    const vsSource = `#version 300 es
+in vec2 a_position;
+in vec2 a_texCoord;
+out vec2 v_texCoord;
+void main() {
+  gl_Position = vec4(a_position, 0.0, 1.0);
+  v_texCoord = a_texCoord;
+}`;
+
+    const fsSource = `#version 300 es
+precision highp float;
+in vec2 v_texCoord;
+out vec4 fragColor;
+uniform sampler2D u_image;
+uniform vec2 u_step;
+
+void main() {
+  vec4 center = texture(u_image, v_texCoord);
+  vec4 up = texture(u_image, v_texCoord + vec2(0.0, -u_step.y));
+  vec4 down = texture(u_image, v_texCoord + vec2(0.0, u_step.y));
+  vec4 left = texture(u_image, v_texCoord + vec2(-u_step.x, 0.0));
+  vec4 right = texture(u_image, v_texCoord + vec2(u_step.x, 0.0));
+
+  vec4 blur = (up + down + left + right) * 0.25;
+  vec4 sharpened = center + (center - blur) * 0.40;
+  fragColor = clamp(sharpened, 0.0, 1.0);
+}`;
+
+    const createShader = (type, source) => {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      return shader;
+    };
+
+    const vs = createShader(gl.VERTEX_SHADER, vsSource);
+    const fs = createShader(gl.FRAGMENT_SHADER, fsSource);
+    this.program = gl.createProgram();
+    gl.attachShader(this.program, vs);
+    gl.attachShader(this.program, fs);
+    gl.linkProgram(this.program);
+    gl.useProgram(this.program);
+
+    const positionBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      -1, -1,
+       1, -1,
+      -1,  1,
+       1,  1,
+    ]), gl.STATIC_DRAW);
+
+    const posAttr = gl.getAttribLocation(this.program, 'a_position');
+    gl.enableVertexAttribArray(posAttr);
+    gl.vertexAttribPointer(posAttr, 2, gl.FLOAT, false, 0, 0);
+
+    const texCoordBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, texCoordBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      0, 1,
+      1, 1,
+      0, 0,
+      1, 0,
+    ]), gl.STATIC_DRAW);
+
+    const texAttr = gl.getAttribLocation(this.program, 'a_texCoord');
+    gl.enableVertexAttribArray(texAttr);
+    gl.vertexAttribPointer(texAttr, 2, gl.FLOAT, false, 0, 0);
+
+    this.texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+    const stepLoc = gl.getUniformLocation(this.program, 'u_step');
+    gl.uniform2f(stepLoc, 1.0 / this.targetWidth, 1.0 / this.targetHeight);
+
+    this.video = document.createElement('video');
+    this.video.muted = true;
+    this.video.playsInline = true;
+    this.video.srcObject = new MediaStream([rawTrack]);
+    await this.video.play().catch(() => {});
+
+    // Web Worker phát nhịp 60 FPS
+    const workerBlob = new Blob([
+      `let timer = null;
+      self.onmessage = function(e) {
+        if (e.data === 'start') {
+          if (!timer) timer = setInterval(() => self.postMessage('tick'), 16.66);
+        } else if (e.data === 'stop') {
+          if (timer) { clearInterval(timer); timer = null; }
+        }
+      };`
+    ], { type: 'application/javascript' });
+    this.workerUrl = URL.createObjectURL(workerBlob);
+    this.worker = new Worker(this.workerUrl);
+
+    this.isRunning = true;
+    this.worker.onmessage = () => {
+      if (!this.isRunning || !this.video || this.video.readyState < 2 || !this.gl) return;
+      try {
+        gl.viewport(0, 0, this.targetWidth, this.targetHeight);
+        gl.bindTexture(gl.TEXTURE_2D, this.texture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.video);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      } catch (err) {}
+    };
+    this.worker.postMessage('start');
+
+    this.upscaledStream = this.canvas.captureStream(60);
+    this.upscaledTrack = this.upscaledStream.getVideoTracks()[0];
+    if (this.upscaledTrack) {
+      this.upscaledTrack.contentHint = rawTrack.contentHint || 'detail';
+    }
+
+    return this.upscaledTrack;
+  }
+
+  stop() {
+    this.isRunning = false;
+    if (this.worker) {
+      try {
+        this.worker.postMessage('stop');
+        this.worker.terminate();
+      } catch {}
+      this.worker = null;
+    }
+    if (this.workerUrl) {
+      try { URL.revokeObjectURL(this.workerUrl); } catch {}
+      this.workerUrl = null;
+    }
+    if (this.upscaledTrack) {
+      try { this.upscaledTrack.stop(); } catch {}
+      this.upscaledTrack = null;
+    }
+    this.upscaledStream = null;
+    if (this.video) {
+      try {
+        this.video.pause();
+        this.video.srcObject = null;
+      } catch {}
+      this.video = null;
+    }
+    if (this.gl) {
+      try {
+        this.gl.getExtension('WEBGL_lose_context')?.loseContext();
+      } catch {}
+      this.gl = null;
+    }
+    this.canvas = null;
   }
 }
 
@@ -147,13 +486,23 @@ export async function applySenderQualitySettings(pc, videoTrack, presetKey = 'hi
     await videoSender.setParameters(params);
     console.info(`[WebRTC] Áp dụng chất lượng sender: ${preset.name} | scaleDown: ${scaleDown} | FPS: ${targetFps} | Bitrate: ${(preset.maxBitrate / 1e6).toFixed(1)} Mbps`);
 
-    // 5. Kích hoạt Keyframe (IDR) tức thì bằng cách replaceTrack lại chính videoTrack
+    // 5. Kích hoạt Keyframe (IDR) tức thì: Chromium bỏ qua replaceTrack nếu track giống hệt.
+    // Ép phát sinh Keyframe IDR thực sự bằng cách replace sang cloned track rồi chuyển lại active track.
     // Giúp decoder của người xem nhận biết độ phân giải mới ngay lập tức mà không bị nhòe hình hoặc kẹt buffer cũ
     if (videoTrack) {
       try {
-        await videoSender.replaceTrack(videoTrack);
+        if (typeof videoTrack.clone === 'function') {
+          const clonedTrack = videoTrack.clone();
+          await videoSender.replaceTrack(clonedTrack);
+          await videoSender.replaceTrack(videoTrack);
+          clonedTrack.stop();
+        } else {
+          await videoSender.replaceTrack(videoTrack);
+        }
       } catch (e) {
-        // Fallback an toàn
+        try {
+          await videoSender.replaceTrack(videoTrack);
+        } catch {}
       }
     }
   } catch (err) {
@@ -193,6 +542,10 @@ export class MeshManager {
 
     this.peers = new Map(); // otherUid -> peerEntry
     this.localStream = null;
+    this.rawStream = null;
+    this.rawVideoTrack = null;
+    this.activeVideoTrack = null;
+    this.gpuUpscaler = new GpuUpscaler();
     this.currentPresetKey = 'high';
     this.currentHintKey = 'detail';
     this.isScreenSharing = false;
@@ -210,13 +563,30 @@ export class MeshManager {
   }
 
   /**
-   * Lấy một RTCPeerConnection bất kỳ đang hoạt động (dùng cho Streamer đọc codec đang encode gửi đi)
+   * Lấy một RTCPeerConnection bất kỳ đang hoạt động
    */
   getAnyPeerConnection() {
     for (const peerEntry of this.peers.values()) {
       if (peerEntry.pc) return peerEntry.pc;
     }
     return null;
+  }
+
+  /**
+   * Lấy RTCPeerConnection của một peer bất kỳ đang có trạng thái 'connected'
+   * Dùng cho Streamer đọc codec và latency RTT gửi đi
+   */
+  getConnectedPeerConnection() {
+    for (const peerEntry of this.peers.values()) {
+      if (
+        peerEntry.pc &&
+        (peerEntry.pc.connectionState === 'connected' ||
+          peerEntry.pc.iceConnectionState === 'connected')
+      ) {
+        return peerEntry.pc;
+      }
+    }
+    return this.getAnyPeerConnection();
   }
 
   /**
@@ -506,16 +876,37 @@ export class MeshManager {
       });
     }
 
-    this.localStream = stream;
+    this.rawStream = stream;
+    this.rawVideoTrack = stream.getVideoTracks()[0];
     this.isScreenSharing = true;
 
-    const videoTrack = stream.getVideoTracks()[0];
-    if (videoTrack) {
-      videoTrack.contentHint = hint.hint;
-      videoTrack.onended = () => {
+    if (this.rawVideoTrack) {
+      this.rawVideoTrack.contentHint = hint.hint;
+      this.rawVideoTrack.onended = () => {
         this.stopScreenShare();
       };
     }
+
+    // 2. Bộ phóng đại GPU 2K Upscaler (WebGL2 + Web Worker) cho mức Ultra
+    let finalVideoTrack = this.rawVideoTrack;
+    if (presetKey === 'ultra' && this.rawVideoTrack) {
+      const settings = typeof this.rawVideoTrack.getSettings === 'function' ? this.rawVideoTrack.getSettings() : {};
+      const nativeWidth = settings.width || (typeof window !== 'undefined' && window.screen ? window.screen.width : 1920);
+      if (nativeWidth < 2560) {
+        const upscaled = await this.gpuUpscaler.start(this.rawVideoTrack, this.rawStream);
+        if (upscaled) finalVideoTrack = upscaled;
+      }
+    }
+    this.activeVideoTrack = finalVideoTrack;
+
+    if (this.activeVideoTrack) {
+      this.activeVideoTrack.contentHint = hint.hint;
+    }
+
+    const audioTracks = this.rawStream ? this.rawStream.getAudioTracks() : [];
+    this.localStream = new MediaStream(
+      this.activeVideoTrack ? [this.activeVideoTrack, ...audioTracks] : [...audioTracks]
+    );
 
     // Thêm tracks vào toàn bộ các peer kết nối trong phòng
     // Nhờ W3C Perfect Negotiation, việc gọi addTrack sẽ tự động kích hoạt pc.onnegotiationneeded
@@ -523,32 +914,43 @@ export class MeshManager {
       const pc = peerEntry.pc;
       const senders = pc.getSenders();
 
-      stream.getTracks().forEach(track => {
+      this.localStream.getTracks().forEach(track => {
         const existingSender = senders.find(s => s.track && s.track.kind === track.kind);
         if (existingSender) {
           existingSender.replaceTrack(track);
         } else {
-          pc.addTrack(track, stream);
+          pc.addTrack(track, this.localStream);
         }
       });
 
-      await applySenderQualitySettings(pc, videoTrack, presetKey, hintKey);
+      applyCodecPreferences(pc);
+      await applySenderQualitySettings(pc, this.activeVideoTrack, presetKey, hintKey);
     }
 
-    return stream;
+    return this.localStream;
   }
 
   /**
-   * Dừng chia sẻ màn hình
+   * Dừng chia sẻ màn hình và giải phóng GPU Upscaler
    */
   stopScreenShare() {
-    if (!this.localStream) return;
+    if (this.gpuUpscaler) {
+      this.gpuUpscaler.stop();
+    }
 
-    this.localStream.getTracks().forEach(track => {
+    if (this.rawStream) {
+      this.rawStream.getTracks().forEach(track => {
+        try {
+          track.stop();
+        } catch (e) {}
+      });
+    }
+
+    if (this.activeVideoTrack && this.activeVideoTrack !== this.rawVideoTrack) {
       try {
-        track.stop();
+        this.activeVideoTrack.stop();
       } catch (e) {}
-    });
+    }
 
     for (const [otherUid, peerEntry] of this.peers.entries()) {
       const pc = peerEntry.pc;
@@ -563,32 +965,97 @@ export class MeshManager {
       });
     }
 
+    this.rawStream = null;
+    this.rawVideoTrack = null;
+    this.activeVideoTrack = null;
     this.localStream = null;
     this.isScreenSharing = false;
   }
 
   /**
    * Thay đổi Preset chất lượng trực tiếp trong lúc đang stream
-   * Áp dụng scaleResolutionDownBy, bitrate, maxFramerate và maintain-resolution tức thì
+   * - Bật / tắt bộ phóng đại GPU 2K Upscaler khi chuyển sang hoặc rời khỏi Ultra
+   * - Áp dụng scaleResolutionDownBy, bitrate, maxFramerate và maintain-resolution tức thì
+   * - Ép phát sinh Keyframe IDR thực sự mà không cần người xem F5 lại trang
    */
   async updateQualityPreset(presetKey) {
     this.currentPresetKey = presetKey;
     const preset = QUALITY_PRESETS[presetKey];
     if (!preset) return;
 
-    if (this.localStream) {
-      const videoTrack = this.localStream.getVideoTracks()[0];
-      if (videoTrack && typeof videoTrack.applyConstraints === 'function') {
+    if (this.rawStream && this.rawVideoTrack) {
+      if (typeof this.rawVideoTrack.applyConstraints === 'function') {
         try {
           const fps = preset.constraints?.frameRate?.ideal || 60;
-          await videoTrack.applyConstraints({ frameRate: { ideal: fps, max: fps } });
-        } catch (err) {
-          // Bỏ qua nếu browser không hỗ trợ đổi fps capture trực tiếp
-        }
+          await this.rawVideoTrack.applyConstraints({ frameRate: { ideal: fps, max: fps } });
+        } catch (err) {}
       }
 
+      // Xử lý bật/tắt GPU 2K Upscaler khi đổi sang hoặc thoát khỏi mức Ultra
+      const settings = typeof this.rawVideoTrack.getSettings === 'function' ? this.rawVideoTrack.getSettings() : {};
+      const nativeWidth = settings.width || (typeof window !== 'undefined' && window.screen ? window.screen.width : 1920);
+
+      let targetVideoTrack = this.rawVideoTrack;
+      if (presetKey === 'ultra' && nativeWidth < 2560) {
+        if (!this.gpuUpscaler.isRunning) {
+          const upscaled = await this.gpuUpscaler.start(this.rawVideoTrack, this.rawStream);
+          if (upscaled) targetVideoTrack = upscaled;
+        } else {
+          targetVideoTrack = this.gpuUpscaler.upscaledTrack || this.rawVideoTrack;
+        }
+      } else {
+        if (this.gpuUpscaler.isRunning) {
+          this.gpuUpscaler.stop();
+        }
+        targetVideoTrack = this.rawVideoTrack;
+      }
+
+      this.activeVideoTrack = targetVideoTrack;
+      if (this.activeVideoTrack) {
+        this.activeVideoTrack.contentHint = CONTENT_HINTS[this.currentHintKey]?.hint || 'detail';
+      }
+
+      const audioTracks = this.rawStream.getAudioTracks();
+      this.localStream = new MediaStream([this.activeVideoTrack, ...audioTracks]);
+
       for (const [otherUid, peerEntry] of this.peers.entries()) {
-        await applySenderQualitySettings(peerEntry.pc, videoTrack, presetKey, this.currentHintKey);
+        const pc = peerEntry.pc;
+        const videoSender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+        if (videoSender) {
+          try {
+            await videoSender.replaceTrack(this.activeVideoTrack);
+          } catch (e) {}
+        }
+        applyCodecPreferences(pc);
+        await applySenderQualitySettings(pc, this.activeVideoTrack, presetKey, this.currentHintKey);
+      }
+    }
+  }
+
+  /**
+   * Reset Stream để khôi phục nhanh kết nối WebRTC khi đứng hình hoặc nghẽn mạng
+   * - Kích hoạt IDR Keyframe tức thì
+   * - Tái đàm phán ICE restart
+   * - Thiết lập lại encoder parameters
+   */
+  async resetStream() {
+    console.info('[WebRTC] Resetting stream connection...');
+    for (const [otherUid, peerEntry] of this.peers.entries()) {
+      const pc = peerEntry.pc;
+      if (!pc) continue;
+
+      applyCodecPreferences(pc);
+
+      if (this.activeVideoTrack) {
+        await applySenderQualitySettings(pc, this.activeVideoTrack, this.currentPresetKey, this.currentHintKey);
+      }
+
+      if (typeof pc.restartIce === 'function') {
+        try {
+          pc.restartIce();
+        } catch (e) {
+          console.debug('[WebRTC] restartIce not supported or failed:', e);
+        }
       }
     }
   }

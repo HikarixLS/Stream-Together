@@ -76,21 +76,28 @@ graph TD
   - *Xem phim* (`contentHint = 'motion'`): Tối ưu khung hình chuyển động siêu mượt.
 - **Khắc phục lỗi mờ hình khi đổi chất lượng:**
   - Áp dụng `degradationPreference: 'maintain-resolution'` cho encoder, ép WebRTC không được tự động bóp nhòe điểm ảnh khi thay đổi bitrate.
-  - Tự động kích hoạt Keyframe (IDR frame) tức thì qua `sender.replaceTrack()` giúp bộ giải mã của người xem nhận biết và hiển thị độ phân giải mới ngay lập tức mà không bị nhòe hình.
+  - Tự động kích hoạt Keyframe (IDR frame) tức thì qua kỹ thuật tráo track (`videoSender.replaceTrack(clonedTrack) -> replaceTrack(videoTrack)`) giúp bộ giải mã của người xem nhận biết và hiển thị độ phân giải mới ngay lập tức mà không cần F5.
+- **Tích hợp GPU 2K Upscaler (WebGL2 + Web Worker):**
+  - Tự động kích hoạt khi chọn mức **Ultra (2K/4K 60fps – 18 Mbps)** trên các màn hình ≤ 1080p, phóng đại khung hình lên 2560px qua shader unsharp mask làm nét bề mặt, khử nhòe màu chroma 4:2:0.
+  - Nhịp hiển thị 60fps được điều phối bởi Web Worker độc lập, chống hiện tượng trình duyệt bóp FPS xuống 1 FPS khi streamer chuyển tab sang game/phim.
 
-### 3. Giám Sát Độ Phân Giải & FPS Thời Gian Thực (Real-time Stats)
-- **Huy hiệu trên khung hình:** Hiển thị trực tiếp kích thước video và FPS đo được trên đầu khung stream:
-  - Ví dụ: `🔴 Hikari [1920×1080 @ 60fps] P2P Live`
-- **Bộ đếm thời gian thực:** Sử dụng API `video.getVideoPlaybackQuality()` tính toán FPS thực tế giải mã (1 giây/lần), phản hồi ngay khi streamer đổi cài đặt hoặc đổi kích thước màn hình.
-- **Thanh điều khiển:** Người xem thấy thông số chi tiết `🖥️ 1920×1080 • 60 FPS`. Trong danh sách thành viên hiển thị mức phát của streamer: `Live (1080p 60fps)`.
+### 3. Giám Sát Thông Số Kỹ Thuật Thời Gian Thực (Real-time Stats: Res, FPS, Codec, Latency)
+- **Huy hiệu trực tiếp trên khung hình & thanh điều khiển:**
+  - Ví dụ: `🔴 Hikari [2560×1440 @ 60fps • H264 • 18ms] P2P Live`
+- **Nhận diện Codec phần cứng GPU:**
+  - Sử dụng `navigator.mediaCapabilities.encodingInfo` tự động ưu tiên các codec có tăng tốc phần cứng GPU (`H264`, `VP9` trên NVIDIA GTX 16 Series / Turing) và đẩy codec thuần CPU (như AV1) xuống sau để tránh quá tải CPU.
+  - Đọc chính xác codec đang encode/decode từ `pc.getStats()`, tự động gắn nhãn `(CPU)` nếu codec rơi về encoder phần mềm (`libaom`, `libvpx`, `openh264`, `dav1d`).
+- **Đo độ trễ mạng trực tiếp (`ms`):**
+  - Trích xuất thời gian Round Trip Time (`currentRoundTripTime * 1000`) từ candidate-pair WebRTC đang hoạt động và cập nhật mỗi giây.
 
-### 4. Xử Lý Âm Thanh Nâng Cao (Web Audio Booster)
-- Thu trực tiếp âm thanh hệ thống và tiếng game/video (`getDisplayMedia({ audio: true })`), không xin quyền micro để giữ không gian riêng tư.
+### 4. Xử Lý Âm Thanh Nâng Cao (Web Audio Booster & Window Audio)
+- Tách riêng âm thanh cửa sổ (`windowAudio: 'window'`), gợi ý chế độ Cửa sổ (`displaySurface: 'window'`) để loại bỏ tạp âm từ Discord/app nền và hỗ trợ Fullscreen sạch 100%.
 - **Khuếch đại âm lượng 0% – 200%:** Tích hợp `GainNode` của Web Audio API cho phép tăng âm lượng lên gấp đôi (+Boost) cho những luồng phim hoặc game có âm lượng gốc quá bé.
 
 ### 5. Giao Diện Người Dùng (UI/UX)
 - Giao diện Sân khấu điện ảnh (Cinematic Stage) với chế độ **Spotlight (Phóng to stream được chọn)** và **Fullscreen (Toàn màn hình)**.
-- Màn hình kết nối mượt mà với thông báo nhận diện thông minh nếu kết nối bị kẹt do tường lửa nhà mạng.
+- **Nút Reset Stream:** Thay thế nút Ngôi sao (Spotlight) ở góc trên bên phải player, giúp khôi phục nhanh kết nối WebRTC (phát Keyframe IDR mới, khởi động lại ICE restart) khi gặp lỗi đứng hình, đen màn hình hoặc kẹt độ phân giải.
+- **Tự động ẩn toàn bộ giao diện & con trỏ chuột sau 3 giây khi Fullscreen:** Ẩn toàn bộ thanh công cụ, huy hiệu thông số, nút bấm và con trỏ chuột khi không có thao tác chuột/phím ở chế độ toàn màn hình, hiện lại tức thì ngay khi di chuột.
 
 ---
 

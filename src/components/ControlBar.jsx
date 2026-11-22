@@ -300,15 +300,15 @@ export default function ControlBar({
             </span>
           </button>
 
-          {/* Dòng thông số kỹ thuật thực tế dưới thanh điều khiển: 🖥️ 1920×1080 • 60 FPS • AV1 */}
+          {/* Dòng thông số kỹ thuật thực tế dưới thanh điều khiển: 🖥️ 1920×1080 • 60 FPS • H264 • 18ms */}
           {activeStats && activeStats.width > 0 && (
             <div
               className="hidden lg:flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-mono text-slate-300 shadow-sm"
-              title="Thông số kỹ thuật thực tế: Độ phân giải • FPS • Codec"
+              title="Thông số kỹ thuật thực tế: Độ phân giải • FPS • Codec • Độ trễ"
             >
               <Monitor className="w-3.5 h-3.5 text-indigo-400" />
               <span>
-                {activeStats.width}×{activeStats.height} • {activeStats.fps} FPS{activeStats.codec ? ` • ${activeStats.codec}` : ''}
+                {activeStats.width}×{activeStats.height} • {activeStats.fps} FPS{activeStats.codec ? ` • ${activeStats.codec}` : ''}{activeStats.latencyMs !== null && activeStats.latencyMs !== undefined ? ` • ${activeStats.latencyMs}ms` : ''}
               </span>
             </div>
           )}
