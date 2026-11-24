@@ -381,6 +381,38 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
     };
   }, [peers, spotlightId, myUid]);
 
+  // 3. Tự động đồng bộ lại luồng nếu peer đã bật Live (isSharing: true) trên Firebase nhưng Viewer chưa nhận được video track
+  useEffect(() => {
+    const sharingPeers = Object.values(peers || {}).filter(
+      (p) => p && p.uid && p.uid !== myUid && p.isSharing
+    );
+
+    const missingPeers = sharingPeers.filter((p) => {
+      const stream = remoteStreams[p.uid];
+      const hasLiveVideo = stream && stream.getVideoTracks().some((t) => t.readyState === 'live');
+      return !hasLiveVideo;
+    });
+
+    if (missingPeers.length === 0) return;
+
+    const syncMissing = () => {
+      const mesh = meshManagerRef.current;
+      if (!mesh) return;
+      missingPeers.forEach((p) => {
+        console.info(`[Room] Peer ${p.name} (${p.uid}) đang Live trên Firebase nhưng chưa nhận được video -> Tự động đồng bộ lại`);
+        mesh.syncPeerStream(p.uid);
+      });
+    };
+
+    const initialTimer = setTimeout(syncMissing, 3500);
+    const retryInterval = setInterval(syncMissing, 6000);
+
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(retryInterval);
+    };
+  }, [peers, remoteStreams, myUid]);
+
   // Xử lý mở khóa phòng khi nhập mật khẩu
   const handleUnlockRoom = async (e) => {
     e.preventDefault();

@@ -478,11 +478,21 @@ export class GpuUpscaler {
 
     if (!rawTrack || !rawStream) return null;
 
-    // 1. Gắn rawStream vào một thẻ <video> ẩn và chờ đọc đúng kích thước nguồn thực tế
+    // 1. Gắn rawStream vào một thẻ <video> ẩn trong DOM để Chrome không tạm dừng giải mã luồng màn hình gốc
     const hiddenVideo = document.createElement('video');
     hiddenVideo.muted = true;
     hiddenVideo.playsInline = true;
     hiddenVideo.autoplay = true;
+    hiddenVideo.style.position = 'fixed';
+    hiddenVideo.style.left = '-9999px';
+    hiddenVideo.style.top = '0';
+    hiddenVideo.style.width = '1px';
+    hiddenVideo.style.height = '1px';
+    hiddenVideo.style.opacity = '0';
+    hiddenVideo.style.pointerEvents = 'none';
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.appendChild(hiddenVideo);
+    }
     hiddenVideo.srcObject = rawStream;
 
     await new Promise((resolve) => {
@@ -519,6 +529,7 @@ export class GpuUpscaler {
       try {
         hiddenVideo.pause();
         hiddenVideo.srcObject = null;
+        hiddenVideo.remove();
       } catch {}
       return null;
     }
@@ -538,8 +549,8 @@ export class GpuUpscaler {
       alpha: false,
       antialias: false,
       depth: false,
-      preserveDrawingBuffer: false,
-      powerPreference: 'high-performance'
+      stencil: false,
+      powerPreference: 'high-performance',
     });
 
     if (!this.gl) {
@@ -547,6 +558,7 @@ export class GpuUpscaler {
       try {
         hiddenVideo.pause();
         hiddenVideo.srcObject = null;
+        hiddenVideo.remove();
       } catch {}
       return null;
     }
@@ -648,8 +660,7 @@ void main() {
     this.workerUrl = URL.createObjectURL(workerBlob);
     this.worker = new Worker(this.workerUrl);
 
-    this.isRunning = true;
-    this.worker.onmessage = () => {
+    const renderFrame = () => {
       if (!this.isRunning || !this.video || this.video.readyState < 2 || !this.gl) return;
       try {
         gl.viewport(0, 0, this.targetWidth, this.targetHeight);
@@ -658,6 +669,10 @@ void main() {
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       } catch (err) {}
     };
+
+    this.isRunning = true;
+    renderFrame();
+    this.worker.onmessage = renderFrame;
     this.worker.postMessage('start');
 
     this.upscaledStream = this.canvas.captureStream(60);
@@ -691,6 +706,7 @@ void main() {
       try {
         this.video.pause();
         this.video.srcObject = null;
+        this.video.remove();
       } catch {}
       this.video = null;
     }
@@ -922,6 +938,7 @@ export class MeshManager {
       pc,
       makingOffer: false,
       ignoreOffer: false,
+      pendingNegotiation: false,
       candidateQueue: [],
       signalUnsub: null,
       remoteStream: null,
@@ -953,25 +970,7 @@ export class MeshManager {
 
     // 2. Tự động tái đàm phán hoàn hảo (Perfect Negotiation)
     pc.onnegotiationneeded = async () => {
-      try {
-        peerEntry.makingOffer = true;
-        const isSender = Boolean(this.isScreenSharing && this.localStream);
-        await applyVideoCodecPreferences(pc, isSender);
-
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-
-        await sendOffer(this.roomId, pairId, pc.localDescription, this.myUid);
-        console.info(`[WebRTC] Perfect Negotiation: Đã gửi Offer (${this.myUid} -> ${otherUid}) | isSender: ${isSender}`);
-
-        if (isSender) {
-          await applyEncodingPreset(pc, this.currentPresetKey, this.currentHintKey);
-        }
-      } catch (err) {
-        console.warn(`[WebRTC] Lỗi onnegotiationneeded (${otherUid}):`, err);
-      } finally {
-        peerEntry.makingOffer = false;
-      }
+      await this._negotiatePeer(peerEntry);
     };
 
     // 3. Thu thập ICE Candidate
@@ -1037,13 +1036,20 @@ export class MeshManager {
     pc.onconnectionstatechange = notifyState;
     pc.oniceconnectionstatechange = notifyState;
 
-    // Khi signalingState chuyển sang 'stable', áp dụng ngay encoding preset
+    // Khi signalingState chuyển sang 'stable', áp dụng ngay encoding preset và xả pendingNegotiation nếu có
     pc.onsignalingstatechange = async () => {
       console.info(`[WebRTC] signalingState với ${otherUid}: ${pc.signalingState}`);
       if (pc.signalingState === 'stable') {
         const isSender = Boolean(this.isScreenSharing && this.localStream);
         if (isSender) {
           await applyEncodingPreset(pc, this.currentPresetKey, this.currentHintKey);
+        }
+        if (peerEntry.pendingNegotiation && !peerEntry.makingOffer) {
+          setTimeout(() => {
+            if (peerEntry.pendingNegotiation && pc.signalingState === 'stable' && !peerEntry.makingOffer) {
+              this._negotiatePeer(peerEntry);
+            }
+          }, 60);
         }
       }
     };
@@ -1066,6 +1072,9 @@ export class MeshManager {
         try {
           if (offerCollision && peerEntry.isPolite) {
             console.info(`[WebRTC] Glare: Polite peer ${this.myUid} rollback để nhận Offer từ ${otherUid}`);
+            if (this.isScreenSharing && this.localStream) {
+              peerEntry.pendingNegotiation = true;
+            }
             await Promise.all([
               pc.setLocalDescription({ type: 'rollback' }),
               pc.setRemoteDescription(new RTCSessionDescription({ type: offerData.type, sdp: offerData.sdp }))
@@ -1088,6 +1097,13 @@ export class MeshManager {
           console.info(`[WebRTC] Đã gửi Answer tới ${otherUid} | isSender: ${isSender}`);
 
           if (isSender) {
+            // Nếu Offer nhận vào chưa có m=video (chỉ có DataChannel), Streamer phải gửi Offer mới để đàm phán luồng video
+            const hasVideoTransceiverInOffer = pc.getTransceivers().some(
+              t => t.sender && t.sender.track && t.sender.track.kind === 'video' && (t.currentDirection === 'sendonly' || t.currentDirection === 'sendrecv' || t.direction === 'sendrecv' || t.direction === 'sendonly')
+            );
+            if (!hasVideoTransceiverInOffer || !pc.localDescription?.sdp?.includes('m=video')) {
+              peerEntry.pendingNegotiation = true;
+            }
             await applyEncodingPreset(pc, this.currentPresetKey, this.currentHintKey);
           }
 
@@ -1096,6 +1112,14 @@ export class MeshManager {
           if (activeTracks.length > 0 && this.onRemoteStreamAdded) {
             const currentStream = peerEntry.remoteStream || new MediaStream(activeTracks);
             this.onRemoteStreamAdded(otherUid, currentStream);
+          }
+
+          if (peerEntry.pendingNegotiation && pc.signalingState === 'stable' && !peerEntry.makingOffer) {
+            setTimeout(() => {
+              if (peerEntry.pendingNegotiation && pc.signalingState === 'stable' && !peerEntry.makingOffer) {
+                this._negotiatePeer(peerEntry);
+              }
+            }, 80);
           }
         } catch (err) {
           console.error('[WebRTC] Lỗi xử lý Offer:', err);
@@ -1124,6 +1148,14 @@ export class MeshManager {
             if (activeTracks.length > 0 && this.onRemoteStreamAdded) {
               const currentStream = peerEntry.remoteStream || new MediaStream(activeTracks);
               this.onRemoteStreamAdded(otherUid, currentStream);
+            }
+
+            if (peerEntry.pendingNegotiation && pc.signalingState === 'stable' && !peerEntry.makingOffer) {
+              setTimeout(() => {
+                if (peerEntry.pendingNegotiation && pc.signalingState === 'stable' && !peerEntry.makingOffer) {
+                  this._negotiatePeer(peerEntry);
+                }
+              }, 80);
             }
           }
         } catch (err) {
@@ -1162,6 +1194,90 @@ export class MeshManager {
       } catch (e) {
         console.warn('[WebRTC] Lỗi xả candidate:', e);
       }
+    }
+  }
+
+  /**
+   * Thực hiện đàm phán Offer an toàn theo chuẩn Perfect Negotiation:
+   * - Nếu kết nối đang bận (signalingState !== 'stable' hoặc makingOffer === true), đánh dấu pendingNegotiation = true
+   *   để tự động gửi lại Offer ngay khi trở về trạng thái stable (tránh rơi mất track 2K/4K khi xảy ra Glare).
+   */
+  async _negotiatePeer(peerEntry) {
+    if (!peerEntry || !peerEntry.pc) return;
+    const { pc, otherUid, pairId } = peerEntry;
+    if (pc.signalingState === 'closed') return;
+
+    if (peerEntry.makingOffer || pc.signalingState !== 'stable') {
+      peerEntry.pendingNegotiation = true;
+      console.info(`[WebRTC] Trì hoãn Offer cho ${otherUid} (state: ${pc.signalingState}, makingOffer: ${peerEntry.makingOffer}) -> đánh dấu pendingNegotiation`);
+      return;
+    }
+
+    try {
+      peerEntry.makingOffer = true;
+      peerEntry.pendingNegotiation = false;
+
+      const isSender = Boolean(this.isScreenSharing && this.localStream);
+      await applyVideoCodecPreferences(pc, isSender);
+
+      // Kiểm tra lại trạng thái sau khi await async codec preferences
+      if (pc.signalingState !== 'stable') {
+        peerEntry.pendingNegotiation = true;
+        return;
+      }
+
+      const offer = await pc.createOffer();
+      if (pc.signalingState !== 'stable') {
+        peerEntry.pendingNegotiation = true;
+        return;
+      }
+
+      await pc.setLocalDescription(offer);
+      await sendOffer(this.roomId, pairId, pc.localDescription, this.myUid);
+      console.info(`[WebRTC] Perfect Negotiation: Đã gửi Offer (${this.myUid} -> ${otherUid}) | isSender: ${isSender}`);
+
+      if (isSender) {
+        await applyEncodingPreset(pc, this.currentPresetKey, this.currentHintKey);
+      }
+    } catch (err) {
+      console.warn(`[WebRTC] Lỗi _negotiatePeer (${otherUid}):`, err);
+      peerEntry.pendingNegotiation = true;
+    } finally {
+      peerEntry.makingOffer = false;
+    }
+  }
+
+  /**
+   * Tự động đồng bộ lại luồng nếu Firebase báo peer đang Live nhưng Viewer chưa nhận được video track
+   */
+  async syncPeerStream(otherUid) {
+    const peerEntry = this.peers.get(otherUid);
+    if (!peerEntry || !peerEntry.pc) return;
+    const { pc } = peerEntry;
+    if (pc.signalingState === 'closed') return;
+
+    const liveVideoTracks = pc.getReceivers()
+      .map(r => r.track)
+      .filter(t => t && t.kind === 'video' && t.readyState === 'live');
+
+    if (liveVideoTracks.length > 0 && peerEntry.remoteStream && peerEntry.remoteStream.getVideoTracks().length > 0) {
+      if (this.onRemoteStreamAdded) {
+        this.onRemoteStreamAdded(otherUid, peerEntry.remoteStream);
+      }
+      return;
+    }
+
+    console.info(`[WebRTC] Tự động đồng bộ lại luồng từ peer ${otherUid} (Firebase báo Live nhưng chưa nhận được video)...`);
+    if (typeof pc.restartIce === 'function') {
+      try {
+        pc.restartIce();
+      } catch (e) {}
+    }
+
+    if (pc.signalingState === 'stable' && !peerEntry.makingOffer) {
+      await this._negotiatePeer(peerEntry);
+    } else {
+      peerEntry.pendingNegotiation = true;
     }
   }
 
@@ -1247,10 +1363,11 @@ export class MeshManager {
     );
 
     // Thêm tracks vào toàn bộ các peer kết nối trong phòng
-    // Nhờ W3C Perfect Negotiation, việc gọi addTrack sẽ tự động kích hoạt pc.onnegotiationneeded
+    // Nhờ W3C Perfect Negotiation + pendingNegotiation, đảm bảo 100% peer nhận được Offer chứa track mới
     for (const [otherUid, peerEntry] of this.peers.entries()) {
       const pc = peerEntry.pc;
       const senders = pc.getSenders();
+      const hadVideoSender = senders.some(s => s.track && s.track.kind === 'video');
 
       this.localStream.getTracks().forEach(track => {
         const existingSender = senders.find(s => s.track && s.track.kind === track.kind);
@@ -1264,6 +1381,21 @@ export class MeshManager {
       await applyVideoCodecPreferences(pc, true);
       if (pc.signalingState === 'stable') {
         await applyEncodingPreset(pc, presetKey, hintKey);
+      }
+
+      if (pc.signalingState !== 'stable' || peerEntry.makingOffer) {
+        peerEntry.pendingNegotiation = true;
+      } else if (!hadVideoSender) {
+        setTimeout(() => {
+          if (
+            this.isScreenSharing &&
+            pc.signalingState === 'stable' &&
+            !peerEntry.makingOffer &&
+            !pc.localDescription?.sdp?.includes('m=video')
+          ) {
+            this._negotiatePeer(peerEntry);
+          }
+        }, 250);
       }
     }
 
