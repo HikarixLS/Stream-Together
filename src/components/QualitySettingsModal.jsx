@@ -1,6 +1,6 @@
 import React from 'react';
-import { X, Check, Zap, AlertTriangle, Film, Gamepad2, Sparkles } from 'lucide-react';
-import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
+import { X, Check, Zap, AlertTriangle, Film, Gamepad2, Sparkles, MonitorUp } from 'lucide-react';
+import { QUALITY_PRESETS, CONTENT_HINTS, PRIMARY_PRESET_KEYS, normalizePresetKey } from '../config';
 
 export default function QualitySettingsModal({
   isOpen,
@@ -12,6 +12,8 @@ export default function QualitySettingsModal({
   isStreaming = false
 }) {
   if (!isOpen) return null;
+
+  const normalizedCurrent = normalizePresetKey(currentPreset);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
@@ -41,14 +43,16 @@ export default function QualitySettingsModal({
 
         {/* Body */}
         <div className="p-6 space-y-6 max-h-[75vh] overflow-y-auto">
-          {/* 4 Mức Chất lượng */}
+          {/* 5 Mức Chất lượng */}
           <div>
             <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-3">
-              1. Chọn độ phân giải & Bitrate
+              1. Chọn độ phân giải & Bitrate (5 mức độ)
             </label>
             <div className="space-y-2.5">
-              {Object.values(QUALITY_PRESETS).map((preset) => {
-                const isSelected = currentPreset === preset.id;
+              {PRIMARY_PRESET_KEYS.map((key) => {
+                const preset = QUALITY_PRESETS[key];
+                if (!preset) return null;
+                const isSelected = normalizedCurrent === preset.id;
                 return (
                   <div
                     key={preset.id}
@@ -85,16 +89,30 @@ export default function QualitySettingsModal({
                       </div>
                     </div>
 
-                    {/* Chú thích đặc biệt cho chế độ Ultra */}
-                    {(preset.id === 'ultra' || preset.width === 2560) && isSelected && (
+                    {/* Chú thích đặc biệt cho 4K */}
+                    {preset.id === '4k' && isSelected && (
+                      <div className="mt-2.5 pt-2 border-t border-indigo-500/20 space-y-1.5 text-[11px]">
+                        <div className="flex items-center gap-1.5 text-indigo-300">
+                          <MonitorUp className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
+                          <span>Tích hợp <strong>GPU 4K Upscaler</strong>: Tự động nâng chuẩn 4K (3840px) bằng GPU WebGL2 cho màn hình &lt; 4K.</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 text-amber-300">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>Băng thông 28 Mbps: Khuyên dùng kết nối P2P trực tiếp để đạt độ mượt tối đa.</span>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Chú thích đặc biệt cho 2K */}
+                    {preset.id === '2k' && isSelected && (
                       <div className="mt-2.5 pt-2 border-t border-indigo-500/20 space-y-1.5 text-[11px]">
                         <div className="flex items-center gap-1.5 text-indigo-300">
                           <Zap className="w-3.5 h-3.5 shrink-0 text-amber-400" />
                           <span>Tích hợp <strong>GPU 2K Upscaler</strong>: Tự động nâng nét 2K (2560px) bằng GPU WebGL2 cho màn hình ≤ 1080p, chống nhòe màu 4:2:0.</span>
                         </div>
-                        <div className="flex items-center gap-1.5 text-amber-300">
-                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                          <span>Khuyên dùng cho 1–3 người xem để tiết kiệm băng thông.</span>
+                        <div className="flex items-center gap-1.5 text-emerald-300">
+                          <Check className="w-3.5 h-3.5 shrink-0" />
+                          <span>Tối ưu mượt mà 60 FPS cho game và đồ họa.</span>
                         </div>
                       </div>
                     )}
@@ -145,10 +163,10 @@ export default function QualitySettingsModal({
           <div className="p-3 bg-slate-950/60 rounded-xl border border-slate-800/80 flex items-center justify-between text-xs text-slate-400">
             <span className="flex items-center gap-1.5">
               <Zap className="w-3.5 h-3.5 text-amber-400" />
-              <span>Codec phần cứng tự động:</span>
+              <span>Codec GPU thích ứng:</span>
             </span>
             <span className="font-mono font-medium text-slate-200">
-              AV1 (Ưu tiên 1) → VP9 (Ưu tiên 2) → H.264
+              AV1 / VP9 / H.264 (Tự phát hiện GPU - Chống tụt 1 FPS)
             </span>
           </div>
         </div>

@@ -228,6 +228,8 @@ export async function getActiveConnectionMode(pc) {
 
 // Cache kiểm tra hỗ trợ phần cứng AV1 encoder (RTX 40/50 Series)
 let cachedHasHardwareAV1 = null;
+// Cache kiểm tra hỗ trợ phần cứng AV1 decoder (RTX 30/40/50 Series, Intel Arc, etc.)
+let cachedHasHardwareAV1Decode = null;
 
 /**
  * Kiểm tra xem máy có nhân cứng mã hóa AV1 (RTX 40/50 Series) qua navigator.mediaCapabilities
@@ -276,18 +278,71 @@ export async function checkHardwareAV1Encoding() {
     }
   }
 
-  console.info(`[WebRTC] Hardware AV1 Encoder (RTX 40/50 Series): ${cachedHasHardwareAV1 ? 'Có (GPU)' : 'Không (CPU / GTX 16 / RTX 20/30)'}`);
+  console.info(`[WebRTC] Hardware AV1 Encoder (RTX 40/50 Series): ${cachedHasHardwareAV1 ? 'Có (GPU NVENC)' : 'Không (CPU / GTX 16 / RTX 20/30)'}`);
   return cachedHasHardwareAV1;
 }
 
 /**
+ * Kiểm tra xem máy có nhân cứng giải mã AV1 (GPU NVDEC) cho video 2K/4K 60fps hay không
+ * Nếu máy không có nhân cứng (như NVIDIA GTX 16 Series, RTX 20 Series), giải mã phần mềm (dav1d)
+ * sẽ chiếm 100% CPU và tụt khung hình xuống 1 FPS!
+ * @returns {Promise<boolean>}
+ */
+export async function checkHardwareAV1Decoding() {
+  if (cachedHasHardwareAV1Decode !== null) return cachedHasHardwareAV1Decode;
+
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.mediaCapabilities ||
+    typeof navigator.mediaCapabilities.decodingInfo !== 'function'
+  ) {
+    cachedHasHardwareAV1Decode = false;
+    return false;
+  }
+
+  try {
+    const av1DecodeCheck = await navigator.mediaCapabilities.decodingInfo({
+      type: 'webrtc',
+      video: {
+        contentType: 'video/AV1',
+        width: 2560,
+        height: 1440,
+        bitrate: 16000000,
+        framerate: 60,
+      },
+    });
+    cachedHasHardwareAV1Decode = Boolean(av1DecodeCheck.supported && av1DecodeCheck.powerEfficient);
+  } catch (e) {
+    try {
+      const fallbackDecodeCheck = await navigator.mediaCapabilities.decodingInfo({
+        type: 'webrtc',
+        video: {
+          contentType: 'video/AV1; codecs="av01.0.08M.10"',
+          width: 2560,
+          height: 1440,
+          bitrate: 16000000,
+          framerate: 60,
+        },
+      });
+      cachedHasHardwareAV1Decode = Boolean(fallbackDecodeCheck.supported && fallbackDecodeCheck.powerEfficient);
+    } catch {
+      cachedHasHardwareAV1Decode = false;
+    }
+  }
+
+  console.info(`[WebRTC] Hardware AV1 Decoder (NVDEC): ${cachedHasHardwareAV1Decode ? 'Có (GPU NVDEC)' : 'Không (CPU dav1d - hạ AV1 xuống để chống tụt 1 FPS)'}`);
+  return cachedHasHardwareAV1Decode;
+}
+
+/**
  * Đặt thứ tự ưu tiên Codec cho RTCPeerConnection phân tách rõ giữa Sender và Receiver:
- * - Phía Người xem (isSender === false):
- *   + Tuyệt đối KHÔNG dùng decodingInfo().powerEfficient để đẩy AV1/VP9 xuống dưới H264 (vì dav1d trên CPU rất nhẹ).
- *   + Luôn giữ cố định: AV1 -> VP9 -> H264 -> VP8 (kèm video/rtx, video/red, video/ulpfec) để sẵn sàng nhận AV1 từ RTX 4070.
  * - Phía Người phát (isSender === true):
  *   + RTX 40/50 Series (hasHardwareAV1 === true): AV1 -> VP9 -> H264 -> VP8
  *   + GTX 16 / RTX 20 / RTX 30 Series (hasHardwareAV1 === false): VP9 -> H264 -> VP8 -> AV1 (đẩy AV1 phần mềm xuống cuối)
+ * - Phía Người xem (isSender === false):
+ *   + Nếu máy Viewer có nhân cứng giải mã AV1 (RTX 30/40/50 Series): AV1 -> VP9 -> H264 -> VP8
+ *   + Nếu máy Viewer KHÔNG có nhân cứng giải mã AV1 (GTX 16 Series): VP9 -> H264 -> VP8 -> AV1
+ *     (Tránh ép Viewer dùng dav1d CPU ăn 100% làm tụt xuống 1 FPS, tận dụng NVDEC giải mã VP9/H264 60fps mượt mà)
  * @param {RTCPeerConnection} pc
  * @param {boolean} isSender
  */
@@ -314,8 +369,14 @@ export async function applyVideoCodecPreferences(pc, isSender = false) {
         primaryOrder = ['video/vp9', 'video/h264', 'video/vp8', 'video/av1'];
       }
     } else {
-      // Phía Người xem (Viewer): Luôn sẵn sàng nhận AV1 chất lượng cao
-      primaryOrder = ['video/av1', 'video/vp9', 'video/h264', 'video/vp8'];
+      // Phía Người xem (Viewer): Kiểm tra khả năng giải mã phần cứng AV1
+      const hasHardwareAV1Decode = await checkHardwareAV1Decoding();
+      if (hasHardwareAV1Decode) {
+        primaryOrder = ['video/av1', 'video/vp9', 'video/h264', 'video/vp8'];
+      } else {
+        // GTX 16 Series / card không có AV1 decode: ưu tiên VP9 và H264 chạy bằng NVDEC
+        primaryOrder = ['video/vp9', 'video/h264', 'video/vp8', 'video/av1'];
+      }
     }
 
     // Sắp xếp các codec theo thứ tự primaryOrder, giữ lại đầy đủ video/rtx, video/red, video/ulpfec
@@ -352,36 +413,47 @@ export async function applyVideoCodecPreferences(pc, isSender = false) {
 export const applyCodecPreferences = applyVideoCodecPreferences;
 
 /**
- * Tiện ích kiểm tra xem preset có phải là mức Ultra (2K/4K) hay không
+ * Trích xuất mục tiêu độ phân giải, bitrate và cờ upscale của preset (4K, 2K, 1080p, 720p)
+ * @param {object|string} presetOrKey
+ * @returns {{ isUpscale: boolean, targetWidth: number, targetHeight: number, bitrate: number, fps: number, name: string }}
+ */
+export function getPresetTarget(presetOrKey) {
+  if (!presetOrKey) {
+    return { isUpscale: false, targetWidth: 1920, targetHeight: 1080, bitrate: 6000000, fps: 60, name: '1080p' };
+  }
+  const key = typeof presetOrKey === 'string'
+    ? presetOrKey.toLowerCase()
+    : (presetOrKey.id || presetOrKey.key || '').toLowerCase();
+
+  if (key === '4k' || key.includes('4k')) {
+    return { isUpscale: true, targetWidth: 3840, targetHeight: 2160, bitrate: 28000000, fps: 60, name: '4K' };
+  }
+  if (key === '2k' || key === 'ultra' || key.includes('2k') || key.includes('ultra')) {
+    return { isUpscale: true, targetWidth: 2560, targetHeight: 1440, bitrate: 16000000, fps: 60, name: '2K' };
+  }
+  const preset = QUALITY_PRESETS[key] || QUALITY_PRESETS['1080p'] || QUALITY_PRESETS.high;
+  return {
+    isUpscale: false,
+    targetWidth: preset?.width || 1920,
+    targetHeight: preset?.height || 1080,
+    bitrate: preset?.bitrate || preset?.maxBitrate || 6000000,
+    fps: preset?.fps || 60,
+    name: preset?.name || '1080p'
+  };
+}
+
+/**
+ * Tiện ích kiểm tra xem preset có phải là mức GPU Upscale (2K hoặc 4K) hay không
  * @param {object|string} presetOrKey
  * @returns {boolean}
  */
 export function isUltraPreset(presetOrKey) {
-  if (!presetOrKey) return false;
-  if (typeof presetOrKey === 'string') {
-    const key = presetOrKey.toLowerCase();
-    if (key === 'ultra' || key.includes('ultra') || key.includes('2k') || key.includes('4k')) return true;
-    const preset = QUALITY_PRESETS[presetOrKey];
-    if (preset) return isUltraPreset(preset);
-    return false;
-  }
-  const id = (presetOrKey.id || presetOrKey.key || '').toLowerCase();
-  const name = (presetOrKey.name || '').toLowerCase();
-  const bitrate = presetOrKey.bitrate || presetOrKey.maxBitrate || 0;
-  return (
-    id === 'ultra' ||
-    id.includes('ultra') ||
-    id.includes('2k') ||
-    name.includes('ultra') ||
-    name.includes('2k') ||
-    name.includes('4k') ||
-    bitrate >= 15000000
-  );
+  return getPresetTarget(presetOrKey).isUpscale;
 }
 
 /**
- * Bộ phóng đại GPU 2K Upscaler sử dụng WebGL2 và Web Worker
- * - Tự động phóng đại nguồn video < 2560px lên chuẩn 2K (2560px chiều rộng, chiều cao chẵn)
+ * Bộ phóng đại GPU Upscaler sử dụng WebGL2 và Web Worker
+ * - Tự động phóng đại nguồn video lên chuẩn 2K (2560px) hoặc 4K (3840px)
  * - Sử dụng Fragment Shader làm sắc nét Unsharp Mask khử nhòe màu YUV 4:2:0
  * - Web Worker phát nhịp 60fps chống bóp 1 FPS khi streamer chuyển sang cửa sổ game/phim khác
  */
@@ -401,7 +473,7 @@ export class GpuUpscaler {
     this.isRunning = false;
   }
 
-  async start(rawTrack, rawStream) {
+  async start(rawTrack, rawStream, requestedTargetWidth = 2560) {
     this.stop();
 
     if (!rawTrack || !rawStream) return null;
@@ -439,11 +511,11 @@ export class GpuUpscaler {
       rawHeight = settings.height || 1080;
     }
 
-    console.info(`[GPU 2K Upscaler] Kích thước màn hình nguồn thực tế: ${rawWidth}×${rawHeight}`);
+    console.info(`[GPU Upscaler] Kích thước màn hình nguồn thực tế: ${rawWidth}×${rawHeight} (Đích yêu cầu: ${requestedTargetWidth}px)`);
 
-    // Nếu màn hình gốc đã là 2K/4K (>= 2560px): giải phóng thẻ video ẩn và trả về null (không cần upscale)
-    if (rawWidth >= 2560) {
-      console.info('[GPU 2K Upscaler] Màn hình gốc đã >= 2560px, sử dụng luồng gốc.');
+    // Nếu màn hình gốc đã >= requestedTargetWidth: không cần upscale
+    if (rawWidth >= requestedTargetWidth) {
+      console.info(`[GPU Upscaler] Màn hình gốc (${rawWidth}px) đã >= mục tiêu (${requestedTargetWidth}px), sử dụng luồng gốc.`);
       try {
         hiddenVideo.pause();
         hiddenVideo.srcObject = null;
@@ -451,13 +523,13 @@ export class GpuUpscaler {
       return null;
     }
 
-    // 2. Tính độ phân giải đầu ra chẵn pixel chuẩn 2K (chuẩn encoder phần cứng NVENC/AV1/H264)
-    const targetWidth = 2560;
-    const targetHeight = Math.round((rawHeight * (2560 / rawWidth)) / 2) * 2;
+    // 2. Tính độ phân giải đầu ra chẵn pixel chuẩn theo targetWidth
+    const targetWidth = requestedTargetWidth;
+    const targetHeight = Math.round((rawHeight * (targetWidth / rawWidth)) / 2) * 2;
     this.targetWidth = targetWidth;
     this.targetHeight = targetHeight;
 
-    console.info(`[GPU 2K Upscaler] Bật bộ phóng đại GPU WebGL2: ${rawWidth}×${rawHeight} -> ${this.targetWidth}×${this.targetHeight} 60fps`);
+    console.info(`[GPU Upscaler] Bật bộ phóng đại GPU WebGL2: ${rawWidth}×${rawHeight} -> ${this.targetWidth}×${this.targetHeight} 60fps`);
 
     this.canvas = document.createElement('canvas');
     this.canvas.width = this.targetWidth;
@@ -471,7 +543,7 @@ export class GpuUpscaler {
     });
 
     if (!this.gl) {
-      console.warn('[GPU 2K Upscaler] WebGL2 không khả dụng, sử dụng luồng gốc.');
+      console.warn('[GPU Upscaler] WebGL2 không khả dụng, sử dụng luồng gốc.');
       try {
         hiddenVideo.pause();
         hiddenVideo.srcObject = null;
@@ -635,36 +707,43 @@ void main() {
 /**
  * Chuẩn hóa hàm áp dụng Encoding Preset cho RTCRtpSender bằng API chuẩn W3C (Không sửa SDP).
  * Tính scaleResolutionDownBy dựa trên kích thước thật của track so với target width,
- * giữ degradationPreference = 'maintain-resolution'.
+ * giữ degradationPreference = 'maintain-resolution',
+ * điều phối bitrate mượt mà (ramp-up) và áp dụng giới hạn khi qua Cloudflare TURN.
  * @param {RTCPeerConnection} pc
  * @param {object|string} presetOrKey
  * @param {string} hintKey
  */
-export async function applyEncodingPreset(pc, presetOrKey = 'high', hintKey = 'detail') {
+export async function applyEncodingPreset(pc, presetOrKey = '1080p', hintKey = 'detail') {
   if (!pc || typeof pc.getSenders !== 'function') return;
   try {
     const senders = pc.getSenders();
     const sender = senders.find(s => s.track && s.track.kind === 'video');
     if (!sender || !sender.track) return;
 
-    const preset = typeof presetOrKey === 'string'
-      ? (QUALITY_PRESETS[presetOrKey] || QUALITY_PRESETS.high)
-      : (presetOrKey || QUALITY_PRESETS.high);
+    const target = getPresetTarget(presetOrKey);
+    const isUpscale = target.isUpscale;
+    const targetWidth = target.targetWidth;
+    const targetFps = target.fps;
+    let presetBitrate = target.bitrate;
 
-    const isUltra = isUltraPreset(presetOrKey) || isUltraPreset(preset);
+    // Giới hạn bitrate nếu đang đi qua Cloudflare TURN để tránh quá tải relay và tiết kiệm chi phí
+    const connMode = await getActiveConnectionMode(pc);
+    if (connMode && connMode.mode === 'turn') {
+      if (targetWidth >= 3840) {
+        presetBitrate = Math.min(presetBitrate, 16000000); // 16 Mbps max qua TURN cho 4K
+      } else if (targetWidth >= 2560) {
+        presetBitrate = Math.min(presetBitrate, 12000000); // 12 Mbps max qua TURN cho 2K
+      }
+    }
 
     const settings = typeof sender.track.getSettings === 'function' ? sender.track.getSettings() : {};
-    const actualWidth = settings.width || (isUltra ? 2560 : 1920);
-    const targetWidth = isUltra ? 2560 : (preset.width || preset.constraints?.width?.ideal || 1920);
-    const presetBitrate = isUltra ? 18000000 : (preset.bitrate || preset.maxBitrate || 6000000);
-    const targetFps = preset.fps || preset.constraints?.frameRate?.ideal || 60;
+    const actualWidth = settings.width || targetWidth;
 
     // Tính scaleDown:
-    // - Mức Ultra: scaleDown = 1 (tuyệt đối không chia đôi hoặc thu nhỏ)
+    // - Mức 2K/4K: scaleDown = 1 (tuyệt đối không chia đôi hoặc thu nhỏ)
     // - Các mức còn lại: actualWidth > targetWidth ? actualWidth / targetWidth : 1
-    // (Màn hình 1728x1080 hoặc 1920x1080 ở mức 1080p luôn có scaleDown = 1, không bị chia đôi)
     let scaleDown = 1;
-    if (isUltra) {
+    if (isUpscale) {
       scaleDown = 1;
     } else if (actualWidth > targetWidth) {
       scaleDown = Number((actualWidth / targetWidth).toFixed(2));
@@ -680,14 +759,39 @@ export async function applyEncodingPreset(pc, presetOrKey = 'high', hintKey = 'd
 
     params.degradationPreference = hintKey === 'motion' ? 'maintain-framerate' : 'maintain-resolution';
     params.encodings[0].scaleResolutionDownBy = scaleDown;
-    params.encodings[0].maxBitrate = presetBitrate;
     params.encodings[0].maxFramerate = targetFps;
 
-    try {
-      await sender.setParameters(params);
-      console.info(`[WebRTC] applyEncodingPreset: ${preset.name} | scaleDown: ${scaleDown} (${actualWidth}px -> target ${targetWidth}px) | FPS: ${targetFps} | Bitrate: ${(presetBitrate / 1e6).toFixed(1)} Mbps`);
-    } catch (setParamErr) {
-      console.debug('[WebRTC] sender.setParameters tạm thời chưa áp dụng (có thể đang đàm phán):', setParamErr);
+    // Smooth bitrate ramp-up: nếu là mức chất lượng cao (> 10 Mbps), khởi đầu tại 8 Mbps trong 1.5s
+    // để socket UDP không bị nghẽn làm rớt kết nối tạm thời
+    if (presetBitrate > 10000000) {
+      params.encodings[0].maxBitrate = 8000000;
+      try {
+        await sender.setParameters(params);
+        console.info(`[WebRTC] Bitrate khởi đầu (ramp-up): 8.0 Mbps cho ${target.name} | scaleDown: ${scaleDown}`);
+      } catch (e) {}
+
+      setTimeout(async () => {
+        try {
+          if (!pc || pc.signalingState === 'closed') return;
+          const curSenders = pc.getSenders();
+          const curSender = curSenders.find(s => s.track && s.track.kind === 'video');
+          if (!curSender) return;
+          const curParams = curSender.getParameters();
+          if (curParams && curParams.encodings && curParams.encodings.length > 0) {
+            curParams.encodings[0].maxBitrate = presetBitrate;
+            await curSender.setParameters(curParams);
+            console.info(`[WebRTC] Bitrate ramp-up hoàn tất: ${(presetBitrate / 1e6).toFixed(1)} Mbps cho ${target.name}`);
+          }
+        } catch (e) {}
+      }, 1500);
+    } else {
+      params.encodings[0].maxBitrate = presetBitrate;
+      try {
+        await sender.setParameters(params);
+        console.info(`[WebRTC] applyEncodingPreset: ${target.name} | scaleDown: ${scaleDown} (${actualWidth}px -> target ${targetWidth}px) | FPS: ${targetFps} | Bitrate: ${(presetBitrate / 1e6).toFixed(1)} Mbps`);
+      } catch (setParamErr) {
+        console.debug('[WebRTC] sender.setParameters tạm thời chưa áp dụng (có thể đang đàm phán):', setParamErr);
+      }
     }
   } catch (err) {
     console.warn('[WebRTC] Lỗi applyEncodingPreset:', err);
@@ -733,7 +837,7 @@ export class MeshManager {
     this.rawVideoTrack = null;
     this.activeVideoTrack = null;
     this.gpuUpscaler = new GpuUpscaler();
-    this.currentPresetKey = 'high';
+    this.currentPresetKey = '1080p';
     this.currentHintKey = 'detail';
     this.isScreenSharing = false;
   }
@@ -1124,10 +1228,11 @@ export class MeshManager {
       };
     }
 
-    // 2. Bộ phóng đại GPU 2K Upscaler (WebGL2 + Web Worker) cho mức Ultra
+    // 2. Bộ phóng đại GPU Upscaler (WebGL2 + Web Worker) cho mức 2K hoặc 4K
     let finalVideoTrack = this.rawVideoTrack;
-    if (isUltraPreset(presetKey) && this.rawVideoTrack) {
-      const upscaled = await this.gpuUpscaler.start(this.rawVideoTrack, this.rawStream);
+    const target = getPresetTarget(presetKey);
+    if (target.isUpscale && this.rawVideoTrack) {
+      const upscaled = await this.gpuUpscaler.start(this.rawVideoTrack, this.rawStream, target.targetWidth);
       if (upscaled) finalVideoTrack = upscaled;
     }
     this.activeVideoTrack = finalVideoTrack;
@@ -1215,17 +1320,18 @@ export class MeshManager {
    */
   async updateQualityPreset(presetKey) {
     this.currentPresetKey = presetKey;
-    const preset = QUALITY_PRESETS[presetKey] || QUALITY_PRESETS.high;
+    const preset = QUALITY_PRESETS[presetKey] || QUALITY_PRESETS['1080p'] || QUALITY_PRESETS.high;
     if (!preset) return null;
 
     if (this.rawStream && this.rawVideoTrack) {
-      // Xử lý bật/tắt GPU 2K Upscaler khi đổi sang hoặc thoát khỏi mức Ultra
-      const isUltra = isUltraPreset(presetKey);
+      // Xử lý bật/tắt GPU Upscaler khi đổi sang hoặc thoát khỏi mức 2K / 4K
+      const target = getPresetTarget(presetKey);
 
       let targetVideoTrack = this.rawVideoTrack;
-      if (isUltra) {
-        if (!this.gpuUpscaler.isRunning) {
-          const upscaled = await this.gpuUpscaler.start(this.rawVideoTrack, this.rawStream);
+      if (target.isUpscale) {
+        // Nếu bộ upscaler chưa chạy hoặc yêu cầu targetWidth khác (ví dụ đổi giữa 2K <-> 4K)
+        if (!this.gpuUpscaler.isRunning || this.gpuUpscaler.targetWidth !== target.targetWidth) {
+          const upscaled = await this.gpuUpscaler.start(this.rawVideoTrack, this.rawStream, target.targetWidth);
           if (upscaled) targetVideoTrack = upscaled;
         } else {
           targetVideoTrack = this.gpuUpscaler.upscaledTrack || this.rawVideoTrack;

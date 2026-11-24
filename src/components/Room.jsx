@@ -62,10 +62,47 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
   const [spotlightId, setSpotlightId] = useState(null);
 
   // Settings
-  const [currentPreset, setCurrentPreset] = useState('high');
+  const [currentPreset, setCurrentPreset] = useState('1080p');
   const [currentHint, setCurrentHint] = useState('detail');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [activeStats, setActiveStats] = useState(null); // { width, height, fps, codec }
+
+  // Quản lý phục hồi tự động khi chuyển đổi độ phân giải (tự động restart ICE sau 6s nếu disconnected)
+  const disconnectedTimersRef = useRef(new Map());
+
+  const handlePeerConnectionStateChange = (otherUid, state) => {
+    console.info(`[Room] Peer ${otherUid} state: ${state}`);
+    setConnectionStates(prev => ({
+      ...prev,
+      [otherUid]: state
+    }));
+
+    const timers = disconnectedTimersRef.current;
+    if (state === 'disconnected') {
+      if (!timers.has(otherUid)) {
+        const timerId = setTimeout(() => {
+          timers.delete(otherUid);
+          const currentMesh = meshManagerRef.current;
+          const pc = currentMesh?.getPeerConnection(otherUid);
+          const curState = pc ? (pc.connectionState !== 'new' ? pc.connectionState : pc.iceConnectionState) : null;
+          if (curState === 'disconnected') {
+            console.info(`[Room] Peer ${otherUid} vẫn disconnected sau 6s -> Tự động khởi động lại ICE restart`);
+            if (typeof pc?.restartIce === 'function') {
+              try { pc.restartIce(); } catch (e) {}
+            } else if (currentMesh) {
+              currentMesh.resetStream().catch(() => {});
+            }
+          }
+        }, 6000);
+        timers.set(otherUid, timerId);
+      }
+    } else if (state === 'connected' || state === 'closed' || state === 'failed') {
+      if (timers.has(otherUid)) {
+        clearTimeout(timers.get(otherUid));
+        timers.delete(otherUid);
+      }
+    }
+  };
 
   // Trạng thái tuyến kết nối mạng thực tế (IPv6 P2P, IPv4 P2P, Cloudflare TURN)
   const [connectionInfo, setConnectionInfo] = useState(null);
@@ -153,11 +190,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
           setSpotlightId(current => current === otherUid ? null : current);
         },
         onConnectionStateChange: (otherUid, state) => {
-          console.info(`[Room] Peer ${otherUid} state: ${state}`);
-          setConnectionStates(prev => ({
-            ...prev,
-            [otherUid]: state
-          }));
+          handlePeerConnectionStateChange(otherUid, state);
         }
       });
 
@@ -380,10 +413,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
           setSpotlightId(current => current === otherUid ? null : current);
         },
         onConnectionStateChange: (otherUid, state) => {
-          setConnectionStates(prev => ({
-            ...prev,
-            [otherUid]: state
-          }));
+          handlePeerConnectionStateChange(otherUid, state);
         }
       });
       meshManagerRef.current = mesh;

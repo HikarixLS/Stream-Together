@@ -67,28 +67,33 @@ graph TD
   - 📋 *Sao chép mã phòng*: Copy mã phòng ngắn gọn để nhập thủ công.
 
 ### 2. Chất Lượng Stream & Tối Ưu Độ Phân Giải (Không Bị Mờ)
-- **4 Mức Chất lượng linh hoạt:**
-  1. **Ultra (2K/4K 60fps – 18 Mbps):** Dành cho stream đồ họa đỉnh cao, game 2K/4K sắc nét.
-  2. **Nét cao (1080p 60fps – 6 Mbps):** Chuẩn tối ưu nhất cho đa số game và làm việc.
-  3. **Cân bằng (720p 60fps – 3 Mbps):** Mượt mà, tiết kiệm dữ liệu, thích hợp cho 3–5 người cùng xem.
-  4. **Tiết kiệm (720p 30fps – 1.8 Mbps):** Tiết kiệm băng thông tối đa cho mạng yếu hoặc 4G chập chờn.
+- **5 Mức Chất lượng linh hoạt:**
+  1. **4K Siêu nét (3840×2160 60fps – 28 Mbps):** Đỉnh cao hình ảnh cho màn hình 4K hoặc phóng đại bằng GPU 4K Upscaler, sắc nét từng pixel.
+  2. **2K Sắc nét (2560×1440 60fps – 16 Mbps):** Chuẩn tối ưu cho game đồ họa 2K/1440p hoặc phóng đại bằng GPU 2K Upscaler từ màn hình 1080p.
+  3. **Nét cao (1080p 60fps – 6 Mbps):** Chuẩn khuyên dùng cho đa số game và chia sẻ màn hình làm việc.
+  4. **Cân bằng (720p 60fps – 3 Mbps):** Mượt mà, tiết kiệm dữ liệu, thích hợp cho nhóm 3–5 người cùng xem.
+  5. **Tiết kiệm (720p 30fps – 1.8 Mbps):** Tiết kiệm băng thông tối đa cho mạng yếu hoặc 4G chập chờn.
 - **2 Chế độ Content Hint:**
   - *Chơi game / Đọc chữ* (`contentHint = 'detail'`): Giữ từng đường nét văn bản và giao diện sắc nét như màn hình gốc.
   - *Xem phim* (`contentHint = 'motion'`): Tối ưu khung hình chuyển động siêu mượt.
 - **Khắc phục lỗi chia đôi độ phân giải & mờ hình khi đổi chất lượng:**
-  - **Chuẩn hóa thiết lập tỷ lệ và băng thông qua W3C `applyEncodingPreset`:** Thay vì chèn tham số thủ công vào chuỗi SDP gây lỗi `OperationError` trên trình duyệt, hệ thống sử dụng chuẩn W3C `sender.getParameters()` / `sender.setParameters()` với `degradationPreference: 'maintain-resolution'` (hoặc `'maintain-framerate'` khi xem phim), `maxBitrate` tương ứng preset và tính toán `scaleResolutionDownBy = 1` cho độ phân giải gốc. Khắc phục triệt để lỗi Chrome tự ý bóp đôi độ phân giải (ví dụ `864×540` thay vì `1728×1080`).
-  - **Giữ nguyên track gốc `rawVideoTrack` & xóa bỏ tráo `clonedTrack`:** Tuyệt đối không gọi `applyConstraints()` lên track màn hình và chỉ gọi `replaceTrack()` khi thực sự chuyển đổi giữa track gốc và track upscaled của mức Ultra. Khi đổi giữa các mức 720p/1080p, chỉ gọi `sender.setParameters()` với `scaleResolutionDownBy` và `degradationPreference: 'maintain-resolution'` tại thời điểm `signalingState === 'stable'`, giúp libwebrtc tự xuất keyframe mà không reset băng thông.
-- **Tích hợp GPU 2K Upscaler (WebGL2 + Web Worker):**
-  - Tự động kích hoạt khi chọn mức **Ultra (2K/4K 60fps – 18 Mbps)** trên các màn hình ≤ 1080p, phóng đại khung hình lên 2560px qua shader unsharp mask làm nét bề mặt, khử nhòe màu chroma 4:2:0.
+  - **Chuẩn hóa thiết lập tỷ lệ và băng thông qua W3C `applyEncodingPreset`:** Sử dụng chuẩn W3C `sender.getParameters()` / `sender.setParameters()` với `degradationPreference: 'maintain-resolution'` (hoặc `'maintain-framerate'` khi xem phim), `maxBitrate` tương ứng preset và tính toán `scaleResolutionDownBy = 1` cho độ phân giải gốc. Khắc phục triệt để lỗi Chrome tự ý bóp đôi độ phân giải (ví dụ `864×540` thay vì `1728×1080`).
+  - **Giữ nguyên track gốc `rawVideoTrack` & xóa bỏ tráo `clonedTrack`:** Tuyệt đối không gọi `applyConstraints()` lên track màn hình và chỉ gọi `replaceTrack()` khi thực sự chuyển đổi giữa track gốc và track upscaled của mức 2K/4K. Khi đổi giữa các mức 720p/1080p, chỉ gọi `sender.setParameters()` với `scaleResolutionDownBy` và `degradationPreference: 'maintain-resolution'` tại thời điểm `signalingState === 'stable'`, giúp libwebrtc tự xuất keyframe mà không reset băng thông.
+- **Tích hợp GPU 2K & 4K Upscaler linh hoạt (WebGL2 + Web Worker):**
+  - Tự động kích hoạt khi chọn mức **2K** (2560px) hoặc **4K** (3840px) trên các màn hình có độ phân giải nhỏ hơn đích, phóng đại khung hình qua shader unsharp mask làm nét bề mặt, khử nhòe màu chroma 4:2:0.
   - Nhịp hiển thị 60fps được điều phối bởi Web Worker độc lập, chống hiện tượng trình duyệt bóp FPS xuống 1 FPS khi streamer chuyển tab sang game/phim.
+- **Điều phối Bitrate mượt mà (Ramp-Up) & Giới hạn qua Cloudflare TURN:**
+  - Khởi đầu ở 8 Mbps trong 1.5 giây đầu khi bật 2K/4K trước khi tăng lên toàn bộ 16/28 Mbps, giúp socket UDP không bị shock lưu lượng gây rớt kết nối tạm thời (`disconnected`).
+  - Tự động giới hạn trần bitrate khi đi qua máy chủ Cloudflare TURN (12 Mbps cho 2K, 16 Mbps cho 4K) để chống nghẽn relay và tiết kiệm chi phí; khi kết nối trực tiếp P2P (IPv6/IPv4), bung toàn bộ băng thông cực đại.
 
 ### 3. Giám Sát Thông Số Kỹ Thuật Thời Gian Thực (Real-time Stats: Res, FPS, Codec, Latency)
 - **Huy hiệu trực tiếp trên khung hình & thanh điều khiển:**
-  - Ví dụ: `🔴 Hikari [2560×1440 @ 60fps • H264 • 18ms] P2P Live`
-- **Nhận diện Codec phần cứng GPU & Phân tách rõ vai trò Streamer vs Viewer:**
+  - Ví dụ: `🔴 Hikari [2560×1440 @ 60fps • VP9 • 18ms] P2P Live`
+  - Tự động gắn tag chuyên dụng: `4K GPU` / `4K` (khi ≥ 3800px) hoặc `2K GPU` / `2K` (khi 2500px–3799px).
+- **Nhận diện Codec phần cứng GPU & Đàm phán thông minh 2 chiều chống tụt 1 FPS:**
   - **Phía Người phát (Streamer):** Kiểm tra tăng tốc phần cứng AV1 encode bằng `navigator.mediaCapabilities.encodingInfo` (cấu hình sạch không truyền `scalabilityMode` để tránh lỗi Chrome). Card có nhân cứng AV1 (NVIDIA RTX 40/50 Series như RTX 4070) ưu tiên `AV1 -> VP9 -> H264 -> VP8`; card không có nhân cứng AV1 (GTX 16 / RTX 20/30 Series) tự động đổi sang `VP9 -> H264 -> VP8 -> AV1` để chống quá tải CPU.
-  - **Phía Người xem (Viewer):** Tuyệt đối không dùng `decodingInfo().powerEfficient` để hạ bậc AV1 (vì CPU giải mã `dav1d` rất nhẹ). Viewer luôn giữ cố định ưu tiên nhận `AV1 -> VP9 -> H264 -> VP8` kèm codec phụ trợ (`video/rtx`, `video/red`, `video/ulpfec`).
-  - **Thời điểm áp dụng `setCodecPreferences()` chuẩn xác:** Được gọi ngay sau khi `pc.addTrack()` (hoặc trước `setLocalDescription()` khi làm Caller) và ngay sau `await pc.setRemoteDescription(offer)` trước `createAnswer()` khi làm Callee, ngăn chặn triệt để tình trạng Viewer kéo tụt luồng AV1 của RTX 4070 xuống H264.
+  - **Phía Người xem (Viewer - Chống quá tải 100% CPU & tụt 1 FPS):** Kiểm tra nhân cứng giải mã AV1 bằng `checkHardwareAV1Decoding` cho 2K/4K 60fps. Máy Viewer có nhân giải mã AV1 (RTX 30/40/50 Series) ưu tiên `AV1 -> VP9 -> H264 -> VP8`. Máy Viewer không có nhân cứng AV1 (như NVIDIA GTX 16 Series) tự động ưu tiên `VP9 -> H264 -> VP8 -> AV1`, giúp streamer RTX 4070 tự động phát VP9/H264 qua NVENC và viewer giải mã qua NVDEC ở 60 FPS mượt mà, triệt tiêu 100% hiện tượng CPU bị treo do giải mã phần mềm `dav1d`.
+  - **Thời điểm áp dụng `setCodecPreferences()` chuẩn xác:** Được gọi ngay sau khi `pc.addTrack()` (hoặc trước `setLocalDescription()` khi làm Caller) và ngay sau `await pc.setRemoteDescription(offer)` trước `createAnswer()` khi làm Callee.
   - Đọc chính xác codec đang encode/decode từ `pc.getStats()`, tự động gắn nhãn `(CPU)` nếu codec rơi về encoder phần mềm (`libaom`, `libvpx`, `openh264`, `dav1d`).
 - **Đo độ trễ mạng trực tiếp (`ms`):**
   - Trích xuất thời gian Round Trip Time (`currentRoundTripTime * 1000`) từ candidate-pair WebRTC đang hoạt động và cập nhật mỗi giây.
@@ -105,6 +110,7 @@ graph TD
 
 ### 5. Giao Diện Người Dùng (UI/UX)
 - Giao diện Sân khấu điện ảnh (Cinematic Stage) với chế độ **Spotlight (Phóng to stream được chọn)** và **Fullscreen (Toàn màn hình)**.
+- **Xóa bỏ cảnh báo chặn ISP giả & Tự phục hồi ICE:** Khi chuyển đổi độ phân giải 2K/4K, nếu kết nối tạm thời chuyển sang `disconnected`, hệ thống hiển thị `"Đang đồng bộ luồng chất lượng cao..."`. Nếu trạng thái kéo dài quá 6 giây, hệ thống tự động kích hoạt ICE restart khôi phục kết nối ngầm. Cảnh báo tường lửa ISP chỉ xuất hiện khi kết nối thực sự `failed` hoặc không thể nhận hình sau 14 giây.
 - **Nút Reset Stream:** Thay thế nút Ngôi sao (Spotlight) ở góc trên bên phải player, giúp khôi phục nhanh kết nối WebRTC (phát Keyframe IDR mới, khởi động lại ICE restart) khi gặp lỗi đứng hình, đen màn hình hoặc kẹt độ phân giải.
 - **Tự động ẩn toàn bộ giao diện & con trỏ chuột sau 3 giây khi Fullscreen:** Ẩn toàn bộ thanh công cụ, huy hiệu thông số, nút bấm và con trỏ chuột khi không có thao tác chuột/phím ở chế độ toàn màn hình, hiện lại tức thì ngay khi di chuột.
 
@@ -247,6 +253,9 @@ Sau khi deploy thành công, copy URL Worker thu được (ví dụ `https://str
 | **Thanh thông báo "Đang chia sẻ thẻ này" vướng víu** | Trình duyệt Chrome khóa cố định thanh bảo mật khi chia sẻ theo chế độ "Thẻ Chrome" (Tab). | Hướng dẫn chia sẻ theo chế độ **"Toàn bộ màn hình"** hoặc **"Cửa sổ"** rồi bấm nút **"Ẩn" (Hide)** màu xám để màn hình hoàn toàn sạch 100%. |
 | **Nhân đôi Admin khi nhấn F5 / Ctrl + F5** | UID ngẫu nhiên sinh mới sau reload kèm mất cờ `isCreator` khiến Admin bị giáng xuống Member và để lại node Admin cũ trên Firebase. | Đồng nhất UID phiên qua `getSessionUid()` (`sessionStorage`), lưu cờ Admin & Mật khẩu theo phòng trong session, loại bỏ gọi `leaveRoom` trong `useEffect` cleanup để chống xung đột race condition với `set(peerRef)`. |
 | **Huy hiệu mạng hiển thị cố định Cloudflare TURN** | Không đọc `candidate-pair` thực tế từ `pc.getStats()` và chưa ưu tiên danh sách STUN công cộng lên đầu `iceServers`. | Thêm STUN Cloudflare & Google vào đầu `iceServers`, đặt `iceTransportPolicy: 'all'` & `iceCandidatePoolSize: 6`, viết hàm `getActiveConnectionMode` nhận diện và hiển thị động cả 3 trạng thái: `IPv6 P2P`, `IPv4 P2P`, `Cloudflare TURN`. |
+| **Người xem (GTX 16 Series) bị tụt xuống 1 FPS khi xem 2K/4K từ RTX 4070** | Do Viewer cố định ưu tiên AV1 trong khi card không có nhân cứng giải mã AV1 (NVDEC), buộc CPU chạy phần mềm `dav1d` ở 100% CPU lock. | Bổ sung hàm `checkHardwareAV1Decoding()` trên Viewer. Nếu thiếu nhân cứng AV1, Viewer tự động ưu tiên `VP9 -> H264`, giúp streamer RTX 4070 phát VP9/H264 bằng NVENC và viewer giải mã bằng NVDEC ở 60 FPS mượt mà. |
+| **Báo chặn ISP giả & Giật kết nối khi bật 2K/4K** | Bitrate tăng vọt đột ngột gây shock socket UDP làm `iceConnectionState` tạm thời chuyển `disconnected`, kích hoạt nhầm cảnh báo tường lửa ISP. | Áp dụng **Bitrate Ramp-Up** (bắt đầu ở 8 Mbps trong 1.5s), hiển thị thông điệp "Đang đồng bộ luồng chất lượng cao...", tự động restart ICE sau 6s và chỉ báo chặn ISP khi kết nối thực sự `failed` hoặc quá 14s. |
+| **Gộp chung mức 2K và 4K gây nhầm lẫn** | Tùy chọn Ultra gộp chung 2K/4K không cho phép người dùng chủ động chọn mức băng thông 16 Mbps hay 28 Mbps. | Tách độc lập thành 5 mức: **4K Siêu nét (28 Mbps)**, **2K Sắc nét (16 Mbps)**, **Nét cao (1080p 60fps)**, **Cân bằng (720p 60fps)**, **Tiết kiệm (720p 30fps)** kèm bộ phóng đại GPU linh hoạt. |
 
 ---
 *Tài liệu được khởi tạo và đồng bộ cho dự án **Stream Together**.*

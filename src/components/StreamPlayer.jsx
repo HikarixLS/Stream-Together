@@ -49,7 +49,7 @@ export default function StreamPlayer({
       if (!isVideoReady) {
         setIsTakingLong(true);
       }
-    }, 10000);
+    }, 14000);
     return () => clearTimeout(timer);
   }, [isVideoReady, isLocal]);
 
@@ -104,10 +104,20 @@ export default function StreamPlayer({
       }
 
       let label = `${h}p`;
-      if (h >= 2160 || w >= 3840) label = '4K';
-      else if (h >= 1440 || w >= 2560) label = '2K';
-      else if (h >= 1080 || w >= 1920) label = '1080p';
+      if (h >= 2160 || w >= 3800) label = '4K';
+      else if (h >= 1400 || w >= 2500) label = '2K';
+      else if (h >= 1080 || w >= 1900) label = '1080p';
       else if (h >= 720 || w >= 1280) label = '720p';
+
+      const track = stream.getVideoTracks()[0];
+      const isGpu = Boolean(track && (
+        (track.label && track.label.toLowerCase().includes('canvas')) ||
+        (isLocal && w >= 2500)
+      ));
+
+      let tierLabel = '';
+      if (w >= 3800) tierLabel = isGpu ? '4K GPU' : '4K';
+      else if (w >= 2500) tierLabel = isGpu ? '2K GPU' : '2K';
 
       const statsObj = {
         width: w,
@@ -115,7 +125,8 @@ export default function StreamPlayer({
         fps,
         codec: currentCodec,
         latencyMs: currentLatency,
-        resLabel: `${label} (${w}×${h}) @ ${fps} FPS${currentCodec ? ` • ${currentCodec}` : ''}${currentLatency !== null ? ` • ${currentLatency}ms` : ''}`
+        tierLabel,
+        resLabel: `${tierLabel ? `${tierLabel} ` : ''}(${w}×${h}) @ ${fps} FPS${currentCodec ? ` • ${currentCodec}` : ''}${currentLatency !== null ? ` • ${currentLatency}ms` : ''}`
       };
 
       setStreamStats(statsObj);
@@ -338,7 +349,16 @@ export default function StreamPlayer({
           <div className="w-12 h-12 rounded-2xl bg-indigo-600/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400">
             <Loader2 className="w-6 h-6 animate-spin" />
           </div>
-          {isTakingLong || connectionState === 'failed' ? (
+          {connectionState === 'disconnected' ? (
+            <div className="text-center">
+              <p className="text-xs font-semibold text-amber-300">
+                Đang đồng bộ luồng chất lượng cao...
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                Đang tái thiết lập băng thông và độ phân giải mượt mà
+              </p>
+            </div>
+          ) : isTakingLong || connectionState === 'failed' ? (
             <div className="max-w-xs text-center bg-amber-500/10 border border-amber-500/20 rounded-2xl p-4 pointer-events-auto">
               <div className="flex items-center justify-center gap-1.5 text-amber-400 font-bold text-xs mb-1.5">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -408,6 +428,11 @@ export default function StreamPlayer({
               title={`Độ phân giải thực tế: ${streamStats.width}×${streamStats.height} - Tần số quét: ${streamStats.fps} FPS${streamStats.codec ? ` - Codec: ${streamStats.codec}` : ''}${streamStats.latencyMs !== null ? ` - Trễ: ${streamStats.latencyMs}ms` : ''}`}
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+              {streamStats.tierLabel && (
+                <span className="px-1.5 py-0.2 rounded bg-indigo-600/40 text-cyan-300 font-extrabold text-[9px]">
+                  {streamStats.tierLabel}
+                </span>
+              )}
               <span>{streamStats.width}×{streamStats.height}</span>
               <span className="text-indigo-400/60">@</span>
               <span className="text-emerald-400">{streamStats.fps}fps</span>

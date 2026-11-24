@@ -129,30 +129,49 @@ export async function getIceServers() {
   }
 }
 
-// 4. Cấu hình 4 Mức Chất lượng Stream & Bitrate
+// 4. Cấu hình 5 Mức Chất lượng Stream & Bitrate (Tách riêng 4K và 2K)
 export const QUALITY_PRESETS = {
-  ultra: {
-    id: "ultra",
-    name: "Ultra (2K/4K 60fps)",
-    badge: "2K/4K 60fps",
-    width: 2560,
-    height: 1440,
-    bitrateLabel: "18 Mbps",
-    maxBitrate: 18000000,
-    bitrate: 18000000,
+  '4k': {
+    id: "4k",
+    name: "4K Siêu nét (3840×2160 @ 60fps)",
+    badge: "4K 60fps",
+    width: 3840,
+    height: 2160,
+    fps: 60,
+    bitrateLabel: "28 Mbps",
+    maxBitrate: 28000000,
+    bitrate: 28000000,
     constraints: {
       width: { ideal: 3840 },
       height: { ideal: 2160 },
       frameRate: { ideal: 60 }
     },
-    note: "Tốn nhiều dữ liệu TURN ($0.05/GB) - Khuyên dùng tối đa 1–3 người xem để tránh chạm trần băng thông."
+    note: "Độ phân giải 4K đỉnh cao (28 Mbps) - Tích hợp GPU 4K Upscaler cho màn hình < 4K, khuyên dùng P2P trực tiếp."
   },
-  high: {
-    id: "high",
+  '2k': {
+    id: "2k",
+    name: "2K Sắc nét (2560×1440 @ 60fps)",
+    badge: "2K 60fps",
+    width: 2560,
+    height: 1440,
+    fps: 60,
+    bitrateLabel: "16 Mbps",
+    maxBitrate: 16000000,
+    bitrate: 16000000,
+    constraints: {
+      width: { ideal: 2560 },
+      height: { ideal: 1440 },
+      frameRate: { ideal: 60 }
+    },
+    note: "Chuẩn sắc nét 2K mượt mà (16 Mbps) - Tích hợp GPU 2K Upscaler cho màn hình ≤ 1080p, tối ưu cho game và đồ họa."
+  },
+  '1080p': {
+    id: "1080p",
     name: "Nét cao (1080p 60fps)",
     badge: "1080p 60fps",
     width: 1920,
     height: 1080,
+    fps: 60,
     bitrateLabel: "6 Mbps",
     maxBitrate: 6000000,
     bitrate: 6000000,
@@ -163,12 +182,13 @@ export const QUALITY_PRESETS = {
     },
     note: "Khuyên dùng chuẩn cho đa số game & chia sẻ màn hình sắc nét."
   },
-  balanced: {
-    id: "balanced",
+  '720p60': {
+    id: "720p60",
     name: "Cân bằng (720p 60fps)",
     badge: "720p 60fps",
     width: 1280,
     height: 720,
+    fps: 60,
     bitrateLabel: "3 Mbps",
     maxBitrate: 3000000,
     bitrate: 3000000,
@@ -179,12 +199,13 @@ export const QUALITY_PRESETS = {
     },
     note: "Mượt mà, tiết kiệm dữ liệu, phù hợp nhóm 3–5 người."
   },
-  saver: {
-    id: "saver",
+  '720p30': {
+    id: "720p30",
     name: "Tiết kiệm / Mạng yếu (720p 30fps)",
     badge: "720p 30fps",
     width: 1280,
     height: 720,
+    fps: 30,
     bitrateLabel: "1.8 Mbps",
     maxBitrate: 1800000,
     bitrate: 1800000,
@@ -196,6 +217,23 @@ export const QUALITY_PRESETS = {
     note: "Tối ưu nhất cho mạng yếu hoặc kết nối quốc tế chập chờn."
   }
 };
+
+// Aliases tương thích ngược cho ultra, high, balanced, saver
+QUALITY_PRESETS.ultra = { ...QUALITY_PRESETS['2k'], id: "ultra" };
+QUALITY_PRESETS.high = { ...QUALITY_PRESETS['1080p'], id: "high" };
+QUALITY_PRESETS.balanced = { ...QUALITY_PRESETS['720p60'], id: "balanced" };
+QUALITY_PRESETS.saver = { ...QUALITY_PRESETS['720p30'], id: "saver" };
+
+export const PRIMARY_PRESET_KEYS = ['4k', '2k', '1080p', '720p60', '720p30'];
+
+export function normalizePresetKey(key) {
+  if (!key) return '1080p';
+  if (key === 'ultra') return '2k';
+  if (key === 'high') return '1080p';
+  if (key === 'balanced') return '720p60';
+  if (key === 'saver') return '720p30';
+  return key;
+}
 
 // 5. Chế độ ưu tiên nội dung (contentHint)
 export const CONTENT_HINTS = {
