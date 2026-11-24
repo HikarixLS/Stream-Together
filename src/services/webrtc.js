@@ -129,6 +129,103 @@ export async function getActiveLatencyMs(pc) {
   return null;
 }
 
+/**
+ * Nhận diện chính xác tuyến kết nối thực tế từ RTCPeerConnection stats
+ * Phân loại cả 3 trạng thái: Cloudflare TURN, IPv6 P2P, IPv4 P2P
+ * @param {RTCPeerConnection} pc
+ * @returns {Promise<{ mode: 'turn' | 'ipv6' | 'ipv4', label: string, protocol: string } | null>}
+ */
+export async function getActiveConnectionMode(pc) {
+  if (!pc || typeof pc.getStats !== 'function') return null;
+  try {
+    const stats = await pc.getStats();
+
+    // 1. Tìm candidate-pair được chọn qua transport report hoặc duyệt trực tiếp
+    let activePair = null;
+    let selectedPairId = null;
+
+    for (const report of stats.values()) {
+      if (report.type === 'transport' && report.selectedCandidatePairId) {
+        selectedPairId = report.selectedCandidatePairId;
+        break;
+      }
+    }
+
+    if (selectedPairId && stats.has(selectedPairId)) {
+      activePair = stats.get(selectedPairId);
+    }
+
+    if (!activePair) {
+      for (const report of stats.values()) {
+        if (
+          report.type === 'candidate-pair' &&
+          (report.state === 'succeeded' || report.nominated === true || report.selected === true) &&
+          (report.bytesSent > 0 || report.bytesReceived > 0 || report.currentRoundTripTime !== undefined)
+        ) {
+          activePair = report;
+          break;
+        }
+      }
+    }
+
+    // Fallback: candidate-pair bất kỳ có state === 'succeeded'
+    if (!activePair) {
+      for (const report of stats.values()) {
+        if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+          activePair = report;
+          break;
+        }
+      }
+    }
+
+    if (!activePair || !activePair.localCandidateId || !activePair.remoteCandidateId) {
+      return null;
+    }
+
+    const local = stats.get(activePair.localCandidateId);
+    const remote = stats.get(activePair.remoteCandidateId);
+
+    const localType = (local?.candidateType || '').toLowerCase();
+    const remoteType = (remote?.candidateType || '').toLowerCase();
+    const localIp = (local?.address || local?.ip || '').toLowerCase();
+    const remoteIp = (remote?.address || remote?.ip || '').toLowerCase();
+    const protocol = (local?.protocol || activePair?.protocol || 'udp').toLowerCase();
+    const relayProtocol = (local?.relayProtocol || local?.protocol || 'udp').toLowerCase();
+
+    // Trạng thái 1 – Cloudflare TURN (nếu local hoặc remote là relay)
+    if (localType === 'relay' || remoteType === 'relay') {
+      return {
+        mode: 'turn',
+        label: 'Cloudflare TURN',
+        protocol: relayProtocol || protocol
+      };
+    }
+
+    // Trạng thái 2 – IPv6 P2P (direct host / srflx / prflx với địa chỉ chứa ':')
+    if (localIp.includes(':') || remoteIp.includes(':')) {
+      return {
+        mode: 'ipv6',
+        label: 'IPv6 P2P',
+        protocol
+      };
+    }
+
+    // Trạng thái 3 – IPv4 P2P (direct host / srflx / prflx qua IPv4)
+    if (localIp || remoteIp || localType === 'host' || localType === 'srflx' || localType === 'prflx') {
+      return {
+        mode: 'ipv4',
+        label: 'IPv4 P2P',
+        protocol
+      };
+    }
+
+    return null;
+  } catch (err) {
+    console.debug('[WebRTC] getActiveConnectionMode error:', err);
+    return null;
+  }
+}
+
 // Cache kiểm tra hỗ trợ phần cứng AV1 encoder (RTX 40/50 Series)
 let cachedHasHardwareAV1 = null;
 
@@ -606,6 +703,22 @@ export class MeshManager {
   }
 
   /**
+   * Lấy danh sách toàn bộ các peer kết nối trong phòng kèm trạng thái
+   */
+  getAllPeerConnections() {
+    const list = [];
+    for (const [uid, peerEntry] of this.peers.entries()) {
+      if (peerEntry.pc) {
+        const isConnected =
+          peerEntry.pc.connectionState === 'connected' ||
+          peerEntry.pc.iceConnectionState === 'connected';
+        list.push({ uid, pc: peerEntry.pc, isConnected });
+      }
+    }
+    return list;
+  }
+
+  /**
    * Tạo RTCPeerConnection mới cho một peer theo chuẩn W3C Perfect Negotiation
    */
   createPeerConnection(otherUid) {
@@ -619,7 +732,8 @@ export class MeshManager {
 
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers,
-      iceCandidatePoolSize: 2,
+      iceTransportPolicy: 'all',
+      iceCandidatePoolSize: 6,
       bundlePolicy: 'max-bundle'
     });
 

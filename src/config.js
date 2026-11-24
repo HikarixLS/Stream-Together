@@ -23,16 +23,18 @@ export const firebaseConfig = {
 // Nếu muốn tắt Cloudflare TURN để giữ chi phí $0, chỉ cần gán chuỗi rỗng: cloudflareWorkerUrl = ""
 export const cloudflareWorkerUrl = "https://stream-together.shadowvnn123.workers.dev";
 
-// 3. Danh sách máy chủ STUN/TURN dự phòng (Fallback ICE Servers)
-// Luôn sẵn sàng hoạt động ngay cả khi Cloudflare Worker tắt, hết quota hoặc rớt mạng.
-// Bao gồm STUN toàn cầu và TURN Relay miễn phí qua cổng 80 & 443 (vượt tường lửa / Symmetric NAT / CGNAT).
-export const fallbackIceServers = [
-  // STUN toàn cầu Google & Cloudflare (tốc độ cao, độ trễ cực thấp)
+// 3. Danh sách máy chủ STUN công cộng & Fallback ICE Servers
+// Ưu tiên STUN công cộng Cloudflare & Google lên đầu để đục lỗ P2P trực tiếp (IPv6/IPv4) trước khi lùi về TURN Relay.
+export const publicStunServers = [
+  { urls: "stun:stun.cloudflare.com:3478" },
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
   { urls: "stun:stun2.l.google.com:19302" },
-  { urls: "stun:stun.cloudflare.com:3478" },
-  { urls: "stun:relay.metered.ca:80" },
+  { urls: "stun:relay.metered.ca:80" }
+];
+
+export const fallbackIceServers = [
+  ...publicStunServers,
 
   // TURN Relay dự phòng miễn phí (bảo đảm kết nối 100% khi 4G / Wi-Fi bị Symmetric NAT chặn STUN)
   {
@@ -100,10 +102,16 @@ export async function getIceServers() {
     }
 
     if (cfServers.length > 0) {
-      console.info("[ICE Config] Lấy Cloudflare TURN thành công! Gộp cùng Fallback STUN.", cfServers);
+      console.info("[ICE Config] Lấy Cloudflare TURN thành công! Gộp cùng STUN công cộng.", cfServers);
       return {
-        // Ưu tiên Cloudflare TURN đứng đầu, kèm fallback STUN phía sau
-        iceServers: [...cfServers, ...fallbackIceServers],
+        // Đặt STUN công cộng lên đầu để ưu tiên thu thập và kết nối trực tiếp P2P (IPv6/IPv4) trước TURN Relay
+        iceServers: [
+          { urls: "stun:stun.cloudflare.com:3478" },
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun1.l.google.com:19302" },
+          ...cfServers,
+          ...fallbackIceServers
+        ],
         isCloudflareTurn: true,
         mode: "Cloudflare TURN"
       };

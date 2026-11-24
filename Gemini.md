@@ -47,9 +47,10 @@ graph TD
   - Đóng vai trò Polite Peer thông minh khi phát sinh tín hiệu Offer trùng lặp.
 - **Thứ tự ưu tiên Codec phần cứng:** `AV1 (Ưu tiên 1) -> VP9 (Ưu tiên 2) -> H.264 (Ưu tiên 3) -> VP8`. Đảm bảo các dòng máy yếu, iPhone, iPad hay Android đều giải mã trơn tru.
 
-### 4. Hệ thống Đa Máy Chủ ICE (Failover & Chống Chặn Nhà Mạng)
-- **Tuyến 1 (Chính):** Cloudflare Calls TURN Server thông qua Cloudflare Worker trung gian bảo mật (`https://stream-together.shadowvnn123.workers.dev`). Cung cấp địa chỉ TURN Relay qua cả giao thức UDP và TCP trên các cổng **80, 443, 3478, 5349**, xuyên thủng 100% tường lửa Symmetric NAT và CGNAT của Viettel/FPT.
-- **Tuyến 2 (Dự phòng):** STUN toàn cầu của Google (`stun:stun.l.google.com:19302`) và OpenRelay miễn phí (`turn:relay.metered.ca:80/443`) kích hoạt tức thì khi Worker bị ngắt kết nối hoặc hết quota.
+### 4. Hệ thống Đa Máy Chủ ICE (Failover, Ưu Tiên P2P & Chống Chặn Nhà Mạng)
+- **Ưu tiên kết nối trực tiếp (Direct P2P):** Bổ sung máy chủ STUN công cộng Cloudflare (`stun:stun.cloudflare.com:3478`) cùng STUN Google (`stun:stun.l.google.com:19302`) lên đầu danh sách `iceServers`, cấu hình `iceTransportPolicy: 'all'` và `iceCandidatePoolSize: 6`. Trình duyệt luôn ưu tiên đục lỗ kết nối trực tiếp **`IPv6 P2P`** và **`IPv4 P2P`** với 0% chi phí băng thông TURN.
+- **Tuyến dự phòng TURN Relay (Chống chặn CGNAT/Symmetric NAT):** Cloudflare Calls TURN Server thông qua Cloudflare Worker trung gian bảo mật (`https://stream-together.shadowvnn123.workers.dev`). Cung cấp địa chỉ TURN Relay qua cả giao thức UDP và TCP trên các cổng **80, 443, 3478, 5349**, xuyên thủng 100% tường lửa Symmetric NAT và CGNAT của Viettel/FPT/4G.
+- **Tuyến cứu sinh cuối:** OpenRelay miễn phí (`turn:relay.metered.ca:80/443`) kích hoạt tức thì khi Worker bị ngắt kết nối hoặc hết quota.
 
 ---
 
@@ -91,6 +92,12 @@ graph TD
   - Đọc chính xác codec đang encode/decode từ `pc.getStats()`, tự động gắn nhãn `(CPU)` nếu codec rơi về encoder phần mềm (`libaom`, `libvpx`, `openh264`, `dav1d`).
 - **Đo độ trễ mạng trực tiếp (`ms`):**
   - Trích xuất thời gian Round Trip Time (`currentRoundTripTime * 1000`) từ candidate-pair WebRTC đang hoạt động và cập nhật mỗi giây.
+- **Hiển thị động cả 3 trạng thái mạng thực tế (`IPv6 P2P`, `IPv4 P2P`, `Cloudflare TURN`):**
+  - Đọc trực tiếp `candidate-pair` được lựa chọn từ `pc.getStats()` và tra cứu IP/candidateType để phân loại chính xác:
+    - 🟢 **`IPv6 P2P`** (Xanh lá ngọc): Kết nối trực tiếp qua IPv6, độ trễ thấp nhất, 0% chi phí TURN.
+    - 🔵 **`IPv4 P2P`** (Xanh cyan): Kết nối trực tiếp qua IPv4 STUN, tiết kiệm băng thông.
+    - 🟡 **`Cloudflare TURN`** (Vàng hổ phách): Chuyển tiếp an toàn qua máy chủ Cloudflare TURN khi cả 2 bên bị tường lửa Symmetric NAT/CGNAT chặn P2P.
+    - ⚪ **`Sẵn sàng P2P`** (Xám): Trạng thái chờ khi người dùng ở 1 mình trong phòng.
 
 ### 4. Xử Lý Âm Thanh Nâng Cao (Web Audio Booster & Window Audio)
 - Tách riêng âm thanh cửa sổ (`windowAudio: 'window'`), gợi ý chế độ Cửa sổ (`displaySurface: 'window'`) để loại bỏ tạp âm từ Discord/app nền và hỗ trợ Fullscreen sạch 100%.
@@ -239,6 +246,7 @@ Sau khi deploy thành công, copy URL Worker thu được (ví dụ `https://str
 | **Bị mờ nhòe chữ khi streamer đổi độ phân giải** | WebRTC tự co bóp độ phân giải do `degradationPreference` mặc định và bộ giải mã không nhận được Keyframe mới. | Thiết lập `degradationPreference: 'maintain-resolution'`, tính toán tỷ lệ scale chuẩn và gọi `replaceTrack` để phát tín hiệu **IDR Keyframe** làm mới bộ giải mã tức thì. |
 | **Thanh thông báo "Đang chia sẻ thẻ này" vướng víu** | Trình duyệt Chrome khóa cố định thanh bảo mật khi chia sẻ theo chế độ "Thẻ Chrome" (Tab). | Hướng dẫn chia sẻ theo chế độ **"Toàn bộ màn hình"** hoặc **"Cửa sổ"** rồi bấm nút **"Ẩn" (Hide)** màu xám để màn hình hoàn toàn sạch 100%. |
 | **Nhân đôi Admin khi nhấn F5 / Ctrl + F5** | UID ngẫu nhiên sinh mới sau reload kèm mất cờ `isCreator` khiến Admin bị giáng xuống Member và để lại node Admin cũ trên Firebase. | Đồng nhất UID phiên qua `getSessionUid()` (`sessionStorage`), lưu cờ Admin & Mật khẩu theo phòng trong session, loại bỏ gọi `leaveRoom` trong `useEffect` cleanup để chống xung đột race condition với `set(peerRef)`. |
+| **Huy hiệu mạng hiển thị cố định Cloudflare TURN** | Không đọc `candidate-pair` thực tế từ `pc.getStats()` và chưa ưu tiên danh sách STUN công cộng lên đầu `iceServers`. | Thêm STUN Cloudflare & Google vào đầu `iceServers`, đặt `iceTransportPolicy: 'all'` & `iceCandidatePoolSize: 6`, viết hàm `getActiveConnectionMode` nhận diện và hiển thị động cả 3 trạng thái: `IPv6 P2P`, `IPv4 P2P`, `Cloudflare TURN`. |
 
 ---
 *Tài liệu được khởi tạo và đồng bộ cho dự án **Stream Together**.*

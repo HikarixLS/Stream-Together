@@ -9,7 +9,7 @@ import {
   getSessionUid
 } from '../services/firebase';
 import { getIceServers, QUALITY_PRESETS, CONTENT_HINTS } from '../config';
-import { MeshManager } from '../services/webrtc';
+import { MeshManager, getActiveConnectionMode } from '../services/webrtc';
 import { audioController } from '../services/audio';
 import StreamPlayer from './StreamPlayer';
 import ControlBar from './ControlBar';
@@ -66,6 +66,9 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
   const [currentHint, setCurrentHint] = useState('detail');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [activeStats, setActiveStats] = useState(null); // { width, height, fps, codec }
+
+  // Trạng thái tuyến kết nối mạng thực tế (IPv6 P2P, IPv4 P2P, Cloudflare TURN)
+  const [connectionInfo, setConnectionInfo] = useState(null);
 
   // ICE Status
   const [iceConfig, setIceConfig] = useState({
@@ -227,6 +230,123 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
       // và khi người dùng chủ động nhấn 'Rời phòng', handleLeaveRoom() sẽ xóa chuẩn xác.
     };
   }, [roomId, myUid, userName, isCreator, initialPassword]);
+
+  // 2. Định kỳ 2 giây cập nhật trạng thái kết nối thực tế (IPv6 P2P, IPv4 P2P, Cloudflare TURN)
+  useEffect(() => {
+    let isCancelled = false;
+
+    const checkConnections = async () => {
+      const mesh = meshManagerRef.current;
+      if (!mesh) {
+        if (!isCancelled) setConnectionInfo(null);
+        return;
+      }
+
+      // Lấy danh sách các peer đang có kết nối WebRTC hoạt động
+      const activePeers = [];
+      for (const [uid, peerEntry] of mesh.peers.entries()) {
+        const pc = peerEntry.pc;
+        if (!pc) continue;
+        const state = pc.connectionState !== 'new' ? pc.connectionState : pc.iceConnectionState;
+        if (state === 'connected') {
+          activePeers.push({
+            uid,
+            pc,
+            name: peers[uid]?.name || 'Thành viên'
+          });
+        }
+      }
+
+      if (activePeers.length === 0) {
+        if (!isCancelled) setConnectionInfo(null);
+        return;
+      }
+
+      // Nếu đang xem một streamer cụ thể (Spotlight hoặc phòng có người đang phát)
+      let targetPeer = null;
+      if (spotlightId && spotlightId !== 'local' && spotlightId !== myUid) {
+        targetPeer = activePeers.find(p => p.uid === spotlightId);
+      } else {
+        const sharingPeer = activePeers.find(p => peers[p.uid]?.isSharing && p.uid !== myUid);
+        if (sharingPeer) {
+          targetPeer = sharingPeer;
+        } else if (activePeers.length === 1) {
+          targetPeer = activePeers[0];
+        }
+      }
+
+      // Ưu tiên hiển thị đúng tuyến kết nối của streamer đang theo dõi
+      if (targetPeer) {
+        const modeInfo = await getActiveConnectionMode(targetPeer.pc);
+        if (!isCancelled) {
+          if (modeInfo) {
+            setConnectionInfo({
+              ...modeInfo,
+              peerName: targetPeer.name,
+              totalConnected: activePeers.length
+            });
+          } else {
+            setConnectionInfo(null);
+          }
+        }
+        return;
+      }
+
+      // Phòng có từ 3 người trở lên: thu thập trạng thái tất cả các tuyến kết nối
+      const modes = [];
+      for (const p of activePeers) {
+        const m = await getActiveConnectionMode(p.pc);
+        if (m) {
+          modes.push({ uid: p.uid, name: p.name, ...m });
+        }
+      }
+
+      if (modes.length === 0) {
+        if (!isCancelled) setConnectionInfo(null);
+        return;
+      }
+
+      const turnPeer = modes.find(m => m.mode === 'turn');
+      const ipv6Peer = modes.find(m => m.mode === 'ipv6');
+
+      if (!isCancelled) {
+        if (turnPeer) {
+          const turnNames = modes.filter(m => m.mode === 'turn').map(m => m.name).join(', ');
+          setConnectionInfo({
+            mode: 'turn',
+            label: 'Cloudflare TURN',
+            protocol: turnPeer.protocol,
+            detail: `Đang qua Cloudflare TURN cho: ${turnNames}`,
+            totalConnected: activePeers.length
+          });
+        } else if (ipv6Peer) {
+          setConnectionInfo({
+            mode: 'ipv6',
+            label: 'IPv6 P2P',
+            protocol: ipv6Peer.protocol,
+            detail: 'Kết nối trực tiếp IPv6 P2P',
+            totalConnected: activePeers.length
+          });
+        } else {
+          setConnectionInfo({
+            mode: 'ipv4',
+            label: 'IPv4 P2P',
+            protocol: modes[0].protocol,
+            detail: 'Kết nối trực tiếp IPv4 P2P (STUN)',
+            totalConnected: activePeers.length
+          });
+        }
+      }
+    };
+
+    const intervalId = setInterval(checkConnections, 2000);
+    checkConnections();
+
+    return () => {
+      isCancelled = true;
+      clearInterval(intervalId);
+    };
+  }, [peers, spotlightId, myUid]);
 
   // Xử lý mở khóa phòng khi nhập mật khẩu
   const handleUnlockRoom = async (e) => {
@@ -669,6 +789,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         onChangeHint={handleChangeHint}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onLeaveRoom={handleLeaveRoom}
+        connectionInfo={connectionInfo}
         iceServerMode={iceConfig.mode}
         isCloudflareTurn={iceConfig.isCloudflareTurn}
         activeStats={activeStats}

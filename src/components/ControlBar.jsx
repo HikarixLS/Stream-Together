@@ -17,7 +17,10 @@ import {
   Crown,
   Lock,
   Key,
-  Monitor
+  Monitor,
+  Zap,
+  Shield,
+  Wifi
 } from 'lucide-react';
 import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
 
@@ -36,6 +39,7 @@ export default function ControlBar({
   onChangeHint,
   onOpenSettings,
   onLeaveRoom,
+  connectionInfo = null,
   iceServerMode = 'STUN / Backup TURN',
   isCloudflareTurn = false,
   activeStats = null,
@@ -324,32 +328,48 @@ export default function ControlBar({
 
         {/* Right: Trạng thái Network ICE & Nút Rời phòng */}
         <div className="flex items-center gap-3">
-          {/* Badge trạng thái mạng: Cloudflare TURN vs STUN / Backup */}
-          <div
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-medium ${
-              isCloudflareTurn
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
-                : 'bg-amber-500/10 border-amber-500/30 text-amber-400'
-            }`}
-            title={
-              isCloudflareTurn
-                ? 'Đang dùng Cloudflare TURN định tuyến toàn cầu tốc độ cao (Failover an toàn)'
-                : 'Đang dùng STUN / Backup TURN miễn phí'
-            }
-          >
-            {isCloudflareTurn ? (
-              <>
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Cloudflare TURN</span>
-                <span className="sm:hidden">CF TURN</span>
-              </>
-            ) : (
-              <>
-                <Globe className="w-3.5 h-3.5" />
-                <span>STUN Miễn phí</span>
-              </>
-            )}
-          </div>
+          {/* Badge trạng thái mạng động: IPv6 P2P vs IPv4 P2P vs Cloudflare TURN vs Sẵn sàng P2P */}
+          {connectionInfo?.mode === 'ipv6' && (
+            <div
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-medium bg-emerald-500/15 text-emerald-400 border-emerald-500/30 transition-all"
+              title={connectionInfo.detail ? `${connectionInfo.detail} – Độ trễ thấp nhất, 0% băng thông TURN` : "Kết nối trực tiếp IPv6 P2P – Độ trễ thấp nhất, 0% băng thông TURN"}
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>IPv6 P2P</span>
+            </div>
+          )}
+
+          {connectionInfo?.mode === 'ipv4' && (
+            <div
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-medium bg-cyan-500/15 text-cyan-400 border-cyan-500/30 transition-all"
+              title={connectionInfo.detail ? `${connectionInfo.detail} – Không tốn băng thông TURN` : "Kết nối trực tiếp IPv4 P2P (STUN) – Không tốn băng thông TURN"}
+            >
+              <Zap className="w-3.5 h-3.5" />
+              <span>IPv4 P2P</span>
+            </div>
+          )}
+
+          {connectionInfo?.mode === 'turn' && (
+            <div
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-medium bg-amber-500/15 text-amber-400 border-amber-500/30 transition-all"
+              title={connectionInfo.detail || "Đang chuyển tiếp qua máy chủ Cloudflare TURN để vượt tường lửa CGNAT"}
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Cloudflare TURN</span>
+              <span className="sm:hidden">CF TURN</span>
+            </div>
+          )}
+
+          {!connectionInfo && (
+            <div
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-medium bg-slate-800/80 text-slate-400 border-slate-700/60 transition-all"
+              title="Sẵn sàng kết nối P2P khi có người vào phòng"
+            >
+              <Wifi className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Sẵn sàng P2P</span>
+              <span className="sm:hidden">P2P Sẵn sàng</span>
+            </div>
+          )}
 
           {/* Nút Rời phòng */}
           <button
