@@ -352,6 +352,34 @@ export async function applyVideoCodecPreferences(pc, isSender = false) {
 export const applyCodecPreferences = applyVideoCodecPreferences;
 
 /**
+ * Tiện ích kiểm tra xem preset có phải là mức Ultra (2K/4K) hay không
+ * @param {object|string} presetOrKey
+ * @returns {boolean}
+ */
+export function isUltraPreset(presetOrKey) {
+  if (!presetOrKey) return false;
+  if (typeof presetOrKey === 'string') {
+    const key = presetOrKey.toLowerCase();
+    if (key === 'ultra' || key.includes('ultra') || key.includes('2k') || key.includes('4k')) return true;
+    const preset = QUALITY_PRESETS[presetOrKey];
+    if (preset) return isUltraPreset(preset);
+    return false;
+  }
+  const id = (presetOrKey.id || presetOrKey.key || '').toLowerCase();
+  const name = (presetOrKey.name || '').toLowerCase();
+  const bitrate = presetOrKey.bitrate || presetOrKey.maxBitrate || 0;
+  return (
+    id === 'ultra' ||
+    id.includes('ultra') ||
+    id.includes('2k') ||
+    name.includes('ultra') ||
+    name.includes('2k') ||
+    name.includes('4k') ||
+    bitrate >= 15000000
+  );
+}
+
+/**
  * Bộ phóng đại GPU 2K Upscaler sử dụng WebGL2 và Web Worker
  * - Tự động phóng đại nguồn video < 2560px lên chuẩn 2K (2560px chiều rộng, chiều cao chẵn)
  * - Sử dụng Fragment Shader làm sắc nét Unsharp Mask khử nhòe màu YUV 4:2:0
@@ -376,14 +404,58 @@ export class GpuUpscaler {
   async start(rawTrack, rawStream) {
     this.stop();
 
-    const settings = rawTrack.getSettings ? rawTrack.getSettings() : {};
-    const rawWidth = settings.width || 1920;
-    const rawHeight = settings.height || 1080;
+    if (!rawTrack || !rawStream) return null;
 
-    // Giữ nguyên tỷ lệ khung hình và làm tròn chiều cao về số chẵn
-    const scale = 2560 / rawWidth;
-    this.targetWidth = 2560;
-    this.targetHeight = Math.round((rawHeight * scale) / 2) * 2;
+    // 1. Gắn rawStream vào một thẻ <video> ẩn và chờ đọc đúng kích thước nguồn thực tế
+    const hiddenVideo = document.createElement('video');
+    hiddenVideo.muted = true;
+    hiddenVideo.playsInline = true;
+    hiddenVideo.autoplay = true;
+    hiddenVideo.srcObject = rawStream;
+
+    await new Promise((resolve) => {
+      if (hiddenVideo.videoWidth > 0 && hiddenVideo.videoHeight > 0) {
+        resolve();
+      } else {
+        const onLoaded = () => {
+          hiddenVideo.removeEventListener('loadedmetadata', onLoaded);
+          resolve();
+        };
+        hiddenVideo.addEventListener('loadedmetadata', onLoaded);
+        setTimeout(resolve, 800);
+      }
+    });
+
+    try {
+      await hiddenVideo.play();
+    } catch (e) {}
+
+    let rawWidth = hiddenVideo.videoWidth;
+    let rawHeight = hiddenVideo.videoHeight;
+
+    if (!rawWidth || !rawHeight) {
+      const settings = typeof rawTrack.getSettings === 'function' ? rawTrack.getSettings() : {};
+      rawWidth = settings.width || 1920;
+      rawHeight = settings.height || 1080;
+    }
+
+    console.info(`[GPU 2K Upscaler] Kích thước màn hình nguồn thực tế: ${rawWidth}×${rawHeight}`);
+
+    // Nếu màn hình gốc đã là 2K/4K (>= 2560px): giải phóng thẻ video ẩn và trả về null (không cần upscale)
+    if (rawWidth >= 2560) {
+      console.info('[GPU 2K Upscaler] Màn hình gốc đã >= 2560px, sử dụng luồng gốc.');
+      try {
+        hiddenVideo.pause();
+        hiddenVideo.srcObject = null;
+      } catch {}
+      return null;
+    }
+
+    // 2. Tính độ phân giải đầu ra chẵn pixel chuẩn 2K (chuẩn encoder phần cứng NVENC/AV1/H264)
+    const targetWidth = 2560;
+    const targetHeight = Math.round((rawHeight * (2560 / rawWidth)) / 2) * 2;
+    this.targetWidth = targetWidth;
+    this.targetHeight = targetHeight;
 
     console.info(`[GPU 2K Upscaler] Bật bộ phóng đại GPU WebGL2: ${rawWidth}×${rawHeight} -> ${this.targetWidth}×${this.targetHeight} 60fps`);
 
@@ -400,6 +472,10 @@ export class GpuUpscaler {
 
     if (!this.gl) {
       console.warn('[GPU 2K Upscaler] WebGL2 không khả dụng, sử dụng luồng gốc.');
+      try {
+        hiddenVideo.pause();
+        hiddenVideo.srcObject = null;
+      } catch {}
       return null;
     }
 
@@ -484,11 +560,7 @@ void main() {
     const stepLoc = gl.getUniformLocation(this.program, 'u_step');
     gl.uniform2f(stepLoc, 1.0 / this.targetWidth, 1.0 / this.targetHeight);
 
-    this.video = document.createElement('video');
-    this.video.muted = true;
-    this.video.playsInline = true;
-    this.video.srcObject = new MediaStream([rawTrack]);
-    await this.video.play().catch(() => {});
+    this.video = hiddenVideo;
 
     // Web Worker phát nhịp 60 FPS
     const workerBlob = new Blob([
@@ -579,18 +651,20 @@ export async function applyEncodingPreset(pc, presetOrKey = 'high', hintKey = 'd
       ? (QUALITY_PRESETS[presetOrKey] || QUALITY_PRESETS.high)
       : (presetOrKey || QUALITY_PRESETS.high);
 
+    const isUltra = isUltraPreset(presetOrKey) || isUltraPreset(preset);
+
     const settings = typeof sender.track.getSettings === 'function' ? sender.track.getSettings() : {};
-    const actualWidth = settings.width || 1920;
-    const targetWidth = preset.width || preset.constraints?.width?.ideal || 1920;
-    const presetBitrate = preset.bitrate || preset.maxBitrate || 6000000;
+    const actualWidth = settings.width || (isUltra ? 2560 : 1920);
+    const targetWidth = isUltra ? 2560 : (preset.width || preset.constraints?.width?.ideal || 1920);
+    const presetBitrate = isUltra ? 18000000 : (preset.bitrate || preset.maxBitrate || 6000000);
     const targetFps = preset.fps || preset.constraints?.frameRate?.ideal || 60;
 
     // Tính scaleDown:
-    // - Mức Ultra: scaleDown = 1
+    // - Mức Ultra: scaleDown = 1 (tuyệt đối không chia đôi hoặc thu nhỏ)
     // - Các mức còn lại: actualWidth > targetWidth ? actualWidth / targetWidth : 1
     // (Màn hình 1728x1080 hoặc 1920x1080 ở mức 1080p luôn có scaleDown = 1, không bị chia đôi)
     let scaleDown = 1;
-    if (preset.id === 'ultra') {
+    if (isUltra) {
       scaleDown = 1;
     } else if (actualWidth > targetWidth) {
       scaleDown = Number((actualWidth / targetWidth).toFixed(2));
@@ -1052,13 +1126,9 @@ export class MeshManager {
 
     // 2. Bộ phóng đại GPU 2K Upscaler (WebGL2 + Web Worker) cho mức Ultra
     let finalVideoTrack = this.rawVideoTrack;
-    if (presetKey === 'ultra' && this.rawVideoTrack) {
-      const settings = typeof this.rawVideoTrack.getSettings === 'function' ? this.rawVideoTrack.getSettings() : {};
-      const nativeWidth = settings.width || (typeof window !== 'undefined' && window.screen ? window.screen.width : 1920);
-      if (nativeWidth < 2560) {
-        const upscaled = await this.gpuUpscaler.start(this.rawVideoTrack, this.rawStream);
-        if (upscaled) finalVideoTrack = upscaled;
-      }
+    if (isUltraPreset(presetKey) && this.rawVideoTrack) {
+      const upscaled = await this.gpuUpscaler.start(this.rawVideoTrack, this.rawStream);
+      if (upscaled) finalVideoTrack = upscaled;
     }
     this.activeVideoTrack = finalVideoTrack;
 
@@ -1145,16 +1215,15 @@ export class MeshManager {
    */
   async updateQualityPreset(presetKey) {
     this.currentPresetKey = presetKey;
-    const preset = QUALITY_PRESETS[presetKey];
-    if (!preset) return;
+    const preset = QUALITY_PRESETS[presetKey] || QUALITY_PRESETS.high;
+    if (!preset) return null;
 
     if (this.rawStream && this.rawVideoTrack) {
       // Xử lý bật/tắt GPU 2K Upscaler khi đổi sang hoặc thoát khỏi mức Ultra
-      const settings = typeof this.rawVideoTrack.getSettings === 'function' ? this.rawVideoTrack.getSettings() : {};
-      const nativeWidth = settings.width || (typeof window !== 'undefined' && window.screen ? window.screen.width : 1920);
+      const isUltra = isUltraPreset(presetKey);
 
       let targetVideoTrack = this.rawVideoTrack;
-      if (presetKey === 'ultra' && nativeWidth < 2560) {
+      if (isUltra) {
         if (!this.gpuUpscaler.isRunning) {
           const upscaled = await this.gpuUpscaler.start(this.rawVideoTrack, this.rawStream);
           if (upscaled) targetVideoTrack = upscaled;
@@ -1174,8 +1243,10 @@ export class MeshManager {
         this.activeVideoTrack.contentHint = CONTENT_HINTS[this.currentHintKey]?.hint || 'detail';
       }
 
-      const audioTracks = this.rawStream.getAudioTracks();
-      this.localStream = new MediaStream([this.activeVideoTrack, ...audioTracks]);
+      const audioTracks = this.rawStream ? this.rawStream.getAudioTracks() : [];
+      this.localStream = new MediaStream(
+        this.activeVideoTrack ? [this.activeVideoTrack, ...audioTracks] : [...audioTracks]
+      );
 
       for (const [otherUid, peerEntry] of this.peers.entries()) {
         const pc = peerEntry.pc;
@@ -1185,7 +1256,10 @@ export class MeshManager {
         if (hasTrackChanged && videoSender) {
           try {
             await videoSender.replaceTrack(this.activeVideoTrack);
-          } catch (e) {}
+            console.info(`[WebRTC] replaceTrack thành công sang track mới (${this.activeVideoTrack.id})`);
+          } catch (e) {
+            console.warn('[WebRTC] replaceTrack error:', e);
+          }
         }
 
         await applyVideoCodecPreferences(pc, true);
@@ -1193,7 +1267,10 @@ export class MeshManager {
           await applyEncodingPreset(pc, presetKey, this.currentHintKey);
         }
       }
+
+      return this.localStream;
     }
+    return null;
   }
 
   /**

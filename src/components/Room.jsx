@@ -485,7 +485,10 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
   const handleChangePreset = async (presetKey) => {
     setCurrentPreset(presetKey);
     if (meshManagerRef.current) {
-      await meshManagerRef.current.updateQualityPreset(presetKey);
+      const updatedStream = await meshManagerRef.current.updateQualityPreset(presetKey);
+      if (updatedStream) {
+        setLocalStream(updatedStream);
+      }
     }
     if (isScreenSharing) {
       await updatePeerSharingStatus(roomId, myUid, true, presetKey, currentHint);

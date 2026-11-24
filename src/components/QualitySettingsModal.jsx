@@ -86,11 +86,11 @@ export default function QualitySettingsModal({
                     </div>
 
                     {/* Chú thích đặc biệt cho chế độ Ultra */}
-                    {preset.id === 'ultra' && isSelected && (
+                    {(preset.id === 'ultra' || preset.width === 2560) && isSelected && (
                       <div className="mt-2.5 pt-2 border-t border-indigo-500/20 space-y-1.5 text-[11px]">
                         <div className="flex items-center gap-1.5 text-indigo-300">
                           <Zap className="w-3.5 h-3.5 shrink-0 text-amber-400" />
-                          <span>Tích hợp <strong>GPU 2K Upscaler</strong>: Tự động nâng nét 2K bằng GPU WebGL2 cho màn hình ≤ 1080p, chống nhòe màu 4:2:0.</span>
+                          <span>Tích hợp <strong>GPU 2K Upscaler</strong>: Tự động nâng nét 2K (2560px) bằng GPU WebGL2 cho màn hình ≤ 1080p, chống nhòe màu 4:2:0.</span>
                         </div>
                         <div className="flex items-center gap-1.5 text-amber-300">
                           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />

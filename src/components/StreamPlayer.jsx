@@ -104,10 +104,10 @@ export default function StreamPlayer({
       }
 
       let label = `${h}p`;
-      if (h >= 2160) label = '4K';
-      else if (h >= 1440) label = '2K';
-      else if (h >= 1080) label = '1080p';
-      else if (h >= 720) label = '720p';
+      if (h >= 2160 || w >= 3840) label = '4K';
+      else if (h >= 1440 || w >= 2560) label = '2K';
+      else if (h >= 1080 || w >= 1920) label = '1080p';
+      else if (h >= 720 || w >= 1280) label = '720p';
 
       const statsObj = {
         width: w,
