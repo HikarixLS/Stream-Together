@@ -231,10 +231,11 @@ let cachedHasHardwareAV1 = null;
 
 /**
  * Kiểm tra xem máy có nhân cứng mã hóa AV1 (RTX 40/50 Series) qua navigator.mediaCapabilities
- * Không truyền scalabilityMode để tránh lỗi Chrome báo sai powerEfficient: false trên RTX 40 Series
+ * Sử dụng đầy đủ profile WebRTC chuẩn 'video/av1; codecs="av01.0.08M.08"' (không truyền scalabilityMode)
+ * để Chromium nhận diện chính xác nhân cứng AV1 NVENC trên RTX 4070 / RTX 40/50 Series.
  * @returns {Promise<boolean>}
  */
-export async function checkHardwareAV1Encoding() {
+export async function detectHardwareAv1Encode() {
   if (cachedHasHardwareAV1 !== null) return cachedHasHardwareAV1;
 
   if (
@@ -246,39 +247,55 @@ export async function checkHardwareAV1Encoding() {
     return false;
   }
 
+  let hasHwAv1 = false;
   try {
-    const av1Check = await navigator.mediaCapabilities.encodingInfo({
+    const res = await navigator.mediaCapabilities.encodingInfo({
       type: 'webrtc',
       video: {
-        contentType: 'video/AV1',
+        contentType: 'video/av1; codecs="av01.0.08M.08"',
         width: 1920,
         height: 1080,
         bitrate: 6000000,
         framerate: 60,
       },
     });
-    cachedHasHardwareAV1 = Boolean(av1Check.supported && av1Check.powerEfficient);
-  } catch (e) {
-    try {
-      const fallbackCheck = await navigator.mediaCapabilities.encodingInfo({
+    console.info('[WebRTC] encodingInfo (av01.0.08M.08):', {
+      supported: res?.supported,
+      smooth: res?.smooth,
+      powerEfficient: res?.powerEfficient,
+    });
+    hasHwAv1 = Boolean(res?.supported && res?.powerEfficient);
+
+    // Fallback kiểm tra profile cấp thấp hơn chỉ khi trình duyệt trả supported === false
+    if (!res?.supported) {
+      const fallbackRes = await navigator.mediaCapabilities.encodingInfo({
         type: 'webrtc',
         video: {
-          contentType: 'video/AV1; codecs="av01.0.08M.10"',
-          width: 1920,
-          height: 1080,
-          bitrate: 6000000,
+          contentType: 'video/av1; codecs="av01.0.05M.08"',
+          width: 1280,
+          height: 720,
+          bitrate: 3000000,
           framerate: 60,
         },
       });
-      cachedHasHardwareAV1 = Boolean(fallbackCheck.supported && fallbackCheck.powerEfficient);
-    } catch {
-      cachedHasHardwareAV1 = false;
+      console.info('[WebRTC] encodingInfo fallback (av01.0.05M.08):', {
+        supported: fallbackRes?.supported,
+        smooth: fallbackRes?.smooth,
+        powerEfficient: fallbackRes?.powerEfficient,
+      });
+      hasHwAv1 = Boolean(fallbackRes?.supported && fallbackRes?.powerEfficient);
     }
+  } catch (e) {
+    hasHwAv1 = false;
   }
 
-  console.info(`[WebRTC] Hardware AV1 Encoder (RTX 40/50 Series): ${cachedHasHardwareAV1 ? 'Có (GPU NVENC)' : 'Không (CPU / GTX 16 / RTX 20/30 -> Ưu tiên H.264 NVENC)'}`);
+  cachedHasHardwareAV1 = hasHwAv1;
+  console.info(`[WebRTC] Hardware AV1 Encoder (RTX 40/50 Series): ${cachedHasHardwareAV1 ? 'Có (GPU NVENC -> Ưu tiên AV1)' : 'Không (GTX 16 / RTX 20/30 -> Ưu tiên H.264 NVENC)'}`);
   return cachedHasHardwareAV1;
 }
+
+// Alias tương thích ngược
+export const checkHardwareAV1Encoding = detectHardwareAv1Encode;
 
 /**
  * Sắp xếp danh sách codec theo thứ tự ưu tiên và giữ lại đầy đủ codec phụ trợ
@@ -384,7 +401,7 @@ export async function getStreamerCodecPreferences() {
   }
   if (!codecs || codecs.length === 0) return [];
 
-  const hasHardwareAV1 = await checkHardwareAV1Encoding();
+  const hasHardwareAV1 = await detectHardwareAv1Encode();
   const primaryOrder = hasHardwareAV1
     ? ['video/AV1', 'video/VP9', 'video/H264', 'video/VP8']
     : ['video/H264', 'video/VP9', 'video/VP8', 'video/AV1'];
@@ -392,10 +409,46 @@ export async function getStreamerCodecPreferences() {
   return sortCodecsByPriority(codecs, primaryOrder);
 }
 
+function intersectCodecCapabilities(preferredCodecs, allowedCodecs) {
+  if (!allowedCodecs || allowedCodecs.length === 0) return preferredCodecs;
+  const allowedSet = new Set(
+    allowedCodecs.map(c => `${c.mimeType.toLowerCase()}|${c.clockRate}|${c.sdpFmtpLine || ''}`)
+  );
+  return preferredCodecs.filter(c =>
+    allowedSet.has(`${c.mimeType.toLowerCase()}|${c.clockRate}|${c.sdpFmtpLine || ''}`)
+  );
+}
+
+function setTransceiverCodecPreferencesSafe(tr, preferredCodecs, peerCapCodecs, label) {
+  if (!preferredCodecs || preferredCodecs.length === 0) return false;
+  try {
+    tr.setCodecPreferences(preferredCodecs);
+    console.info(`[WebRTC] setCodecPreferences (${label} ${tr.direction}):`, preferredCodecs.slice(0, 4).map(c => c.mimeType));
+    return true;
+  } catch (e) {
+    if (peerCapCodecs) {
+      const intersected = intersectCodecCapabilities(preferredCodecs, peerCapCodecs);
+      if (intersected.length > 0) {
+        try {
+          tr.setCodecPreferences(intersected);
+          console.info(`[WebRTC] setCodecPreferences (${label} ${tr.direction} fallback):`, intersected.slice(0, 4).map(c => c.mimeType));
+          return true;
+        } catch (err2) {
+          console.warn(`[WebRTC] setCodecPreferences (${tr.direction}) thất bại cả fallback:`, err2);
+          return false;
+        }
+      }
+    }
+    console.warn(`[WebRTC] setCodecPreferences (${tr.direction}) thất bại:`, e);
+    return false;
+  }
+}
+
 /**
  * Áp dụng độc lập danh sách ưu tiên Codec cho từng video Transceiver trên RTCPeerConnection:
- * - Chiều gửi (sendonly, hoặc sendrecv đang phát track): getStreamerCodecPreferences()
- * - Chiều nhận (recvonly, hoặc sendrecv chỉ nhận): getViewerCodecPreferences()
+ * - Chiều gửi (sendonly, hoặc sendrecv đang phát track): getStreamerCodecPreferences() từ RTCRtpSender.getCapabilities
+ * - Chiều nhận (recvonly, hoặc sendrecv chỉ nhận): getViewerCodecPreferences() từ RTCRtpReceiver.getCapabilities
+ * - Tự động giao thoa capabilities khi transceiver ở chế độ sendrecv (hoặc fallback) để setCodecPreferences không bị lỗi.
  * - Giữ tôn trọng thứ tự phần cứng nếu Streamer ở đầu Offer chủ động ưu tiên H264/VP9 lên trước AV1.
  * @param {RTCPeerConnection} pc
  * @param {string|boolean|null} offerSdpOrFlag
@@ -412,6 +465,11 @@ export async function applyVideoCodecPreferences(pc, offerSdpOrFlag = null) {
     let streamerCodecs = null;
     let viewerCodecs = null;
 
+    const senderRawCodecs =
+      (typeof RTCRtpSender !== 'undefined' && RTCRtpSender.getCapabilities?.('video')?.codecs) || null;
+    const receiverRawCodecs =
+      (typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver.getCapabilities?.('video')?.codecs) || null;
+
     for (const tr of transceivers) {
       if (tr.stopped) continue;
       const kind = tr.receiver?.track?.kind || tr.sender?.track?.kind;
@@ -425,13 +483,11 @@ export async function applyVideoCodecPreferences(pc, offerSdpOrFlag = null) {
         if (!streamerCodecs) {
           streamerCodecs = await getStreamerCodecPreferences();
         }
-        if (streamerCodecs.length > 0) {
-          try {
-            tr.setCodecPreferences(streamerCodecs);
-          } catch (e) {
-            console.debug('[WebRTC] setCodecPreferences (sendonly) failed:', e);
-          }
+        let targetSendCodecs = streamerCodecs;
+        if (tr.direction === 'sendrecv' && receiverRawCodecs) {
+          targetSendCodecs = intersectCodecCapabilities(targetSendCodecs, receiverRawCodecs);
         }
+        setTransceiverCodecPreferencesSafe(tr, targetSendCodecs, receiverRawCodecs, 'Chiều gửi');
       } else if (isRecvTransceiver) {
         if (!viewerCodecs) {
           viewerCodecs = getViewerCodecPreferences();
@@ -447,22 +503,18 @@ export async function applyVideoCodecPreferences(pc, offerSdpOrFlag = null) {
             const av1Idx = order.indexOf('video/AV1');
             const firstNonAv1Idx = order.findIndex(m => m !== 'video/AV1');
             if (order.length > 0 && (av1Idx === -1 || (firstNonAv1Idx !== -1 && firstNonAv1Idx < av1Idx))) {
-              const rawRecvCodecs =
-                (typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver.getCapabilities?.('video')?.codecs) || [];
-              if (rawRecvCodecs.length > 0) {
-                targetRecvCodecs = sortCodecsByPriority(rawRecvCodecs, order);
+              if (receiverRawCodecs && receiverRawCodecs.length > 0) {
+                targetRecvCodecs = sortCodecsByPriority(receiverRawCodecs, order);
               }
             }
           }
         }
 
-        if (targetRecvCodecs.length > 0) {
-          try {
-            tr.setCodecPreferences(targetRecvCodecs);
-          } catch (e) {
-            console.debug('[WebRTC] setCodecPreferences (recvonly) failed:', e);
-          }
+        if (tr.direction === 'sendrecv' && senderRawCodecs) {
+          targetRecvCodecs = intersectCodecCapabilities(targetRecvCodecs, senderRawCodecs);
         }
+
+        setTransceiverCodecPreferencesSafe(tr, targetRecvCodecs, senderRawCodecs, 'Chiều nhận');
       }
     }
   } catch (err) {
@@ -919,7 +971,7 @@ export class MeshManager {
     this.isScreenSharing = false;
 
     // Khởi động kiểm tra trước phần cứng mã hóa AV1 (RTX 40/50 Series)
-    checkHardwareAV1Encoding().catch(() => {});
+    detectHardwareAv1Encode().catch(() => {});
   }
 
   updateIceServers(iceServers) {
