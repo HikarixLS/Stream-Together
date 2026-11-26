@@ -64,6 +64,95 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
   // Spotlight ID (hoặc null nếu ở chế độ Grid)
   const [spotlightId, setSpotlightId] = useState(null);
 
+  // Split View khi có đúng 2 stream (tỷ lệ % bên trái [20..80])
+  const [splitRatio, setSplitRatio] = useState(50);
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const splitContainerRef = useRef(null);
+
+  // Đồng bộ ẩn thanh kéo khi đang Fullscreen và không thao tác trong 3 giây
+  const [isStageFullscreen, setIsStageFullscreen] = useState(false);
+  const [isStageIdleHidden, setIsStageIdleHidden] = useState(false);
+  const stageIdleTimerRef = useRef(null);
+
+  useEffect(() => {
+    const handleFsChange = () => {
+      const isFs = Boolean(document.fullscreenElement);
+      setIsStageFullscreen(isFs);
+      if (!isFs) {
+        setIsStageIdleHidden(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFsChange);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isStageFullscreen || isDraggingSplit) {
+      setIsStageIdleHidden(false);
+      if (stageIdleTimerRef.current) clearTimeout(stageIdleTimerRef.current);
+      return;
+    }
+
+    const resetStageIdleTimer = () => {
+      setIsStageIdleHidden(false);
+      if (stageIdleTimerRef.current) clearTimeout(stageIdleTimerRef.current);
+      stageIdleTimerRef.current = setTimeout(() => {
+        setIsStageIdleHidden(true);
+      }, 3000);
+    };
+
+    resetStageIdleTimer();
+    window.addEventListener('mousemove', resetStageIdleTimer);
+    window.addEventListener('pointermove', resetStageIdleTimer);
+    window.addEventListener('keydown', resetStageIdleTimer);
+    window.addEventListener('touchstart', resetStageIdleTimer);
+
+    return () => {
+      if (stageIdleTimerRef.current) clearTimeout(stageIdleTimerRef.current);
+      window.removeEventListener('mousemove', resetStageIdleTimer);
+      window.removeEventListener('pointermove', resetStageIdleTimer);
+      window.removeEventListener('keydown', resetStageIdleTimer);
+      window.removeEventListener('touchstart', resetStageIdleTimer);
+    };
+  }, [isStageFullscreen, isDraggingSplit]);
+
+  const handleDividerPointerDown = (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+    setIsDraggingSplit(true);
+    setIsStageIdleHidden(false);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+  };
+
+  const handleDividerPointerMove = (e) => {
+    if (!isDraggingSplit || !splitContainerRef.current) return;
+    const rect = splitContainerRef.current.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    const rawPercent = ((e.clientX - rect.left) / rect.width) * 100;
+    const clampedPercent = Math.min(80, Math.max(20, Number(rawPercent.toFixed(1))));
+    setSplitRatio(clampedPercent);
+  };
+
+  const endDividerDrag = (e) => {
+    if (!isDraggingSplit) return;
+    try {
+      if (e?.currentTarget?.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {}
+    setIsDraggingSplit(false);
+    document.body.style.userSelect = '';
+    document.body.style.cursor = '';
+  };
+
   // Settings (Mặc định giữ đúng độ phân giải thật của màn hình)
   const [currentPreset, setCurrentPreset] = useState('native');
   const [currentHint, setCurrentHint] = useState('detail');
@@ -909,14 +998,107 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
               </div>
             )}
           </div>
+        ) : activeStreams.length === 2 ? (
+          /* Chế độ SPLIT VIEW (Đúng 2 stream: Thanh kéo chia tỷ lệ kiểu Google Chrome trên md+, xếp dọc trên mobile) */
+          <div
+            ref={splitContainerRef}
+            style={{
+              '--split-left': `calc(${splitRatio}% - 6px)`,
+              '--split-right': `calc(${100 - splitRatio}% - 6px)`
+            }}
+            className="w-full h-full flex flex-col gap-3 md:flex-row md:gap-0 min-h-0"
+          >
+            {/* Khung Stream Trái */}
+            <div
+              className={`w-full flex-1 min-h-0 min-w-0 md:flex-none md:h-full md:w-[var(--split-left)] ${
+                isDraggingSplit ? 'pointer-events-none' : 'transition-[width] duration-200 ease-out'
+              }`}
+            >
+              <StreamPlayer
+                key={`${activeStreams[0].id}_${activeStreams[0].stream?.id}_${activeStreams[0].stream?.getVideoTracks()[0]?.id || 'novid'}`}
+                id={activeStreams[0].id}
+                stream={activeStreams[0].stream}
+                name={activeStreams[0].name}
+                isLocal={activeStreams[0].isLocal}
+                isSpotlight={false}
+                onToggleSpotlight={() => handleToggleSpotlight(activeStreams[0].id)}
+                qualityLabel={activeStreams[0].qualityLabel}
+                contentHintLabel={activeStreams[0].contentHintLabel}
+                connectionState={activeStreams[0].connectionState}
+                peerConnection={
+                  activeStreams[0].isLocal
+                    ? meshManagerRef.current?.getConnectedPeerConnection()
+                    : meshManagerRef.current?.getPeerConnection(activeStreams[0].id)
+                }
+                onStatsUpdate={(stats) => setActiveStats(stats)}
+                onResetStream={handleResetStream}
+              />
+            </div>
+
+            {/* Thanh kéo chia đôi ở giữa (Hit Area 12px, chỉ hiện trên md+) */}
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-valuenow={Math.round(splitRatio)}
+              aria-valuemin={20}
+              aria-valuemax={80}
+              title="Kéo để chia tỷ lệ khung hình • Nhấp đúp để trả về 50% : 50%"
+              onPointerDown={handleDividerPointerDown}
+              onPointerMove={handleDividerPointerMove}
+              onPointerUp={endDividerDrag}
+              onPointerCancel={endDividerDrag}
+              onPointerEnter={() => setIsStageIdleHidden(false)}
+              onDoubleClick={() => setSplitRatio(50)}
+              className={`w-3 hidden md:flex items-center justify-center cursor-col-resize group relative select-none shrink-0 touch-none transition-opacity duration-200 ${
+                isStageFullscreen && isStageIdleHidden && !isDraggingSplit ? 'opacity-0' : 'opacity-100'
+              }`}
+            >
+              {isDraggingSplit && (
+                <div className="absolute top-3 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-full bg-slate-900/95 border border-indigo-500/60 text-[11px] font-mono font-bold text-indigo-200 shadow-lg whitespace-nowrap pointer-events-none z-30">
+                  {Math.round(splitRatio)}% <span className="text-slate-500">|</span> {Math.round(100 - splitRatio)}%
+                </div>
+              )}
+              <div
+                className={`rounded-full transition-all duration-150 ${
+                  isDraggingSplit
+                    ? 'h-24 w-1.5 bg-indigo-500 shadow-[0_0_12px_rgba(99,102,241,0.6)]'
+                    : 'w-1 h-12 bg-slate-700/80 group-hover:h-20 group-hover:w-1.5 group-hover:bg-indigo-400'
+                }`}
+              />
+            </div>
+
+            {/* Khung Stream Phải */}
+            <div
+              className={`w-full flex-1 min-h-0 min-w-0 md:flex-none md:h-full md:w-[var(--split-right)] ${
+                isDraggingSplit ? 'pointer-events-none' : 'transition-[width] duration-200 ease-out'
+              }`}
+            >
+              <StreamPlayer
+                key={`${activeStreams[1].id}_${activeStreams[1].stream?.id}_${activeStreams[1].stream?.getVideoTracks()[0]?.id || 'novid'}`}
+                id={activeStreams[1].id}
+                stream={activeStreams[1].stream}
+                name={activeStreams[1].name}
+                isLocal={activeStreams[1].isLocal}
+                isSpotlight={false}
+                onToggleSpotlight={() => handleToggleSpotlight(activeStreams[1].id)}
+                qualityLabel={activeStreams[1].qualityLabel}
+                contentHintLabel={activeStreams[1].contentHintLabel}
+                connectionState={activeStreams[1].connectionState}
+                peerConnection={
+                  activeStreams[1].isLocal
+                    ? meshManagerRef.current?.getConnectedPeerConnection()
+                    : meshManagerRef.current?.getPeerConnection(activeStreams[1].id)
+                }
+                onResetStream={handleResetStream}
+              />
+            </div>
+          </div>
         ) : (
-          /* Chế độ GRID (Lưới cân đối các màn hình) */
+          /* Chế độ GRID (1 stream hoặc >= 3 streams) */
           <div
             className={`w-full h-full grid gap-3 sm:gap-4 ${
               activeStreams.length === 1
                 ? 'grid-cols-1'
-                : activeStreams.length === 2
-                ? 'grid-cols-1 md:grid-cols-2'
                 : 'grid-cols-1 sm:grid-cols-2'
             }`}
           >
