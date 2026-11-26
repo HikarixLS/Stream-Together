@@ -1,10 +1,12 @@
 import React, { useEffect, useState, useRef } from 'react';
 import {
+  joinRoom,
   registerPeer,
   listenToPeers,
   updatePeerSharingStatus,
+  updatePeerAdminStatus,
   leaveRoom,
-  getRoomInfo,
+  inspectRoom,
   updateRoomPassword,
   getSessionUid
 } from '../services/firebase';
@@ -15,7 +17,7 @@ import StreamPlayer from './StreamPlayer';
 import ControlBar from './ControlBar';
 import QualitySettingsModal from './QualitySettingsModal';
 import AdminPasswordModal from './AdminPasswordModal';
-import { Tv, Sparkles, AlertCircle, Lock, Key, ArrowRight } from 'lucide-react';
+import { Tv, Sparkles, AlertCircle, Info, Lock, Key, ArrowRight } from 'lucide-react';
 
 export default function Room({ roomId, userName, isCreator = false, initialPassword = '', onLeave }) {
   // Dùng chung session UID duy nhất trong cả phiên làm việc (sessionStorage)
@@ -42,6 +44,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
     [myUid]: {
       uid: myUid,
       name: userName,
+      isAdmin: Boolean(isSessionAdmin),
       role: isSessionAdmin ? 'admin' : 'member',
       roomPassword: storedPass || '',
       isSharing: false,
@@ -61,11 +64,27 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
   // Spotlight ID (hoặc null nếu ở chế độ Grid)
   const [spotlightId, setSpotlightId] = useState(null);
 
-  // Settings
-  const [currentPreset, setCurrentPreset] = useState('1080p');
+  // Settings (Mặc định giữ đúng độ phân giải thật của màn hình)
+  const [currentPreset, setCurrentPreset] = useState('native');
   const [currentHint, setCurrentHint] = useState('detail');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [activeStats, setActiveStats] = useState(null); // { width, height, fps, codec }
+  const [roomNotice, setRoomNotice] = useState(() => {
+    try {
+      const msg = sessionStorage.getItem(`st_notice_${roomId}`);
+      if (msg) {
+        sessionStorage.removeItem(`st_notice_${roomId}`);
+        return msg;
+      }
+    } catch {}
+    return '';
+  });
+
+  useEffect(() => {
+    if (!roomNotice) return;
+    const t = setTimeout(() => setRoomNotice(''), 7000);
+    return () => clearTimeout(t);
+  }, [roomNotice]);
 
   // Quản lý phục hồi tự động khi chuyển đổi độ phân giải (tự động restart ICE sau 6s nếu disconnected)
   const disconnectedTimersRef = useRef(new Map());
@@ -117,25 +136,88 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
   const [errorMessage, setErrorMessage] = useState('');
 
   const meshManagerRef = useRef(null);
+  const unsubPeersRef = useRef(null);
+
+  // Bộ phân xử tự động chống trùng Admin thời gian thực khi có từ 2 peer trở lên cùng giữ isAdmin === true
+  const applyPeersWithAdminArbitration = (allPeers, fallbackRole, fallbackPass) => {
+    const freshPeers = { ...(allPeers || {}) };
+    if (!freshPeers[myUid]) {
+      freshPeers[myUid] = {
+        uid: myUid,
+        name: userName,
+        isAdmin: fallbackRole === 'admin',
+        role: fallbackRole,
+        roomPassword: fallbackPass,
+        isSharing: isScreenSharingRef.current,
+        joinedAt: Date.now()
+      };
+    }
+
+    const adminPeers = Object.values(freshPeers)
+      .filter(p => p && p.uid && (p.isAdmin === true || p.role === 'admin'))
+      .sort((a, b) => {
+        const diff = (a.joinedAt || Number.MAX_SAFE_INTEGER) - (b.joinedAt || Number.MAX_SAFE_INTEGER);
+        return diff !== 0 ? diff : String(a.uid).localeCompare(String(b.uid));
+      });
+
+    if (adminPeers.length >= 2) {
+      const primaryAdmin = adminPeers[0];
+      const extraAdmins = adminPeers.slice(1);
+
+      extraAdmins.forEach((extra) => {
+        freshPeers[extra.uid] = {
+          ...extra,
+          isAdmin: false,
+          role: 'member'
+        };
+        updatePeerAdminStatus(roomId, extra.uid, false);
+      });
+
+      const amIPrimary = primaryAdmin.uid === myUid;
+      setIsAdmin(amIPrimary);
+      try {
+        if (amIPrimary) {
+          sessionStorage.setItem(`st_admin_${roomId}`, 'true');
+        } else {
+          sessionStorage.removeItem(`st_admin_${roomId}`);
+          setRoomNotice('Phòng này đã được mở trước đó, bạn đã tham gia với tư cách Thành viên');
+        }
+      } catch {}
+    } else if (adminPeers.length === 1) {
+      const soleAdmin = adminPeers[0];
+      const amIAdmin = soleAdmin.uid === myUid;
+      setIsAdmin(amIAdmin);
+      try {
+        if (amIAdmin) {
+          sessionStorage.setItem(`st_admin_${roomId}`, 'true');
+        } else {
+          sessionStorage.removeItem(`st_admin_${roomId}`);
+        }
+      } catch {}
+      if (!amIAdmin && soleAdmin.roomPassword) {
+        setExpectedPassword(soleAdmin.roomPassword);
+      }
+    }
+
+    setPeers(freshPeers);
+  };
 
   // 1. Kiểm tra thông tin phòng & Quyền Admin / Mật khẩu
   useEffect(() => {
     let isMounted = true;
-    let unsubPeers = null;
 
     async function init() {
       setIsLoadingIce(true);
 
-      // Kiểm tra mật khẩu phòng nếu có & xác định chính xác quyền Admin
-      const roomInfo = await getRoomInfo(roomId);
+      // Kiểm tra trạng thái phòng hiện tại trên Firebase (tránh cấp 2 Admin nếu phòng đã mở)
+      const roomInfo = await inspectRoom(roomId);
       if (!isMounted) return;
 
-      const userIsAdmin = isSessionAdmin || (roomInfo.adminUid && roomInfo.adminUid === myUid) || !roomInfo.exists;
+      const userIsAdmin = !roomInfo.exists || (roomInfo.adminUid && roomInfo.adminUid === myUid);
       let effectiveRole = userIsAdmin ? 'admin' : 'member';
       let effectivePass = storedPass;
 
       if (userIsAdmin) {
-        // Người tạo phòng đầu tiên luôn là Admin
         effectiveRole = 'admin';
         setIsAdmin(true);
         try {
@@ -147,8 +229,14 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         setRoomPassword(effectivePass);
         setIsLockedByPassword(false);
       } else {
-        // Tham gia phòng có sẵn (Member)
+        // Phòng đã có người hoạt động với Admin khác -> vào với tư cách Thành viên
         setIsAdmin(false);
+        try {
+          sessionStorage.removeItem(`st_admin_${roomId}`);
+        } catch {}
+        if (isSessionAdmin && !roomInfo.hasPassword) {
+          setRoomNotice('Phòng này đã được mở trước đó, bạn đã tham gia với tư cách Thành viên');
+        }
         if (roomInfo.hasPassword) {
           setExpectedPassword(roomInfo.password);
           if (effectivePass && effectivePass === roomInfo.password) {
@@ -160,6 +248,8 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
             return;
           }
         } else {
+          effectivePass = '';
+          setRoomPassword('');
           setIsLockedByPassword(false);
         }
       }
@@ -196,16 +286,33 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
 
       meshManagerRef.current = mesh;
 
-      // Đăng ký Peer vào Firebase Realtime Database
+      // Đăng ký Peer vào Firebase qua joinRoom() (chống ghi đè Admin nếu đã có Admin khác)
       try {
-        await registerPeer(roomId, myUid, userName, effectiveRole, effectivePass);
+        const registeredPeer = await joinRoom(roomId, myUid, userName, effectiveRole, effectivePass);
+        if (!isMounted) return;
+        const confirmedIsAdmin = Boolean(registeredPeer?.isAdmin);
+        effectiveRole = confirmedIsAdmin ? 'admin' : 'member';
+        setIsAdmin(confirmedIsAdmin);
+        if (!confirmedIsAdmin && isSessionAdmin) {
+          setRoomNotice('Phòng này đã được mở trước đó, bạn đã tham gia với tư cách Thành viên');
+        }
+        try {
+          if (confirmedIsAdmin) {
+            sessionStorage.setItem(`st_admin_${roomId}`, 'true');
+          } else {
+            sessionStorage.removeItem(`st_admin_${roomId}`);
+          }
+        } catch {}
       } catch (err) {
         console.error('[Room] Lỗi đăng ký peer:', err);
         setErrorMessage('Không thể kết nối Firebase Realtime Database. Vui lòng kiểm tra mạng.');
       }
 
-      // Lắng nghe danh sách peers trong phòng
-      unsubPeers = listenToPeers(
+      // Lắng nghe danh sách peers trong phòng kèm bộ phân xử chống trùng Admin
+      if (unsubPeersRef.current) {
+        unsubPeersRef.current();
+      }
+      unsubPeersRef.current = listenToPeers(
         roomId,
         (newPeer) => {
           if (newPeer.uid !== myUid) {
@@ -225,24 +332,13 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
           // Tự động khôi phục nếu node của bản thân bị xóa bởi onDisconnect cũ của phiên trước chạy trễ khi F5
           if (removedUid === myUid && isMounted) {
             console.warn('[Room] Node của bản thân bị xóa bởi onDisconnect cũ. Tự động khôi phục ngay...');
-            registerPeer(roomId, myUid, userName, effectiveRole, effectivePass).catch(e => {
+            joinRoom(roomId, myUid, userName, effectiveRole, effectivePass).catch(e => {
               console.warn('[Room] Lỗi tự khôi phục peer:', e);
             });
           }
         },
         (allPeers) => {
-          const freshPeers = { ...(allPeers || {}) };
-          if (!freshPeers[myUid]) {
-            freshPeers[myUid] = {
-              uid: myUid,
-              name: userName,
-              role: effectiveRole,
-              roomPassword: effectivePass,
-              isSharing: isScreenSharingRef.current,
-              joinedAt: Date.now()
-            };
-          }
-          setPeers(freshPeers);
+          applyPeersWithAdminArbitration(allPeers, effectiveRole, effectivePass);
         }
       );
     }
@@ -251,7 +347,10 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
 
     return () => {
       isMounted = false;
-      if (unsubPeers) unsubPeers();
+      if (unsubPeersRef.current) {
+        unsubPeersRef.current();
+        unsubPeersRef.current = null;
+      }
       if (meshManagerRef.current) {
         meshManagerRef.current.destroy();
       }
@@ -450,9 +549,12 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
       });
       meshManagerRef.current = mesh;
 
-      await registerPeer(roomId, myUid, userName, 'member', unlockInput.trim());
+      await joinRoom(roomId, myUid, userName, 'member', unlockInput.trim());
 
-      listenToPeers(
+      if (unsubPeersRef.current) {
+        unsubPeersRef.current();
+      }
+      unsubPeersRef.current = listenToPeers(
         roomId,
         (newPeer) => {
           if (newPeer.uid !== myUid) {
@@ -467,22 +569,11 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
             return next;
           });
           if (removedUid === myUid) {
-            registerPeer(roomId, myUid, userName, 'member', unlockInput.trim()).catch(() => {});
+            joinRoom(roomId, myUid, userName, 'member', unlockInput.trim()).catch(() => {});
           }
         },
         (allPeers) => {
-          const freshPeers = { ...(allPeers || {}) };
-          if (!freshPeers[myUid]) {
-            freshPeers[myUid] = {
-              uid: myUid,
-              name: userName,
-              role: 'member',
-              roomPassword: unlockInput.trim(),
-              isSharing: isScreenSharingRef.current,
-              joinedAt: Date.now()
-            };
-          }
-          setPeers(freshPeers);
+          applyPeersWithAdminArbitration(allPeers, 'member', unlockInput.trim());
         }
       );
     } else {
@@ -691,7 +782,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         stream: stream,
         qualityLabel: peerInfo.preset && QUALITY_PRESETS[peerInfo.preset]
           ? QUALITY_PRESETS[peerInfo.preset].badge
-          : '1080p 60fps',
+          : QUALITY_PRESETS.native.badge,
         contentHintLabel: peerInfo.hint && CONTENT_HINTS[peerInfo.hint]
           ? CONTENT_HINTS[peerInfo.hint].label
           : null,
@@ -715,6 +806,22 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
           <button
             onClick={() => setErrorMessage('')}
             className="text-red-300 hover:text-white font-bold ml-4"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* Thông báo nhẹ khi vào phòng đã mở trước đó với tư cách Thành viên */}
+      {roomNotice && (
+        <div className="bg-indigo-500/15 border-b border-indigo-500/30 px-4 py-2 flex items-center justify-between text-xs text-indigo-200 z-50">
+          <div className="flex items-center gap-2">
+            <Info className="w-4 h-4 shrink-0 text-indigo-400" />
+            <span>{roomNotice}</span>
+          </div>
+          <button
+            onClick={() => setRoomNotice('')}
+            className="text-indigo-300 hover:text-white font-bold ml-4"
           >
             ✕
           </button>

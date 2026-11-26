@@ -40,23 +40,107 @@ export function getSessionUid() {
 }
 
 /**
- * Đăng ký người dùng vào phòng và cài đặt dọn dẹp tự động khi disconnect
- * Hỗ trợ quyền role: 'admin' | 'member' và roomPassword
+ * Kiểm tra trạng thái phòng hiện tại trước khi tạo hoặc tham gia
+ * Đọc nhánh peers để xác định phòng đã mở hay chưa, có Admin hay chưa, có mật khẩu không
+ * @param {string} roomId
+ */
+export async function inspectRoom(roomId) {
+  try {
+    const peersRef = ref(db, `rooms/${roomId}/peers`);
+    const snapshot = await get(peersRef);
+    const peers = snapshot.val() || {};
+    const peerList = Object.values(peers).filter(p => p && p.uid);
+
+    const adminPeers = peerList
+      .filter(p => p.isAdmin === true || p.role === 'admin')
+      .sort((a, b) => {
+        const diff = (a.joinedAt || Number.MAX_SAFE_INTEGER) - (b.joinedAt || Number.MAX_SAFE_INTEGER);
+        return diff !== 0 ? diff : String(a.uid).localeCompare(String(b.uid));
+      });
+
+    const primaryAdmin = adminPeers[0] || peerList[0] || null;
+    const passwordPeer = peerList.find(p => p.roomPassword) || primaryAdmin;
+    const password = passwordPeer?.roomPassword || '';
+
+    return {
+      exists: peerList.length > 0,
+      hasPassword: Boolean(password),
+      password,
+      adminUid: primaryAdmin?.uid || null,
+      hasAdmin: adminPeers.length > 0,
+      peerCount: peerList.length,
+      peers
+    };
+  } catch (err) {
+    console.warn('[Firebase] Lỗi inspectRoom:', err);
+    return {
+      exists: false,
+      hasPassword: false,
+      password: '',
+      adminUid: null,
+      hasAdmin: false,
+      peerCount: 0,
+      peers: {}
+    };
+  }
+}
+
+export const getRoomInfo = inspectRoom;
+
+/**
+ * Tham gia phòng và ghi dữ liệu peer lên Firebase kèm cơ chế chống ghi đè Admin:
+ * - Lưu thêm trường joinedAt: Date.now()
+ * - Đọc danh sách peers hiện có trước khi ghi: nếu đã tồn tại peer khác có isAdmin === true (hoặc role === 'admin'),
+ *   bắt buộc ghi isAdmin: false (role: 'member') cho người vào sau.
  * @param {string} roomId
  * @param {string} uid
  * @param {string} name
- * @param {string} role 'admin' | 'member'
+ * @param {boolean|string} roleOrIsAdmin true/'admin' hoặc false/'member'
  * @param {string} roomPassword Mật khẩu phòng nếu có
  */
-export async function registerPeer(roomId, uid, name, role = 'member', roomPassword = '') {
+export async function joinRoom(roomId, uid, name, roleOrIsAdmin = 'member', roomPassword = '') {
   const peerRef = ref(db, `rooms/${roomId}/peers/${uid}`);
+  const peersRef = ref(db, `rooms/${roomId}/peers`);
+
+  const wantsAdmin = roleOrIsAdmin === true || roleOrIsAdmin === 'admin';
+  let finalIsAdmin = wantsAdmin;
+  let effectivePassword = (roomPassword || '').trim();
+  let existingJoinedAt = null;
+
+  try {
+    const snapshot = await get(peersRef);
+    const existingPeers = snapshot.val() || {};
+    const otherPeers = Object.values(existingPeers).filter(p => p && p.uid && p.uid !== uid);
+    const myExisting = existingPeers[uid];
+
+    if (myExisting && typeof myExisting.joinedAt === 'number') {
+      existingJoinedAt = myExisting.joinedAt;
+    }
+
+    const existingAdmin = otherPeers.find(p => p.isAdmin === true || p.role === 'admin');
+    if (existingAdmin) {
+      // Phòng đã có Admin đang hoạt động -> bắt buộc giáng xuống Thành viên, không ghi đè mật khẩu của Admin
+      finalIsAdmin = false;
+      if (existingAdmin.roomPassword) {
+        effectivePassword = existingAdmin.roomPassword;
+      }
+    } else if (otherPeers.length > 0) {
+      finalIsAdmin = false;
+    } else {
+      finalIsAdmin = wantsAdmin || !myExisting || myExisting.isAdmin === true || myExisting.role === 'admin';
+    }
+  } catch (err) {
+    console.warn('[Firebase] Lỗi kiểm tra peers trong joinRoom:', err);
+  }
+
   const peerData = {
     uid,
     name: (name || 'Người dùng').trim().slice(0, 30) || 'Người dùng',
-    role: role || 'member',
-    roomPassword: (roomPassword || '').trim(),
+    isAdmin: Boolean(finalIsAdmin),
+    role: finalIsAdmin ? 'admin' : 'member',
+    roomPassword: effectivePassword,
     isSharing: false,
-    joinedAt: Date.now()
+    joinedAt: existingJoinedAt || Date.now()
   };
 
   // Đặt dữ liệu peer
@@ -65,33 +149,28 @@ export async function registerPeer(roomId, uid, name, role = 'member', roomPassw
   // Bắt buộc gọi onDisconnect().remove() để tự động xóa peer khi tắt tab / rớt mạng
   await onDisconnect(peerRef).remove();
 
-  return peerRef;
+  return peerData;
 }
 
 /**
- * Lấy thông tin phòng hiện tại (kiểm tra mật khẩu & quyền admin)
- * @param {string} roomId
+ * Alias tương thích ngược cho joinRoom
  */
-export async function getRoomInfo(roomId) {
+export async function registerPeer(roomId, uid, name, role = 'member', roomPassword = '') {
+  return joinRoom(roomId, uid, name, role, roomPassword);
+}
+
+/**
+ * Cập nhật quyền Admin/Member cho một peer (dùng bởi bộ phân xử chống trùng Admin)
+ */
+export async function updatePeerAdminStatus(roomId, uid, isAdmin) {
   try {
-    const peersRef = ref(db, `rooms/${roomId}/peers`);
-    const snapshot = await get(peersRef);
-    const peers = snapshot.val() || {};
-    const peerList = Object.values(peers);
-
-    const adminPeer = peerList.find(p => p.role === 'admin' || Boolean(p.roomPassword)) || peerList[0];
-    const password = adminPeer?.roomPassword || '';
-
-    return {
-      exists: peerList.length > 0,
-      hasPassword: Boolean(password),
-      password: password,
-      adminUid: adminPeer?.uid || null,
-      peerCount: peerList.length
-    };
+    const peerRef = ref(db, `rooms/${roomId}/peers/${uid}`);
+    await update(peerRef, {
+      isAdmin: Boolean(isAdmin),
+      role: isAdmin ? 'admin' : 'member'
+    });
   } catch (err) {
-    console.warn('[Firebase] Lỗi getRoomInfo:', err);
-    return { exists: false, hasPassword: false, password: '', adminUid: null, peerCount: 0 };
+    console.warn('[Firebase] Lỗi cập nhật trạng thái Admin peer:', err);
   }
 }
 
@@ -114,12 +193,12 @@ export async function updateRoomPassword(roomId, uid, newPassword) {
  * @param {string} preset
  * @param {string} hint
  */
-export async function updatePeerSharingStatus(roomId, uid, isSharing, preset = 'high', hint = 'detail') {
+export async function updatePeerSharingStatus(roomId, uid, isSharing, preset = 'native', hint = 'detail') {
   try {
     const peerRef = ref(db, `rooms/${roomId}/peers/${uid}`);
     await update(peerRef, {
       isSharing: Boolean(isSharing),
-      preset: String(preset || 'high'),
+      preset: String(preset || 'native'),
       hint: String(hint || 'detail')
     });
   } catch (err) {

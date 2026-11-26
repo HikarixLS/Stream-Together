@@ -1,10 +1,10 @@
 import React, { useState } from 'react';
 import { Tv, Sparkles, Shield, Volume2, ArrowRight, Zap, Users, Lock, Key, PlusCircle, LogIn } from 'lucide-react';
-import { getSessionUid } from '../services/firebase';
+import { getSessionUid, inspectRoom } from '../services/firebase';
 
 export default function Home({ onJoinRoom }) {
   // Đảm bảo session UID luôn sẵn sàng cho phiên làm việc hiện tại
-  useState(() => getSessionUid());
+  const [myUid] = useState(() => getSessionUid());
   const [tab, setTab] = useState('create'); // 'create' | 'join'
   const [name, setName] = useState(() => localStorage.getItem('st_username') || '');
 
@@ -16,6 +16,7 @@ export default function Home({ onJoinRoom }) {
   const [roomIdInput, setRoomIdInput] = useState('');
   const [joinPasswordInput, setJoinPasswordInput] = useState('');
 
+  const [isCheckingRoom, setIsCheckingRoom] = useState(false);
   const [error, setError] = useState('');
 
   // Sinh mã phòng ngẫu nhiên gọn gàng: room-xxxxxx
@@ -28,8 +29,9 @@ export default function Home({ onJoinRoom }) {
     return `room-${id}`;
   };
 
-  const handleCreateRoom = (e) => {
+  const handleCreateRoom = async (e) => {
     e.preventDefault();
+    if (isCheckingRoom) return;
     if (!name.trim()) {
       setError('Vui lòng nhập tên hiển thị của bạn');
       return;
@@ -47,16 +49,60 @@ export default function Home({ onJoinRoom }) {
       finalRoomId = generateRoomId();
     }
 
-    localStorage.setItem('st_username', name.trim());
+    setError('');
+    setIsCheckingRoom(true);
+
     try {
-      sessionStorage.setItem(`st_admin_${finalRoomId}`, 'true');
-      if (createPassword.trim()) {
-        sessionStorage.setItem(`st_pass_${finalRoomId}`, createPassword.trim());
-      } else {
-        sessionStorage.removeItem(`st_pass_${finalRoomId}`);
+      // Kiểm tra trạng thái phòng trên Firebase trước khi tạo để tránh đụng 2 Admin
+      const roomStatus = await inspectRoom(finalRoomId);
+
+      // Nếu phòng đã có người hoạt động và người tạo không phải là Admin hiện tại
+      if (roomStatus.exists && roomStatus.adminUid !== myUid) {
+        const enteredPass = createPassword.trim();
+
+        if (roomStatus.hasPassword && enteredPass !== roomStatus.password) {
+          setError(`Phòng "${finalRoomId}" đã tồn tại và có mật khẩu bảo vệ. Vui lòng nhập đúng mật khẩu phòng để tham gia với tư cách Thành viên.`);
+          setIsCheckingRoom(false);
+          return;
+        }
+
+        // Phòng không có mật khẩu (hoặc nhập đúng mật khẩu): tự động vào với tư cách Thành viên (isAdmin: false)
+        localStorage.setItem('st_username', name.trim());
+        try {
+          sessionStorage.removeItem(`st_admin_${finalRoomId}`);
+          sessionStorage.setItem(
+            `st_notice_${finalRoomId}`,
+            'Phòng này đã được mở trước đó, bạn đã tham gia với tư cách Thành viên'
+          );
+          if (roomStatus.hasPassword && enteredPass) {
+            sessionStorage.setItem(`st_pass_${finalRoomId}`, enteredPass);
+          } else {
+            sessionStorage.removeItem(`st_pass_${finalRoomId}`);
+          }
+        } catch (err) {}
+
+        setIsCheckingRoom(false);
+        onJoinRoom(finalRoomId, name.trim(), false, roomStatus.hasPassword ? enteredPass : '');
+        return;
       }
-    } catch (e) {}
-    onJoinRoom(finalRoomId, name.trim(), true, createPassword.trim());
+
+      // Phòng hoàn toàn trống (hoặc chính Admin hiện tại quay lại): cấp quyền Admin
+      localStorage.setItem('st_username', name.trim());
+      try {
+        sessionStorage.setItem(`st_admin_${finalRoomId}`, 'true');
+        sessionStorage.removeItem(`st_notice_${finalRoomId}`);
+        if (createPassword.trim()) {
+          sessionStorage.setItem(`st_pass_${finalRoomId}`, createPassword.trim());
+        } else {
+          sessionStorage.removeItem(`st_pass_${finalRoomId}`);
+        }
+      } catch (err) {}
+      setIsCheckingRoom(false);
+      onJoinRoom(finalRoomId, name.trim(), true, createPassword.trim());
+    } catch (err) {
+      setIsCheckingRoom(false);
+      setError('Không thể kiểm tra trạng thái phòng. Vui lòng thử lại.');
+    }
   };
 
   const handleJoinExistingRoom = (e) => {
@@ -132,7 +178,7 @@ export default function Home({ onJoinRoom }) {
             </span>
           </h1>
           <p className="text-xs sm:text-sm text-slate-400 leading-relaxed max-w-xl mx-auto">
-            Hỗ trợ phân quyền Admin, mật khẩu bảo vệ phòng, bộ chọn 4 mức chất lượng lên tới 4K 60fps và kích âm 200%.
+            Hỗ trợ phân quyền 1 Admin duy nhất, mật khẩu bảo vệ phòng, độ phân giải thật tới 60fps không upscale và kích âm 200%.
           </p>
         </div>
 
@@ -231,9 +277,10 @@ export default function Home({ onJoinRoom }) {
               {/* Nút Tạo phòng */}
               <button
                 type="submit"
-                className="w-full py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs sm:text-sm shadow-lg shadow-indigo-600/30 transition-all flex items-center justify-center gap-2 group active:scale-[0.98] mt-2"
+                disabled={isCheckingRoom}
+                className="w-full py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-bold text-xs sm:text-sm shadow-lg shadow-indigo-600/30 transition-all flex items-center justify-center gap-2 group active:scale-[0.98] mt-2"
               >
-                <span>Tạo phòng & Làm Admin</span>
+                <span>{isCheckingRoom ? 'Đang kiểm tra phòng...' : 'Tạo phòng & Làm Admin'}</span>
                 <ArrowRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
               </button>
             </form>
@@ -300,9 +347,9 @@ export default function Home({ onJoinRoom }) {
             <div className="p-2 bg-purple-500/10 text-purple-400 rounded-xl w-fit mb-2">
               <Zap className="w-4 h-4" />
             </div>
-            <h4 className="text-xs font-bold text-slate-200 mb-1">4 Mức Chất lượng</h4>
+            <h4 className="text-xs font-bold text-slate-200 mb-1">4 Mức Độ phân giải thật</h4>
             <p className="text-[11px] text-slate-400">
-              Từ tiết kiệm 720p tới Ultra 4K 60fps (18 Mbps), đổi trực tiếp khi đang live.
+              Từ tiết kiệm 720p tới Độ phân giải thật 60fps (12 Mbps), xử lý CPU nhẹ nhàng không tốn GPU.
             </p>
           </div>
 

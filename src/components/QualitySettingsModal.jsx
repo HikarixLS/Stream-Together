@@ -1,5 +1,5 @@
 import React from 'react';
-import { X, Check, Zap, AlertTriangle, Film, Gamepad2, Sparkles, MonitorUp } from 'lucide-react';
+import { X, Check, Cpu, Film, Gamepad2, Sparkles, Monitor } from 'lucide-react';
 import { QUALITY_PRESETS, CONTENT_HINTS, PRIMARY_PRESET_KEYS, normalizePresetKey } from '../config';
 
 export default function QualitySettingsModal({
@@ -16,7 +16,7 @@ export default function QualitySettingsModal({
   const normalizedCurrent = normalizePresetKey(currentPreset);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 animate-fade-in">
       <div className="relative w-full max-w-lg bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 bg-slate-950/60">
@@ -29,7 +29,7 @@ export default function QualitySettingsModal({
               <p className="text-xs text-slate-400">
                 {isStreaming
                   ? 'Đổi thông số trực tiếp — Áp dụng tức thì cho người xem'
-                  : 'Chọn chất lượng trước khi phát màn hình'}
+                  : 'Chọn độ phân giải thật trước khi phát màn hình'}
               </p>
             </div>
           </div>
@@ -43,10 +43,10 @@ export default function QualitySettingsModal({
 
         {/* Body */}
         <div className="p-6 space-y-6 max-h-[75vh] overflow-y-auto">
-          {/* 5 Mức Chất lượng */}
+          {/* 4 Mức Chất lượng theo độ phân giải thật */}
           <div>
             <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-3">
-              1. Chọn độ phân giải & Bitrate (5 mức độ)
+              1. Chọn độ phân giải thật & Bitrate (Không Upscale)
             </label>
             <div className="space-y-2.5">
               {PRIMARY_PRESET_KEYS.map((key) => {
@@ -89,30 +89,12 @@ export default function QualitySettingsModal({
                       </div>
                     </div>
 
-                    {/* Chú thích đặc biệt cho 4K */}
-                    {preset.id === '4k' && isSelected && (
-                      <div className="mt-2.5 pt-2 border-t border-indigo-500/20 space-y-1.5 text-[11px]">
-                        <div className="flex items-center gap-1.5 text-indigo-300">
-                          <MonitorUp className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
-                          <span>Tích hợp <strong>GPU 4K Upscaler</strong>: Tự động nâng chuẩn 4K (3840px) bằng GPU WebGL2 cho màn hình &lt; 4K.</span>
-                        </div>
-                        <div className="flex items-center gap-1.5 text-amber-300">
-                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                          <span>Băng thông 28 Mbps: Khuyên dùng kết nối P2P trực tiếp để đạt độ mượt tối đa.</span>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Chú thích đặc biệt cho 2K */}
-                    {preset.id === '2k' && isSelected && (
-                      <div className="mt-2.5 pt-2 border-t border-indigo-500/20 space-y-1.5 text-[11px]">
-                        <div className="flex items-center gap-1.5 text-indigo-300">
-                          <Zap className="w-3.5 h-3.5 shrink-0 text-amber-400" />
-                          <span>Tích hợp <strong>GPU 2K Upscaler</strong>: Tự động nâng nét 2K (2560px) bằng GPU WebGL2 cho màn hình ≤ 1080p, chống nhòe màu 4:2:0.</span>
-                        </div>
+                    {/* Chú thích cho chế độ Độ phân giải thật */}
+                    {preset.id === 'native' && isSelected && (
+                      <div className="mt-2.5 pt-2 border-t border-indigo-500/20 space-y-1 text-[11px]">
                         <div className="flex items-center gap-1.5 text-emerald-300">
-                          <Check className="w-3.5 h-3.5 shrink-0" />
-                          <span>Tối ưu mượt mà 60 FPS cho game và đồ họa.</span>
+                          <Monitor className="w-3.5 h-3.5 shrink-0" />
+                          <span>Giữ nguyên 100% độ phân giải thật của màn hình/cửa sổ, không upscale ảo, 0% tải 3D GPU.</span>
                         </div>
                       </div>
                     )}
@@ -159,14 +141,14 @@ export default function QualitySettingsModal({
             </div>
           </div>
 
-          {/* Codec note */}
-          <div className="p-3 bg-slate-950/60 rounded-xl border border-slate-800/80 flex items-center justify-between text-xs text-slate-400">
-            <span className="flex items-center gap-1.5">
-              <Zap className="w-3.5 h-3.5 text-amber-400" />
-              <span>Codec GPU thích ứng:</span>
+          {/* CPU & Codec note */}
+          <div className="p-3 bg-slate-950/60 rounded-xl border border-slate-800/80 flex items-center justify-between gap-2 text-xs text-slate-400">
+            <span className="flex items-center gap-1.5 shrink-0">
+              <Cpu className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Tối ưu CPU đa nhân:</span>
             </span>
-            <span className="font-mono font-medium text-slate-200">
-              AV1 / VP9 / H.264 (Tự phát hiện GPU - Chống tụt 1 FPS)
+            <span className="font-mono font-medium text-slate-200 text-right">
+              VP9 / AV1 / H.265 / H.264 / VP8 (Dành GPU cho game)
             </span>
           </div>
         </div>

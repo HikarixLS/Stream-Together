@@ -103,30 +103,13 @@ export default function StreamPlayer({
         } catch (e) {}
       }
 
-      let label = `${h}p`;
-      if (h >= 2160 || w >= 3800) label = '4K';
-      else if (h >= 1400 || w >= 2500) label = '2K';
-      else if (h >= 1080 || w >= 1900) label = '1080p';
-      else if (h >= 720 || w >= 1280) label = '720p';
-
-      const track = stream.getVideoTracks()[0];
-      const isGpu = Boolean(track && (
-        (track.label && track.label.toLowerCase().includes('canvas')) ||
-        (isLocal && w >= 2500)
-      ));
-
-      let tierLabel = '';
-      if (w >= 3800) tierLabel = isGpu ? '4K GPU' : '4K';
-      else if (w >= 2500) tierLabel = isGpu ? '2K GPU' : '2K';
-
       const statsObj = {
         width: w,
         height: h,
         fps,
         codec: currentCodec,
         latencyMs: currentLatency,
-        tierLabel,
-        resLabel: `${tierLabel ? `${tierLabel} ` : ''}(${w}×${h}) @ ${fps} FPS${currentCodec ? ` • ${currentCodec}` : ''}${currentLatency !== null ? ` • ${currentLatency}ms` : ''}`
+        resLabel: `${w}×${h} @ ${fps} FPS${currentCodec ? ` • ${currentCodec}` : ''}${currentLatency !== null ? ` • ${currentLatency}ms` : ''}`
       };
 
       setStreamStats(statsObj);
@@ -313,11 +296,11 @@ export default function StreamPlayer({
     <div
       ref={containerRef}
       onClick={handleManualPlay}
-      className={`relative group bg-slate-950 rounded-2xl overflow-hidden border transition-all duration-300 shadow-2xl flex flex-col justify-center items-center ${
+      className={`relative group bg-slate-950 rounded-2xl overflow-hidden border transition-colors duration-200 flex flex-col justify-center items-center ${
         isFullscreen && isIdleHidden ? 'cursor-none' : ''
       } ${
         isSpotlight
-          ? 'w-full h-full border-indigo-500/50 ring-2 ring-indigo-500/30'
+          ? 'w-full h-full border-indigo-500/50 ring-1 ring-indigo-500/30'
           : 'w-full h-full min-h-[260px] border-slate-800 hover:border-slate-700'
       }`}
     >
@@ -343,10 +326,10 @@ export default function StreamPlayer({
         className="w-full h-full object-contain bg-black"
       />
 
-      {/* Loading Overlay: Hiển thị khi stream chưa nhận được frame hình đầu tiên (tránh đen kịt gây hoang mang) */}
+      {/* Loading Overlay: Không dùng backdrop-blur/filter phủ lên video để giảm tải CPU */}
       {!isLocal && !isVideoReady && !isAutoplayBlocked && (
-        <div className="absolute inset-0 bg-slate-950/85 backdrop-blur-sm flex flex-col items-center justify-center gap-3 p-4 z-20 pointer-events-none">
-          <div className="w-12 h-12 rounded-2xl bg-indigo-600/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400">
+        <div className="absolute inset-0 bg-slate-950/90 flex flex-col items-center justify-center gap-3 p-4 z-20 pointer-events-none">
+          <div className="w-12 h-12 rounded-2xl bg-indigo-600/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
             <Loader2 className="w-6 h-6 animate-spin" />
           </div>
           {connectionState === 'disconnected' ? (
@@ -386,10 +369,10 @@ export default function StreamPlayer({
 
       {/* Nút bấm Phát thủ công nếu trình duyệt chặn Autoplay */}
       {isAutoplayBlocked && (
-        <div className="absolute inset-0 bg-slate-950/90 backdrop-blur-md flex flex-col items-center justify-center gap-3 p-4 z-20">
+        <div className="absolute inset-0 bg-slate-950/95 flex flex-col items-center justify-center gap-3 p-4 z-20">
           <button
             onClick={handleManualPlay}
-            className="w-16 h-16 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white flex items-center justify-center shadow-lg shadow-indigo-600/40 transition-transform active:scale-95 group"
+            className="w-16 h-16 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white flex items-center justify-center transition-transform active:scale-95 group"
           >
             <Play className="w-7 h-7 ml-1 fill-white" />
           </button>
@@ -401,13 +384,13 @@ export default function StreamPlayer({
 
       {/* Header Overlay: Thông tin người phát & Huy hiệu Live */}
       <div
-        className={`absolute top-3 left-3 right-3 flex items-center justify-between transition-all duration-300 z-10 ${
+        className={`absolute top-3 left-3 right-3 flex items-center justify-between transition-opacity duration-200 z-10 ${
           isFullscreen && isIdleHidden
             ? 'opacity-0 pointer-events-none'
             : 'pointer-events-none opacity-90 group-hover:opacity-100'
         }`}
       >
-        <div className="flex items-center gap-2 bg-slate-950/85 backdrop-blur-md px-3 py-1.5 rounded-full border border-slate-800 text-xs shadow-lg">
+        <div className="flex items-center gap-2 bg-slate-950/90 px-3 py-1.5 rounded-full border border-slate-800 text-xs">
           <span className="relative flex h-2 w-2">
             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span>
             <span className="relative inline-flex rounded-full h-2 w-2 bg-red-500"></span>
@@ -421,18 +404,13 @@ export default function StreamPlayer({
             </span>
           )}
 
-          {/* Hiển thị Độ phân giải & FPS & Codec & Latency thực tế */}
+          {/* Hiển thị Độ phân giải thật & FPS & Codec & Latency */}
           {streamStats.width > 0 ? (
             <span
-              className="flex items-center gap-1.5 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 shadow-sm"
-              title={`Độ phân giải thực tế: ${streamStats.width}×${streamStats.height} - Tần số quét: ${streamStats.fps} FPS${streamStats.codec ? ` - Codec: ${streamStats.codec}` : ''}${streamStats.latencyMs !== null ? ` - Trễ: ${streamStats.latencyMs}ms` : ''}`}
+              className="flex items-center gap-1.5 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-500/40 text-indigo-200"
+              title={`Độ phân giải thật: ${streamStats.width}×${streamStats.height} - Tần số quét: ${streamStats.fps} FPS${streamStats.codec ? ` - Codec: ${streamStats.codec}` : ''}${streamStats.latencyMs !== null ? ` - Trễ: ${streamStats.latencyMs}ms` : ''}`}
             >
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-              {streamStats.tierLabel && (
-                <span className="px-1.5 py-0.2 rounded bg-indigo-600/40 text-cyan-300 font-extrabold text-[9px]">
-                  {streamStats.tierLabel}
-                </span>
-              )}
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
               <span>{streamStats.width}×{streamStats.height}</span>
               <span className="text-indigo-400/60">@</span>
               <span className="text-emerald-400">{streamStats.fps}fps</span>
@@ -471,8 +449,8 @@ export default function StreamPlayer({
           )}
         </div>
 
-        {/* Nút Reset Stream & Fullscreen (Thay thế nút Ngôi sao Spotlight) */}
-        <div className="flex items-center gap-1.5 pointer-events-auto bg-slate-950/85 backdrop-blur-md p-1 rounded-full border border-slate-800 shadow-lg">
+        {/* Nút Reset Stream & Fullscreen */}
+        <div className="flex items-center gap-1.5 pointer-events-auto bg-slate-950/90 p-1 rounded-full border border-slate-800">
           <button
             onClick={handleResetClick}
             disabled={isResetting}
@@ -494,7 +472,7 @@ export default function StreamPlayer({
 
       {/* Footer Overlay: Bộ chỉnh âm lượng 0% - 200% (Cho Viewer) hoặc Trạng thái phát (Cho Streamer) */}
       <div
-        className={`absolute bottom-3 left-3 right-3 flex items-center justify-between transition-all duration-300 z-10 ${
+        className={`absolute bottom-3 left-3 right-3 flex items-center justify-between transition-opacity duration-200 z-10 ${
           isFullscreen && isIdleHidden
             ? 'opacity-0 pointer-events-none'
             : 'opacity-0 group-hover:opacity-100 pointer-events-auto'
@@ -502,7 +480,7 @@ export default function StreamPlayer({
       >
         {!isLocal ? (
           <div className="flex items-center gap-2.5">
-            <div className="flex items-center gap-2.5 bg-slate-950/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-slate-800/80 shadow-2xl">
+            <div className="flex items-center gap-2.5 bg-slate-950/90 px-3.5 py-2 rounded-xl border border-slate-800/80">
               {/* Nút Mute / Unmute */}
               <button
                 onClick={handleToggleMute}
@@ -558,9 +536,9 @@ export default function StreamPlayer({
               )}
             </div>
 
-            {/* Độ phân giải, FPS, Codec & Latency cho người xem */}
+            {/* Độ phân giải thật, FPS, Codec & Latency cho người xem */}
             {streamStats.width > 0 && (
-              <div className="hidden sm:flex items-center gap-1.5 bg-slate-950/90 backdrop-blur-md px-3 py-2 rounded-xl border border-slate-800/80 text-xs font-mono text-slate-300 shadow-2xl">
+              <div className="hidden sm:flex items-center gap-1.5 bg-slate-950/90 px-3 py-2 rounded-xl border border-slate-800/80 text-xs font-mono text-slate-300">
                 <Monitor className="w-3.5 h-3.5 text-indigo-400" />
                 <span className="font-semibold text-slate-200">{streamStats.width}×{streamStats.height}</span>
                 <span className="text-slate-500">•</span>
@@ -581,13 +559,13 @@ export default function StreamPlayer({
             )}
           </div>
         ) : (
-          <div className="flex items-center gap-2 bg-slate-950/90 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-800 text-xs text-slate-300">
+          <div className="flex items-center gap-2 bg-slate-950/90 px-3 py-1.5 rounded-xl border border-slate-800 text-xs text-slate-300">
             <Monitor className="w-3.5 h-3.5 text-indigo-400" />
             <span>Đang phát:</span>
             <span className="font-mono font-bold text-indigo-300">
-              {streamStats.width > 0 
-                ? `${streamStats.width}×${streamStats.height} • ${streamStats.fps} FPS${streamStats.codec ? ` • ${streamStats.codec}` : ''}${streamStats.latencyMs !== null ? ` • ${streamStats.latencyMs}ms` : ''}` 
-                : (qualityLabel || '1080p 60fps')}
+              {streamStats.width > 0
+                ? `${streamStats.width}×${streamStats.height} • ${streamStats.fps} FPS${streamStats.codec ? ` • ${streamStats.codec}` : ''}${streamStats.latencyMs !== null ? ` • ${streamStats.latencyMs}ms` : ''}`
+                : (qualityLabel || 'Gốc 60fps')}
             </span>
             {hasAudio && (
               <span className="text-emerald-400 text-[10px] font-medium bg-emerald-500/10 px-1.5 py-0.5 rounded">
@@ -598,7 +576,7 @@ export default function StreamPlayer({
         )}
 
         {contentHintLabel && (
-          <div className="hidden sm:flex items-center bg-slate-950/90 backdrop-blur-md px-2.5 py-1.5 rounded-xl border border-slate-800 text-[11px] text-slate-400">
+          <div className="hidden sm:flex items-center bg-slate-950/90 px-2.5 py-1.5 rounded-xl border border-slate-800 text-[11px] text-slate-400">
             <span>{contentHintLabel}</span>
           </div>
         )}

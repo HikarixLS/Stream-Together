@@ -129,45 +129,26 @@ export async function getIceServers() {
   }
 }
 
-// 4. Cấu hình 5 Mức Chất lượng Stream & Bitrate (Tách riêng 4K và 2K)
+// 4. Cấu hình 4 Mức Chất lượng Stream theo Độ phân giải thật (Không Upscale)
 export const QUALITY_PRESETS = {
-  '4k': {
-    id: "4k",
-    name: "4K Siêu nét (3840×2160 @ 60fps)",
-    badge: "4K 60fps",
-    width: 3840,
-    height: 2160,
+  native: {
+    id: "native",
+    name: "Độ phân giải thật (Nguyên bản)",
+    badge: "Gốc 60fps",
+    width: null,
+    height: null,
     fps: 60,
-    bitrateLabel: "28 Mbps",
-    maxBitrate: 28000000,
-    bitrate: 28000000,
+    bitrateLabel: "12 Mbps",
+    maxBitrate: 12000000,
+    bitrate: 12000000,
     constraints: {
-      width: { ideal: 3840 },
-      height: { ideal: 2160 },
-      frameRate: { ideal: 60 }
+      frameRate: { ideal: 60, max: 60 }
     },
-    note: "Độ phân giải 4K đỉnh cao (28 Mbps) - Tích hợp GPU 4K Upscaler cho màn hình < 4K, khuyên dùng P2P trực tiếp."
-  },
-  '2k': {
-    id: "2k",
-    name: "2K Sắc nét (2560×1440 @ 60fps)",
-    badge: "2K 60fps",
-    width: 2560,
-    height: 1440,
-    fps: 60,
-    bitrateLabel: "16 Mbps",
-    maxBitrate: 16000000,
-    bitrate: 16000000,
-    constraints: {
-      width: { ideal: 2560 },
-      height: { ideal: 1440 },
-      frameRate: { ideal: 60 }
-    },
-    note: "Chuẩn sắc nét 2K mượt mà (16 Mbps) - Tích hợp GPU 2K Upscaler cho màn hình ≤ 1080p, tối ưu cho game và đồ họa."
+    note: "Theo độ phân giải thật của màn hình • 60fps (12 Mbps) – Nguyên bản, không upscale"
   },
   '1080p': {
     id: "1080p",
-    name: "Nét cao (1080p 60fps)",
+    name: "Nét cao (Tối đa 1080p 60fps)",
     badge: "1080p 60fps",
     width: 1920,
     height: 1080,
@@ -176,11 +157,11 @@ export const QUALITY_PRESETS = {
     maxBitrate: 6000000,
     bitrate: 6000000,
     constraints: {
-      width: { ideal: 1920 },
-      height: { ideal: 1080 },
-      frameRate: { ideal: 60 }
+      width: { max: 1920 },
+      height: { max: 1080 },
+      frameRate: { ideal: 60, max: 60 }
     },
-    note: "Khuyên dùng chuẩn cho đa số game & chia sẻ màn hình sắc nét."
+    note: "Tối đa 1920×1080 @ 60fps (6 Mbps) – Nếu màn hình gốc ≤ 1080p sẽ giữ nguyên gốc, không upscale."
   },
   '720p60': {
     id: "720p60",
@@ -189,15 +170,15 @@ export const QUALITY_PRESETS = {
     width: 1280,
     height: 720,
     fps: 60,
-    bitrateLabel: "3 Mbps",
-    maxBitrate: 3000000,
-    bitrate: 3000000,
+    bitrateLabel: "3.2 Mbps",
+    maxBitrate: 3200000,
+    bitrate: 3200000,
     constraints: {
-      width: { ideal: 1280 },
-      height: { ideal: 720 },
-      frameRate: { ideal: 60 }
+      width: { max: 1280 },
+      height: { max: 720 },
+      frameRate: { ideal: 60, max: 60 }
     },
-    note: "Mượt mà, tiết kiệm dữ liệu, phù hợp nhóm 3–5 người."
+    note: "Mượt mà ở 1280×720 @ 60fps (3.2 Mbps), tiết kiệm dữ liệu, phù hợp nhóm 3–5 người."
   },
   '720p30': {
     id: "720p30",
@@ -210,29 +191,28 @@ export const QUALITY_PRESETS = {
     maxBitrate: 1800000,
     bitrate: 1800000,
     constraints: {
-      width: { ideal: 1280 },
-      height: { ideal: 720 },
-      frameRate: { ideal: 30 }
+      width: { max: 1280 },
+      height: { max: 720 },
+      frameRate: { ideal: 30, max: 30 }
     },
-    note: "Tối ưu nhất cho mạng yếu hoặc kết nối quốc tế chập chờn."
+    note: "Tối đa 1280×720 @ 30fps (1.8 Mbps) – Tối ưu cho mạng yếu hoặc giảm tải CPU khi chơi game."
   }
 };
 
-// Aliases tương thích ngược cho ultra, high, balanced, saver
-QUALITY_PRESETS.ultra = { ...QUALITY_PRESETS['2k'], id: "ultra" };
+// Aliases tương thích ngược cho các preset cũ (high, balanced, saver)
 QUALITY_PRESETS.high = { ...QUALITY_PRESETS['1080p'], id: "high" };
 QUALITY_PRESETS.balanced = { ...QUALITY_PRESETS['720p60'], id: "balanced" };
 QUALITY_PRESETS.saver = { ...QUALITY_PRESETS['720p30'], id: "saver" };
 
-export const PRIMARY_PRESET_KEYS = ['4k', '2k', '1080p', '720p60', '720p30'];
+export const PRIMARY_PRESET_KEYS = ['native', '1080p', '720p60', '720p30'];
 
 export function normalizePresetKey(key) {
-  if (!key) return '1080p';
-  if (key === 'ultra') return '2k';
+  if (!key) return 'native';
   if (key === 'high') return '1080p';
   if (key === 'balanced') return '720p60';
   if (key === 'saver') return '720p30';
-  return key;
+  if (QUALITY_PRESETS[key]) return QUALITY_PRESETS[key].id;
+  return 'native';
 }
 
 // 5. Chế độ ưu tiên nội dung (contentHint)
