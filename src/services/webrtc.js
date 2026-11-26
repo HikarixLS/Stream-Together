@@ -226,71 +226,29 @@ export async function getActiveConnectionMode(pc) {
   }
 }
 
-// Cache kiểm tra hỗ trợ phần cứng AV1 encoder (RTX 40/50 Series)
+// Cache kiểm tra hỗ trợ codec AV1 trong RTCRtpSender capabilities
 let cachedHasHardwareAV1 = null;
 
 /**
- * Kiểm tra xem máy có nhân cứng mã hóa AV1 (RTX 40/50 Series) qua navigator.mediaCapabilities
- * Sử dụng đầy đủ profile WebRTC chuẩn 'video/av1; codecs="av01.0.08M.08"' (không truyền scalabilityMode)
- * để Chromium nhận diện chính xác nhân cứng AV1 NVENC trên RTX 4070 / RTX 40/50 Series.
+ * Kiểm tra trình duyệt có hỗ trợ video/AV1 trong RTCRtpSender.getCapabilities('video').codecs hay không.
+ * Gỡ bỏ hoàn toàn bẫy navigator.mediaCapabilities.encodingInfo() để luôn ưu tiên AV1 ở cả Streamer và Viewer.
  * @returns {Promise<boolean>}
  */
 export async function detectHardwareAv1Encode() {
   if (cachedHasHardwareAV1 !== null) return cachedHasHardwareAV1;
 
-  if (
-    typeof navigator === 'undefined' ||
-    !navigator.mediaCapabilities ||
-    typeof navigator.mediaCapabilities.encodingInfo !== 'function'
-  ) {
-    cachedHasHardwareAV1 = false;
-    return false;
+  let codecs = null;
+  if (typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function') {
+    codecs = RTCRtpSender.getCapabilities('video')?.codecs;
+  }
+  if (!codecs && typeof RTCRtpReceiver !== 'undefined' && typeof RTCRtpReceiver.getCapabilities === 'function') {
+    codecs = RTCRtpReceiver.getCapabilities('video')?.codecs;
   }
 
-  let hasHwAv1 = false;
-  try {
-    const res = await navigator.mediaCapabilities.encodingInfo({
-      type: 'webrtc',
-      video: {
-        contentType: 'video/av1; codecs="av01.0.08M.08"',
-        width: 1920,
-        height: 1080,
-        bitrate: 6000000,
-        framerate: 60,
-      },
-    });
-    console.info('[WebRTC] encodingInfo (av01.0.08M.08):', {
-      supported: res?.supported,
-      smooth: res?.smooth,
-      powerEfficient: res?.powerEfficient,
-    });
-    hasHwAv1 = Boolean(res?.supported && res?.powerEfficient);
-
-    // Fallback kiểm tra profile cấp thấp hơn chỉ khi trình duyệt trả supported === false
-    if (!res?.supported) {
-      const fallbackRes = await navigator.mediaCapabilities.encodingInfo({
-        type: 'webrtc',
-        video: {
-          contentType: 'video/av1; codecs="av01.0.05M.08"',
-          width: 1280,
-          height: 720,
-          bitrate: 3000000,
-          framerate: 60,
-        },
-      });
-      console.info('[WebRTC] encodingInfo fallback (av01.0.05M.08):', {
-        supported: fallbackRes?.supported,
-        smooth: fallbackRes?.smooth,
-        powerEfficient: fallbackRes?.powerEfficient,
-      });
-      hasHwAv1 = Boolean(fallbackRes?.supported && fallbackRes?.powerEfficient);
-    }
-  } catch (e) {
-    hasHwAv1 = false;
-  }
-
-  cachedHasHardwareAV1 = hasHwAv1;
-  console.info(`[WebRTC] Hardware AV1 Encoder (RTX 40/50 Series): ${cachedHasHardwareAV1 ? 'Có (GPU NVENC -> Ưu tiên AV1)' : 'Không (GTX 16 / RTX 20/30 -> Ưu tiên H.264 NVENC)'}`);
+  cachedHasHardwareAV1 = Boolean(
+    codecs && codecs.some(c => c.mimeType && c.mimeType.toLowerCase() === 'video/av1')
+  );
+  console.info(`[WebRTC] AV1 Codec Support (Sender Capabilities): ${cachedHasHardwareAV1 ? 'Có -> Ưu tiên AV1' : 'Không hỗ trợ'}`);
   return cachedHasHardwareAV1;
 }
 
@@ -318,58 +276,11 @@ function sortCodecsByPriority(codecs, primaryOrder) {
   return sorted;
 }
 
-/**
- * Phân tích thứ tự codec trong từng m=video của Offer SDP theo mid
- * @param {string} sdp
- * @returns {Record<string, { direction: string, order: string[] }>}
- */
-function parseOfferCodecOrderByMid(sdp) {
-  const result = {};
-  if (!sdp || typeof sdp !== 'string') return result;
-
-  const sections = sdp.split(/(?=^m=)/m);
-  for (const sec of sections) {
-    if (!sec.startsWith('m=video ')) continue;
-    const lines = sec.split(/\r?\n/);
-    const mParts = lines[0].trim().split(/\s+/);
-    const payloads = mParts.slice(3);
-    let mid = null;
-    let direction = 'sendrecv';
-    const ptToMime = {};
-
-    for (const line of lines) {
-      if (line.startsWith('a=mid:')) {
-        mid = line.slice(6).trim();
-      } else if (line === 'a=sendonly' || line === 'a=recvonly' || line === 'a=sendrecv' || line === 'a=inactive') {
-        direction = line.slice(2);
-      } else if (line.startsWith('a=rtpmap:')) {
-        const match = line.match(/^a=rtpmap:(\d+)\s+([^/\s]+)/i);
-        if (match) {
-          ptToMime[match[1]] = `video/${match[2].toUpperCase()}`;
-        }
-      }
-    }
-
-    const order = [];
-    for (const pt of payloads) {
-      const mime = ptToMime[pt];
-      if (mime && ['video/AV1', 'video/VP9', 'video/H264', 'video/VP8'].includes(mime) && !order.includes(mime)) {
-        order.push(mime);
-      }
-    }
-
-    if (mid !== null) {
-      result[mid] = { direction, order };
-    }
-  }
-  return result;
-}
+const FIXED_AV1_PRIORITY_ORDER = ['video/AV1', 'video/VP9', 'video/H264', 'video/VP8'];
 
 /**
  * Cố định thứ tự ưu tiên nhận AV1 cho mọi Người xem (Viewer):
- * - Loại bỏ hoàn toàn bước kiểm tra decodingInfo().powerEfficient để không hạ bậc AV1.
  * - Sắp xếp cố định: video/AV1 -> video/VP9 -> video/H264 -> video/VP8 (+ rtx/red/ulpfec ở cuối).
- * - Tận dụng bộ giải mã đa nhân dav1d của trình duyệt khi nhận luồng AV1 từ RTX 4070.
  * @returns {RTCRtpCodecCapability[]}
  */
 export function getViewerCodecPreferences() {
@@ -382,13 +293,12 @@ export function getViewerCodecPreferences() {
   }
   if (!codecs || codecs.length === 0) return [];
 
-  return sortCodecsByPriority(codecs, ['video/AV1', 'video/VP9', 'video/H264', 'video/VP8']);
+  return sortCodecsByPriority(codecs, FIXED_AV1_PRIORITY_ORDER);
 }
 
 /**
- * Tối ưu Codec theo phần cứng cho chiều phát (Streamer):
- * - Máy có nhân cứng mã hóa AV1 (RTX 40/50 Series): video/AV1 -> video/VP9 -> video/H264 -> video/VP8
- * - Máy không có nhân cứng mã hóa AV1 (GTX 16 / RTX 20/30 Series): video/H264 (NVENC) -> video/VP9 -> video/VP8 -> video/AV1
+ * Cố định thứ tự ưu tiên phát AV1 cho Người phát (Streamer):
+ * - Sắp xếp cố định: video/AV1 -> video/VP9 -> video/H264 -> video/VP8 (+ rtx/red/ulpfec ở cuối).
  * @returns {Promise<RTCRtpCodecCapability[]>}
  */
 export async function getStreamerCodecPreferences() {
@@ -401,12 +311,8 @@ export async function getStreamerCodecPreferences() {
   }
   if (!codecs || codecs.length === 0) return [];
 
-  const hasHardwareAV1 = await detectHardwareAv1Encode();
-  const primaryOrder = hasHardwareAV1
-    ? ['video/AV1', 'video/VP9', 'video/H264', 'video/VP8']
-    : ['video/H264', 'video/VP9', 'video/VP8', 'video/AV1'];
-
-  return sortCodecsByPriority(codecs, primaryOrder);
+  await detectHardwareAv1Encode();
+  return sortCodecsByPriority(codecs, FIXED_AV1_PRIORITY_ORDER);
 }
 
 function intersectCodecCapabilities(preferredCodecs, allowedCodecs) {
@@ -445,20 +351,17 @@ function setTransceiverCodecPreferencesSafe(tr, preferredCodecs, peerCapCodecs, 
 }
 
 /**
- * Áp dụng độc lập danh sách ưu tiên Codec cho từng video Transceiver trên RTCPeerConnection:
+ * Áp dụng độc lập danh sách ưu tiên Codec (AV1 -> VP9 -> H264 -> VP8) cho từng video Transceiver:
  * - Chiều gửi (sendonly, hoặc sendrecv đang phát track): getStreamerCodecPreferences() từ RTCRtpSender.getCapabilities
  * - Chiều nhận (recvonly, hoặc sendrecv chỉ nhận): getViewerCodecPreferences() từ RTCRtpReceiver.getCapabilities
  * - Tự động giao thoa capabilities khi transceiver ở chế độ sendrecv (hoặc fallback) để setCodecPreferences không bị lỗi.
- * - Giữ tôn trọng thứ tự phần cứng nếu Streamer ở đầu Offer chủ động ưu tiên H264/VP9 lên trước AV1.
  * @param {RTCPeerConnection} pc
- * @param {string|boolean|null} offerSdpOrFlag
+ * @param {string|boolean|null} _offerSdpOrFlag
  */
-export async function applyVideoCodecPreferences(pc, offerSdpOrFlag = null) {
+export async function applyVideoCodecPreferences(pc, _offerSdpOrFlag = null) {
   if (!pc || typeof pc.getTransceivers !== 'function') return;
 
   try {
-    const offerSdp = typeof offerSdpOrFlag === 'string' ? offerSdpOrFlag : null;
-    const midOrders = offerSdp ? parseOfferCodecOrderByMid(offerSdp) : null;
     const transceivers = pc.getTransceivers();
     if (!transceivers || transceivers.length === 0) return;
 
@@ -492,28 +395,10 @@ export async function applyVideoCodecPreferences(pc, offerSdpOrFlag = null) {
         if (!viewerCodecs) {
           viewerCodecs = getViewerCodecPreferences();
         }
-
         let targetRecvCodecs = viewerCodecs;
-
-        // Bảo vệ Streamer đời cũ (GTX 16 Series): Nếu Offer từ phía phát chủ động xếp H264/VP9 lên trước AV1
-        // để chạy NVENC phần cứng, Answerer giữ nguyên thứ tự ưu tiên phần cứng đó thay vì ép kéo ngược lên AV1 CPU.
-        if (midOrders && tr.mid !== null && midOrders[tr.mid]) {
-          const { direction, order } = midOrders[tr.mid];
-          if (direction === 'sendonly' || direction === 'sendrecv') {
-            const av1Idx = order.indexOf('video/AV1');
-            const firstNonAv1Idx = order.findIndex(m => m !== 'video/AV1');
-            if (order.length > 0 && (av1Idx === -1 || (firstNonAv1Idx !== -1 && firstNonAv1Idx < av1Idx))) {
-              if (receiverRawCodecs && receiverRawCodecs.length > 0) {
-                targetRecvCodecs = sortCodecsByPriority(receiverRawCodecs, order);
-              }
-            }
-          }
-        }
-
         if (tr.direction === 'sendrecv' && senderRawCodecs) {
           targetRecvCodecs = intersectCodecCapabilities(targetRecvCodecs, senderRawCodecs);
         }
-
         setTransceiverCodecPreferencesSafe(tr, targetRecvCodecs, senderRawCodecs, 'Chiều nhận');
       }
     }
@@ -581,6 +466,8 @@ export class GpuUpscaler {
     this.upscaledTrack = null;
     this.program = null;
     this.texture = null;
+    this.vfcHandle = null;
+    this.visibilityHandler = null;
     this.targetWidth = 2560;
     this.targetHeight = 1440;
     this.isRunning = false;
@@ -591,18 +478,20 @@ export class GpuUpscaler {
 
     if (!rawTrack || !rawStream) return null;
 
-    // 1. Gắn rawStream vào một thẻ <video> ẩn trong DOM để Chrome không tạm dừng giải mã luồng màn hình gốc
+    // 1. Gắn rawStream vào DOM trong góc khung nhìn với kích thước siêu nhỏ (2x2px, opacity 0.01)
+    // để Chrome không đánh dấu ngoài khung nhìn (occluded) hoặc tạm dừng giải mã
     const hiddenVideo = document.createElement('video');
     hiddenVideo.muted = true;
     hiddenVideo.playsInline = true;
     hiddenVideo.autoplay = true;
     hiddenVideo.style.position = 'fixed';
-    hiddenVideo.style.left = '-9999px';
+    hiddenVideo.style.left = '0';
     hiddenVideo.style.top = '0';
-    hiddenVideo.style.width = '1px';
-    hiddenVideo.style.height = '1px';
-    hiddenVideo.style.opacity = '0';
+    hiddenVideo.style.width = '2px';
+    hiddenVideo.style.height = '2px';
+    hiddenVideo.style.opacity = '0.01';
     hiddenVideo.style.pointerEvents = 'none';
+    hiddenVideo.style.zIndex = '-1';
     if (typeof document !== 'undefined' && document.body) {
       document.body.appendChild(hiddenVideo);
     }
@@ -759,12 +648,12 @@ void main() {
 
     this.video = hiddenVideo;
 
-    // Web Worker phát nhịp 60 FPS
+    // Web Worker phát nhịp dự phòng khi tab bị ẩn (game toàn màn hình)
     const workerBlob = new Blob([
       `let timer = null;
       self.onmessage = function(e) {
         if (e.data === 'start') {
-          if (!timer) timer = setInterval(() => self.postMessage('tick'), 16.66);
+          if (!timer) timer = setInterval(() => self.postMessage('tick'), 1000 / 60);
         } else if (e.data === 'stop') {
           if (timer) { clearInterval(timer); timer = null; }
         }
@@ -785,7 +674,43 @@ void main() {
 
     this.isRunning = true;
     renderFrame();
-    this.worker.onmessage = renderFrame;
+
+    const hasRvfc = typeof this.video.requestVideoFrameCallback === 'function';
+
+    const scheduleVideoFrame = () => {
+      if (!this.isRunning || !this.video || !hasRvfc || this.vfcHandle !== null) return;
+      this.vfcHandle = this.video.requestVideoFrameCallback(() => {
+        this.vfcHandle = null;
+        if (!this.isRunning) return;
+        renderFrame();
+        scheduleVideoFrame();
+      });
+    };
+
+    if (hasRvfc) {
+      if (typeof document === 'undefined' || !document.hidden) {
+        scheduleVideoFrame();
+      }
+      if (typeof document !== 'undefined') {
+        this.visibilityHandler = () => {
+          if (!this.isRunning) return;
+          if (!document.hidden) {
+            renderFrame();
+            scheduleVideoFrame();
+          }
+        };
+        document.addEventListener('visibilitychange', this.visibilityHandler);
+      }
+    }
+
+    // Worker chỉ kích vẽ khi tab đang ẩn (lúc requestVideoFrameCallback tạm dừng) hoặc khi rVFC không khả dụng
+    this.worker.onmessage = () => {
+      if (!this.isRunning) return;
+      const isHidden = typeof document !== 'undefined' && document.hidden;
+      if (!hasRvfc || isHidden) {
+        renderFrame();
+      }
+    };
     this.worker.postMessage('start');
 
     this.upscaledStream = this.canvas.captureStream(60);
@@ -799,6 +724,16 @@ void main() {
 
   stop() {
     this.isRunning = false;
+    if (this.visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
+    if (this.vfcHandle !== null && this.video && typeof this.video.cancelVideoFrameCallback === 'function') {
+      try {
+        this.video.cancelVideoFrameCallback(this.vfcHandle);
+      } catch {}
+    }
+    this.vfcHandle = null;
     if (this.worker) {
       try {
         this.worker.postMessage('stop');
@@ -833,11 +768,14 @@ void main() {
   }
 }
 
+// Theo dõi trạng thái ramp-up bitrate cho từng RTCPeerConnection để không reset về 8 Mbps lặp lại khi giữ nguyên preset
+const pcRampStateMap = new WeakMap();
+
 /**
  * Chuẩn hóa hàm áp dụng Encoding Preset cho RTCRtpSender bằng API chuẩn W3C (Không sửa SDP).
  * Tính scaleResolutionDownBy dựa trên kích thước thật của track so với target width,
  * giữ degradationPreference = 'maintain-resolution',
- * điều phối bitrate mượt mà (ramp-up) và áp dụng giới hạn khi qua Cloudflare TURN.
+ * điều phối bitrate mượt mà (ramp-up 1 lần khi vừa chuyển preset > 10 Mbps) và áp dụng giới hạn qua Cloudflare TURN.
  * @param {RTCPeerConnection} pc
  * @param {object|string} presetOrKey
  * @param {string} hintKey
@@ -890,30 +828,72 @@ export async function applyEncodingPreset(pc, presetOrKey = '1080p', hintKey = '
     params.encodings[0].scaleResolutionDownBy = scaleDown;
     params.encodings[0].maxFramerate = targetFps;
 
-    // Smooth bitrate ramp-up: nếu là mức chất lượng cao (> 10 Mbps), khởi đầu tại 8 Mbps trong 1.5s
-    // để socket UDP không bị nghẽn làm rớt kết nối tạm thời
-    if (presetBitrate > 10000000) {
+    const currentTrackId = sender.track.id;
+    const prevRamp = pcRampStateMap.get(pc);
+    const isSameHighPreset = Boolean(
+      prevRamp &&
+      prevRamp.presetName === target.name &&
+      prevRamp.trackId === currentTrackId
+    );
+
+    // Smooth bitrate ramp-up: chỉ khởi đầu ở 8 Mbps trong 1.5s khi VỪA chuyển sang preset > 10 Mbps
+    if (presetBitrate > 10000000 && !isSameHighPreset) {
+      if (prevRamp?.rampTimer) {
+        clearTimeout(prevRamp.rampTimer);
+      }
+
+      const rampState = {
+        presetName: target.name,
+        trackId: currentTrackId,
+        targetBitrate: presetBitrate,
+        rampDone: false,
+        rampTimer: null,
+      };
+      pcRampStateMap.set(pc, rampState);
+
       params.encodings[0].maxBitrate = 8000000;
       try {
         await sender.setParameters(params);
         console.info(`[WebRTC] Bitrate khởi đầu (ramp-up): 8.0 Mbps cho ${target.name} | scaleDown: ${scaleDown}`);
       } catch (e) {}
 
-      setTimeout(async () => {
+      rampState.rampTimer = setTimeout(async () => {
+        rampState.rampTimer = null;
         try {
           if (!pc || pc.signalingState === 'closed') return;
+          if (pcRampStateMap.get(pc) !== rampState) return;
           const curSenders = pc.getSenders();
           const curSender = curSenders.find(s => s.track && s.track.kind === 'video');
           if (!curSender) return;
           const curParams = curSender.getParameters();
           if (curParams && curParams.encodings && curParams.encodings.length > 0) {
-            curParams.encodings[0].maxBitrate = presetBitrate;
+            curParams.encodings[0].maxBitrate = rampState.targetBitrate;
             await curSender.setParameters(curParams);
-            console.info(`[WebRTC] Bitrate ramp-up hoàn tất: ${(presetBitrate / 1e6).toFixed(1)} Mbps cho ${target.name}`);
+            rampState.rampDone = true;
+            console.info(`[WebRTC] Bitrate ramp-up hoàn tất: ${(rampState.targetBitrate / 1e6).toFixed(1)} Mbps cho ${target.name}`);
           }
         } catch (e) {}
       }, 1500);
+    } else if (presetBitrate > 10000000 && isSameHighPreset && !prevRamp.rampDone) {
+      // Đang trong quá trình ramp-up 1.5s của chính preset này -> giữ 8 Mbps, không đặt lại timer mới
+      prevRamp.targetBitrate = presetBitrate;
+      params.encodings[0].maxBitrate = 8000000;
+      try {
+        await sender.setParameters(params);
+      } catch (e) {}
     } else {
+      // Đã ramp-up xong hoặc là preset <= 10 Mbps: áp dụng thẳng target bitrate, không hạ về 8 Mbps
+      if (prevRamp?.rampTimer) {
+        clearTimeout(prevRamp.rampTimer);
+      }
+      pcRampStateMap.set(pc, {
+        presetName: target.name,
+        trackId: currentTrackId,
+        targetBitrate: presetBitrate,
+        rampDone: true,
+        rampTimer: null,
+      });
+
       params.encodings[0].maxBitrate = presetBitrate;
       try {
         await sender.setParameters(params);
@@ -1492,17 +1472,10 @@ export class MeshManager {
     );
 
     // Thêm hoặc kích hoạt lại transceiver sendonly độc lập vào toàn bộ các peer kết nối trong phòng
-    // Nhờ W3C Perfect Negotiation + pendingNegotiation, đảm bảo 100% peer nhận được Offer chứa track mới
+    // pc.addTransceiver() / thay đổi direction đã tự động kích hoạt pc.onnegotiationneeded
     for (const [otherUid, peerEntry] of this.peers.entries()) {
       const pc = peerEntry.pc;
       if (pc.signalingState === 'closed') continue;
-
-      const hadActiveVideo = Boolean(
-        peerEntry.outboundTransceivers?.video &&
-        !peerEntry.outboundTransceivers.video.stopped &&
-        peerEntry.outboundTransceivers.video.direction === 'sendonly' &&
-        peerEntry.outboundTransceivers.video.sender?.track
-      );
 
       for (const track of this.localStream.getTracks()) {
         const existingTr = peerEntry.outboundTransceivers?.[track.kind];
@@ -1538,18 +1511,6 @@ export class MeshManager {
 
       if (pc.signalingState !== 'stable' || peerEntry.makingOffer) {
         peerEntry.pendingNegotiation = true;
-      } else if (!hadActiveVideo) {
-        setTimeout(() => {
-          const outVideoTr = peerEntry.outboundTransceivers?.video;
-          if (
-            this.isScreenSharing &&
-            pc.signalingState === 'stable' &&
-            !peerEntry.makingOffer &&
-            outVideoTr?.currentDirection !== 'sendonly'
-          ) {
-            this._negotiatePeer(peerEntry);
-          }
-        }, 250);
       }
     }
 
