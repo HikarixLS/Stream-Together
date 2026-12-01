@@ -16,11 +16,76 @@ import {
 } from './firebase';
 import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
 
+let cachedGpuAdapter = null;
+
+/**
+ * Nhận diện tầng GPU đang chạy của trình duyệt qua WebGL WEBGL_debug_renderer_info:
+ * - Intel (UHD, Iris, Arc) hoặc AMD tích hợp (Radeon(TM) Graphics / Radeon Vega) -> 'iGPU'
+ * - NVIDIA (RTX/GTX) hoặc AMD Radeon RX -> 'dGPU'
+ * @returns {{ tier: 'iGPU' | 'dGPU', renderer: string }}
+ */
+export function detectActiveGpuAdapter() {
+  if (cachedGpuAdapter) return cachedGpuAdapter;
+
+  let renderer = '';
+  try {
+    if (typeof document !== 'undefined') {
+      const canvas = document.createElement('canvas');
+      const gl =
+        canvas.getContext('webgl2', { powerPreference: 'default' }) ||
+        canvas.getContext('webgl', { powerPreference: 'default' }) ||
+        canvas.getContext('experimental-webgl');
+
+      if (gl) {
+        const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
+        if (debugInfo) {
+          renderer = String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) || '');
+        }
+        if (!renderer) {
+          renderer = String(gl.getParameter(gl.RENDERER) || '');
+        }
+        const loseCtx = gl.getExtension('WEBGL_lose_context');
+        if (loseCtx && typeof loseCtx.loseContext === 'function') {
+          loseCtx.loseContext();
+        }
+      }
+    }
+  } catch (err) {
+    console.debug('[WebRTC] detectActiveGpuAdapter error:', err);
+  }
+
+  const lower = renderer.toLowerCase();
+  let tier = 'iGPU';
+  if (
+    lower.includes('nvidia') ||
+    lower.includes('geforce') ||
+    lower.includes('rtx') ||
+    lower.includes('gtx') ||
+    lower.includes('radeon rx')
+  ) {
+    tier = 'dGPU';
+  } else if (
+    lower.includes('intel') ||
+    lower.includes('uhd') ||
+    lower.includes('iris') ||
+    lower.includes('arc') ||
+    lower.includes('radeon(tm) graphics') ||
+    lower.includes('radeon vega')
+  ) {
+    tier = 'iGPU';
+  }
+
+  cachedGpuAdapter = { tier, renderer: renderer || tier };
+  console.info(`[WebRTC] Active GPU Adapter: ${cachedGpuAdapter.tier} (${cachedGpuAdapter.renderer})`);
+  return cachedGpuAdapter;
+}
+
 /**
  * Đọc định dạng Codec video thực tế đang hoạt động từ WebRTC getStats()
- * Tự động kiểm tra encoderImplementation / decoderImplementation để phát hiện rơi về CPU
+ * - outbound-rtp (Streamer): hiển thị nhãn phần cứng kèm tầng GPU (vd: 'AV1 • iGPU', 'AV1 • dGPU'), chỉ gắn '(CPU)' nếu rơi về phần mềm
+ * - inbound-rtp (Viewer): trả về tên codec sạch ('AV1', 'VP9', 'H265', 'H264'), không gắn '(CPU)' khi giải mã bằng dav1d
  * @param {RTCPeerConnection} pc
- * @returns {Promise<string>} Tên codec viết hoa (ví dụ 'H264', 'VP9', 'AV1', 'AV1 (CPU)') hoặc '' nếu chưa có
+ * @returns {Promise<string>}
  */
 export async function getActiveVideoCodec(pc) {
   if (!pc || typeof pc.getStats !== 'function') return '';
@@ -78,20 +143,26 @@ export async function getActiveVideoCodec(pc) {
         let codecName = (parts[1] || parts[0]).toUpperCase();
         if (codecName === 'HEVC') codecName = 'H265';
 
-        // Kiểm tra xem codec có đang chạy bằng CPU phần mềm không
-        const impl = (targetReport.encoderImplementation || targetReport.decoderImplementation || '').toLowerCase();
-        const isCpu =
+        // Viewer (inbound-rtp): luôn trả về tên codec sạch, không gắn (CPU) khi dùng dav1d
+        if (targetReport.type === 'inbound-rtp') {
+          return codecName;
+        }
+
+        // Streamer (outbound-rtp): chỉ kiểm tra encoderImplementation
+        const impl = (targetReport.encoderImplementation || '').toLowerCase();
+        const isCpuEncoder =
           impl.includes('libaom') ||
           impl.includes('libvpx') ||
           impl.includes('openh264') ||
-          impl.includes('dav1d') ||
           impl.includes('ffmpeg') ||
           impl.includes('software');
 
-        if (isCpu) {
+        if (isCpuEncoder) {
           return `${codecName} (CPU)`;
         }
-        return codecName;
+
+        const gpuInfo = detectActiveGpuAdapter();
+        return gpuInfo?.tier ? `${codecName} • ${gpuInfo.tier}` : codecName;
       }
     }
 
@@ -305,11 +376,15 @@ function sortCodecsByPriority(codecs, primaryOrder) {
 }
 
 const KNOWN_VIDEO_CODECS = ['video/AV1', 'video/H265', 'video/VP9', 'video/H264', 'video/VP8'];
-// Chiều phát (Streamer) mặc định: ưu tiên NVENC AV1 (profile-id=0) -> H.265 -> VP9 -> H.264 -> VP8
-const STREAMER_PRIMARY_CODEC_ORDER = ['video/AV1', 'video/H265', 'video/HEVC', 'video/VP9', 'video/H264', 'video/VP8'];
-// Chiều phát fallback khi phát hiện không có nhân cứng AV1 (VD: GTX 16 Series dùng libaom): ưu tiên NVENC H.265 / H.264
-const STREAMER_NVENC_FALLBACK_ORDER = ['video/H265', 'video/HEVC', 'video/H264', 'video/VP9', 'video/VP8', 'video/AV1'];
-// Chiều nhận (Viewer): luôn ưu tiên nhận trực tiếp AV1 (NVDEC trên RTX hoặc dav1d trên GTX 16 Series)
+// Chiều phát (Streamer) các tầng phần cứng GPU (cấm nén CPU):
+const STREAMER_CODEC_STAGES = {
+  primary: ['video/AV1', 'video/H265', 'video/HEVC', 'video/VP9', 'video/H264', 'video/VP8'],
+  'no-av1': ['video/H265', 'video/HEVC', 'video/H264', 'video/VP9', 'video/VP8', 'video/AV1'],
+  'no-h265': ['video/H264', 'video/VP9', 'video/VP8', 'video/H265', 'video/HEVC', 'video/AV1'],
+  'no-h264': ['video/VP9', 'video/VP8', 'video/H264', 'video/H265', 'video/HEVC', 'video/AV1'],
+  'no-vp9': ['video/VP8', 'video/H264', 'video/VP9', 'video/H265', 'video/HEVC', 'video/AV1']
+};
+// Chiều nhận (Viewer): luôn ưu tiên nhận trực tiếp AV1 (NVDEC/QuickSync hoặc dav1d)
 const VIEWER_CODEC_ORDER = ['video/AV1', 'video/H265', 'video/HEVC', 'video/VP9', 'video/H264', 'video/VP8'];
 
 /**
@@ -382,13 +457,14 @@ export function getViewerCodecPreferences() {
 }
 
 /**
- * Thứ tự ưu tiên phát cho Người phát (Streamer):
- * - Mặc định: video/AV1 (profile-id=0) -> video/AV1 -> video/H265 -> video/VP9 -> video/H264 -> video/VP8
- * - Khi bật forceHardwareNvencFallback (phát hiện libaom/software): video/H265 -> video/H264 -> video/VP9 -> video/VP8 -> video/AV1
- * @param {boolean} forceHardwareNvencFallback
+ * Thứ tự ưu tiên phát cho Người phát (Streamer) theo tầng phần cứng GPU:
+ * - 'primary': video/AV1 (profile-id=0) -> video/AV1 -> video/H265 -> video/VP9 -> video/H264 -> video/VP8
+ * - 'no-av1' (hoặc true): video/H265 -> video/H264 -> video/VP9 -> video/VP8 -> video/AV1
+ * - 'no-h265' / 'no-h264' / 'no-vp9': hạ tiếp sang codec phần cứng kế tiếp nếu vẫn rơi vào phần mềm
+ * @param {string|boolean} stageOrFallback
  * @returns {Promise<RTCRtpCodecCapability[]>}
  */
-export async function getStreamerCodecPreferences(forceHardwareNvencFallback = false) {
+export async function getStreamerCodecPreferences(stageOrFallback = 'primary') {
   let codecs = null;
   if (typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function') {
     codecs = RTCRtpSender.getCapabilities('video')?.codecs;
@@ -398,8 +474,10 @@ export async function getStreamerCodecPreferences(forceHardwareNvencFallback = f
   }
   if (!codecs || codecs.length === 0) return [];
 
-  const order = forceHardwareNvencFallback ? STREAMER_NVENC_FALLBACK_ORDER : STREAMER_PRIMARY_CODEC_ORDER;
-  return sortCodecsByPriority(codecs, order);
+  const stageKey = stageOrFallback === true
+    ? 'no-av1'
+    : (typeof stageOrFallback === 'string' && STREAMER_CODEC_STAGES[stageOrFallback] ? stageOrFallback : 'primary');
+  return sortCodecsByPriority(codecs, STREAMER_CODEC_STAGES[stageKey]);
 }
 
 function intersectCodecCapabilities(preferredCodecs, allowedCodecs) {
@@ -447,11 +525,10 @@ function setTransceiverCodecPreferencesSafe(tr, preferredCodecs, peerCapCodecs, 
 export async function applyVideoCodecPreferences(pc, optionsOrFlag = null) {
   if (!pc || typeof pc.getTransceivers !== 'function') return;
 
-  const forceHardwareNvencFallback = Boolean(
+  const hardwareCodecStage =
     optionsOrFlag && typeof optionsOrFlag === 'object'
-      ? optionsOrFlag.forceHardwareNvencFallback
-      : false
-  );
+      ? (optionsOrFlag.hardwareCodecStage || (optionsOrFlag.forceHardwareNvencFallback ? 'no-av1' : 'primary'))
+      : 'primary';
 
   try {
     const transceivers = pc.getTransceivers();
@@ -476,7 +553,7 @@ export async function applyVideoCodecPreferences(pc, optionsOrFlag = null) {
 
       if (isSendTransceiver) {
         if (!streamerCodecs) {
-          streamerCodecs = await getStreamerCodecPreferences(forceHardwareNvencFallback);
+          streamerCodecs = await getStreamerCodecPreferences(hardwareCodecStage);
         }
         let targetSendCodecs = streamerCodecs;
         if (tr.direction === 'sendrecv' && receiverRawCodecs) {
@@ -515,7 +592,7 @@ const pcRampStateMap = new WeakMap();
  * @param {object|string} presetOrKey
  * @param {string} hintKey
  */
-export async function applyEncodingPreset(pc, presetOrKey = 'native', hintKey = 'detail') {
+export async function applyEncodingPreset(pc, presetOrKey = 'native', hintKey = 'motion') {
   if (!pc || typeof pc.getSenders !== 'function') return;
   try {
     const senders = pc.getSenders();
@@ -555,7 +632,7 @@ export async function applyEncodingPreset(pc, presetOrKey = 'native', hintKey = 
       params.encodings = [{}];
     }
 
-    params.degradationPreference = hintKey === 'motion' ? 'maintain-framerate' : 'maintain-resolution';
+    params.degradationPreference = 'maintain-framerate';
     params.encodings[0].scaleResolutionDownBy = scaleDown;
     params.encodings[0].maxFramerate = targetFps;
     params.encodings[0].scalabilityMode = 'L1T1';
@@ -700,8 +777,9 @@ export class MeshManager {
     this.rawStream = null;
     this.rawVideoTrack = null;
     this.currentPresetKey = 'native';
-    this.currentHintKey = 'detail';
+    this.currentHintKey = 'motion';
     this.isScreenSharing = false;
+    this.hardwareCodecStage = 'primary';
     this.forceHardwareNvencFallback = false;
     this.av1HardwareVerified = false;
     this.av1HardwareCheckTimer = null;
@@ -709,12 +787,13 @@ export class MeshManager {
 
   _applyCodecPrefs(pc) {
     return applyVideoCodecPreferences(pc, {
+      hardwareCodecStage: this.hardwareCodecStage,
       forceHardwareNvencFallback: this.forceHardwareNvencFallback
     });
   }
 
-  _scheduleHardwareAv1Check(delayMs = 3000) {
-    if (!this.isScreenSharing || this.forceHardwareNvencFallback || this.av1HardwareVerified || this.av1HardwareCheckTimer) {
+  _scheduleHardwareAv1Check(delayMs = 3500) {
+    if (!this.isScreenSharing || this.av1HardwareVerified || this.av1HardwareCheckTimer) {
       return;
     }
     this.av1HardwareCheckTimer = setTimeout(() => {
@@ -723,12 +802,14 @@ export class MeshManager {
   }
 
   /**
-   * Tự kiểm tra sau 3 giây khi phát stream: nếu AV1 đang bị rơi về bộ mã hóa phần mềm CPU (libaom/software),
-   * tự động bật cờ forceHardwareNvencFallback = true, đổi ưu tiên sang H.265 -> H.264 NVENC và tái đàm phán ngay.
+   * Tự kiểm tra sau 3.5 giây khi phát stream:
+   * - Nếu codec đang chạy rơi vào bộ mã hóa phần mềm CPU (libaom / libvpx / openh264 / ffmpeg / software),
+   *   tự động hạ tầng ưu tiên sang codec phần cứng tiếp theo (AV1 -> H265 -> H264 -> VP9 -> VP8)
+   *   và tái đàm phán SDP ngay lập tức để cấm tuyệt đối mã hóa CPU.
    */
   async _verifyHardwareAv1Encoder() {
     this.av1HardwareCheckTimer = null;
-    if (!this.isScreenSharing || !this.localStream || this.forceHardwareNvencFallback) return;
+    if (!this.isScreenSharing || !this.localStream || this.av1HardwareVerified) return;
 
     try {
       for (const peerEntry of this.peers.values()) {
@@ -746,20 +827,41 @@ export class MeshManager {
             const mime = (codecReport?.mimeType || '').toLowerCase();
             const impl = (report.encoderImplementation || '').toLowerCase();
 
-            if (mime === 'video/av1' && (impl.includes('libaom') || impl.includes('software'))) {
-              console.warn(`[WebRTC] Phát hiện AV1 đang nén bằng CPU (${report.encoderImplementation}), tự động chuyển sang NVENC H.265 / H.264...`);
-              this.forceHardwareNvencFallback = true;
-              this.av1HardwareVerified = true;
+            const isSoftwareEncoder =
+              impl.includes('libaom') ||
+              impl.includes('libvpx') ||
+              impl.includes('openh264') ||
+              impl.includes('ffmpeg') ||
+              impl.includes('software');
 
-              for (const entry of this.peers.values()) {
-                if (!entry.pc || entry.pc.signalingState === 'closed') continue;
-                await this._applyCodecPrefs(entry.pc);
-                await this._negotiatePeer(entry);
+            if (isSoftwareEncoder) {
+              let nextStage = null;
+              if (mime === 'video/av1' && this.hardwareCodecStage === 'primary') {
+                nextStage = 'no-av1';
+                this.forceHardwareNvencFallback = true;
+              } else if ((mime === 'video/h265' || mime === 'video/hevc') && (this.hardwareCodecStage === 'primary' || this.hardwareCodecStage === 'no-av1')) {
+                nextStage = 'no-h265';
+              } else if (mime === 'video/h264' && this.hardwareCodecStage !== 'no-h264' && this.hardwareCodecStage !== 'no-vp9') {
+                nextStage = 'no-h264';
+              } else if (mime === 'video/vp9' && this.hardwareCodecStage !== 'no-vp9') {
+                nextStage = 'no-vp9';
               }
-              return;
+
+              if (nextStage) {
+                console.warn(`[WebRTC] Phát hiện ${mime} đang nén bằng CPU (${report.encoderImplementation}), chuyển sang tầng phần cứng '${nextStage}'...`);
+                this.hardwareCodecStage = nextStage;
+
+                for (const entry of this.peers.values()) {
+                  if (!entry.pc || entry.pc.signalingState === 'closed') continue;
+                  await this._applyCodecPrefs(entry.pc);
+                  await this._negotiatePeer(entry);
+                }
+                this._scheduleHardwareAv1Check(3500);
+                return;
+              }
             }
 
-            if (mime && impl && !impl.includes('libaom') && !impl.includes('software')) {
+            if (mime && impl && !isSoftwareEncoder) {
               this.av1HardwareVerified = true;
               return;
             }
@@ -947,8 +1049,8 @@ export class MeshManager {
       }
       if (state === 'connected') {
         this._applyCodecPrefs(pc);
-        if (this.isScreenSharing && !this.forceHardwareNvencFallback && !this.av1HardwareVerified) {
-          this._scheduleHardwareAv1Check(3000);
+        if (this.isScreenSharing && !this.av1HardwareVerified) {
+          this._scheduleHardwareAv1Check(3500);
         }
       }
     };
@@ -1216,11 +1318,10 @@ export class MeshManager {
    * - Tách riêng âm thanh cửa sổ (windowAudio), gợi ý Cửa sổ (displaySurface: 'window'),
    *   loại bỏ tab hiện tại (selfBrowserSurface: 'exclude'), và hỗ trợ chuyển cửa sổ linh hoạt (surfaceSwitching: 'include').
    */
-  async startScreenShare(presetKey = 'native', hintKey = 'detail') {
+  async startScreenShare(presetKey = 'native', hintKey = 'motion') {
     this.currentPresetKey = presetKey;
-    this.currentHintKey = hintKey;
+    this.currentHintKey = hintKey || 'motion';
     const preset = QUALITY_PRESETS[presetKey] || QUALITY_PRESETS.native || QUALITY_PRESETS['1080p'];
-    const hint = CONTENT_HINTS[hintKey] || CONTENT_HINTS.detail;
     const targetFps = preset?.fps || 60;
 
     // Không ép ideal resolution để trình duyệt lấy đúng độ phân giải thật của màn hình/cửa sổ
@@ -1270,7 +1371,7 @@ export class MeshManager {
     this.isScreenSharing = true;
 
     if (this.rawVideoTrack) {
-      this.rawVideoTrack.contentHint = hint.hint;
+      this.rawVideoTrack.contentHint = 'motion';
       this.rawVideoTrack.onended = () => {
         this.stopScreenShare();
       };
@@ -1325,8 +1426,8 @@ export class MeshManager {
       }
     }
 
-    if (!this.forceHardwareNvencFallback && !this.av1HardwareVerified) {
-      this._scheduleHardwareAv1Check(3000);
+    if (!this.av1HardwareVerified) {
+      this._scheduleHardwareAv1Check(3500);
     }
 
     return this.localStream;
@@ -1392,7 +1493,7 @@ export class MeshManager {
     if (!preset) return null;
 
     if (this.rawStream && this.rawVideoTrack) {
-      this.rawVideoTrack.contentHint = CONTENT_HINTS[this.currentHintKey]?.hint || 'detail';
+      this.rawVideoTrack.contentHint = 'motion';
 
       const audioTracks = this.rawStream ? this.rawStream.getAudioTracks() : [];
       this.localStream = new MediaStream(
@@ -1451,8 +1552,8 @@ export class MeshManager {
     if (this.localStream) {
       const videoTrack = this.localStream.getVideoTracks()[0];
       if (videoTrack) {
-        videoTrack.contentHint = hint.hint;
-        console.info(`[WebRTC] Đã chuyển contentHint sang: ${hint.hint}`);
+        videoTrack.contentHint = 'motion';
+        console.info('[WebRTC] Khóa contentHint="motion" để ưu tiên mã hóa phần cứng GPU');
       }
 
       for (const [otherUid, peerEntry] of this.peers.entries()) {

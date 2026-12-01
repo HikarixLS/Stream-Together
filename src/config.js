@@ -215,18 +215,19 @@ export function normalizePresetKey(key) {
   return 'native';
 }
 
-// 5. Chế độ ưu tiên nội dung (contentHint)
+// 5. Chế độ ưu tiên nội dung (contentHint) - Mặc định 'motion' để mở khóa mã hóa phần cứng MediaFoundation/NVENC/QuickSync/AMF
+export const DEFAULT_CONTENT_HINT = 'motion';
 export const CONTENT_HINTS = {
-  detail: {
-    id: "detail",
-    label: "Chơi game / Đọc chữ",
-    description: "Giữ chữ và chi tiết đồ họa luôn sắc nét tối đa",
-    hint: "detail"
-  },
   motion: {
     id: "motion",
-    label: "Xem phim / Video",
-    description: "Ưu tiên độ mượt mà khung hình khi chuyển động nhanh",
+    label: "Xem phim / Chơi game (GPU 60fps)",
+    description: "Khóa contentHint='motion' để mở khóa 100% nhân cứng GPU, ưu tiên 60fps mượt mà",
     hint: "motion"
+  },
+  detail: {
+    id: "detail",
+    label: "Đọc chữ / Văn bản",
+    description: "Giữ chữ và chi tiết đồ họa luôn sắc nét tối đa",
+    hint: "detail"
   }
 };

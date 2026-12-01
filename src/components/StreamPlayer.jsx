@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Volume2, VolumeX, Maximize, Minimize, RotateCcw, Monitor, Play, Loader2, Wifi, AlertTriangle } from 'lucide-react';
-import { audioController } from '../services/audio';
+import { Volume2, VolumeX, Maximize, Minimize, RotateCcw, Monitor, Play, Loader2, Wifi, AlertTriangle, Sparkles } from 'lucide-react';
 import { getActiveVideoCodec, getActiveLatencyMs } from '../services/webrtc';
 
 export default function StreamPlayer({
@@ -20,9 +19,12 @@ export default function StreamPlayer({
   const videoRef = useRef(null);
   const containerRef = useRef(null);
   const idleTimerRef = useRef(null);
+  const audioPipelineRef = useRef(null); // { ctx, source, gainNode, compressor }
 
-  const [volume, setVolume] = useState(100); // 0% -> 200%
+  const [volume, setVolume] = useState(100); // 0% -> 400%
   const [isMuted, setIsMuted] = useState(false);
+  const [ambientEnabled, setAmbientEnabled] = useState(true);
+  const [ambientColor, setAmbientColor] = useState('99, 102, 241'); // RGB mặc định (indigo-500)
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isIdleHidden, setIsIdleHidden] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
@@ -170,23 +172,120 @@ export default function StreamPlayer({
     const audioTracks = stream.getAudioTracks();
     setHasAudio(audioTracks.length > 0);
 
-    // Nếu là remote stream và có audio, khởi tạo Web Audio GainNode
+    // Nếu là remote stream và có audio, khởi tạo chuỗi Web Audio API:
+    // MediaStreamAudioSourceNode -> GainNode (0% - 400%) -> DynamicsCompressorNode (chống rè) -> destination
     if (!isLocal && audioTracks.length > 0) {
-      audioController.attachStream(id, stream, volume / 100);
+      try {
+        const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtxClass) {
+          const audioCtx = new AudioCtxClass();
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => {});
+          }
+          const source = audioCtx.createMediaStreamSource(stream);
+          const gainNode = audioCtx.createGain();
+          const compressor = audioCtx.createDynamicsCompressor();
+
+          gainNode.gain.setValueAtTime(isMuted ? 0 : volume / 100, audioCtx.currentTime);
+          compressor.threshold.setValueAtTime(-3, audioCtx.currentTime);
+          compressor.knee.setValueAtTime(6, audioCtx.currentTime);
+          compressor.ratio.setValueAtTime(12, audioCtx.currentTime);
+          compressor.attack.setValueAtTime(0.003, audioCtx.currentTime);
+          compressor.release.setValueAtTime(0.15, audioCtx.currentTime);
+
+          source.connect(gainNode);
+          gainNode.connect(compressor);
+          compressor.connect(audioCtx.destination);
+
+          audioPipelineRef.current = { audioCtx, source, gainNode, compressor };
+        }
+      } catch (err) {
+        console.warn('[StreamPlayer] Lỗi khởi tạo Web Audio Compressor:', err);
+      }
     }
 
     const intervalId = setInterval(checkVideoReady, 500);
 
     return () => {
       clearInterval(intervalId);
-      if (!isLocal) {
-        audioController.detachStream(id);
+      if (audioPipelineRef.current) {
+        const { audioCtx, source, gainNode, compressor } = audioPipelineRef.current;
+        try {
+          source.disconnect();
+          gainNode.disconnect();
+          compressor.disconnect();
+        } catch (e) {}
+        audioCtx.close().catch(() => {});
+        audioPipelineRef.current = null;
       }
     };
   }, [stream, isLocal, id]);
 
+  // Đồng bộ GainNode khi volume / isMuted thay đổi
+  useEffect(() => {
+    const pipeline = audioPipelineRef.current;
+    if (!pipeline) return;
+    const { audioCtx, gainNode } = pipeline;
+    const targetGain = isMuted ? 0 : Math.max(0, Math.min(4, volume / 100));
+    gainNode.gain.setValueAtTime(targetGain, audioCtx.currentTime);
+  }, [volume, isMuted]);
+
+  // Hiệu ứng Ánh sáng môi trường (Ambient Light) siêu nhẹ (<1% CPU/GPU): lấy mẫu canvas 8x8 mỗi 400ms
+  useEffect(() => {
+    if (!ambientEnabled || !isVideoReady || isFullscreen) return;
+    const video = videoRef.current;
+    if (!video) return;
+
+    const sampleCanvas = document.createElement('canvas');
+    sampleCanvas.width = 8;
+    sampleCanvas.height = 8;
+    const ctx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+
+    const sampleColor = () => {
+      if (document.hidden || video.paused || video.videoWidth === 0 || video.videoHeight === 0) return;
+      try {
+        ctx.drawImage(video, 0, 0, 8, 8);
+        const data = ctx.getImageData(0, 0, 8, 8).data;
+        let rSum = 0;
+        let gSum = 0;
+        let bSum = 0;
+        let count = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i];
+          const g = data[i + 1];
+          const b = data[i + 2];
+          // Bỏ qua pixel quá tối để màu quầng sáng rõ nét hơn
+          if (r + g + b > 45) {
+            rSum += r;
+            gSum += g;
+            bSum += b;
+            count++;
+          }
+        }
+        if (count > 0) {
+          const avgR = Math.round(rSum / count);
+          const avgG = Math.round(gSum / count);
+          const avgB = Math.round(bSum / count);
+          setAmbientColor(`${avgR}, ${avgG}, ${avgB}`);
+        }
+      } catch (e) {}
+    };
+
+    sampleColor();
+    const timerId = setInterval(sampleColor, 400);
+    return () => clearInterval(timerId);
+  }, [ambientEnabled, isVideoReady, isFullscreen, stream]);
+
+  const resumeAudioContext = () => {
+    const pipeline = audioPipelineRef.current;
+    if (pipeline && pipeline.audioCtx && pipeline.audioCtx.state === 'suspended') {
+      pipeline.audioCtx.resume().catch(() => {});
+    }
+  };
+
   const handleManualPlay = () => {
-    audioController.getAudioContext();
+    resumeAudioContext();
     if (videoRef.current) {
       videoRef.current.play().then(() => {
         setIsAutoplayBlocked(false);
@@ -195,26 +294,29 @@ export default function StreamPlayer({
     }
   };
 
-  // Cập nhật âm lượng Web Audio khi kéo thanh trượt (0% - 200%)
+  // Cập nhật âm lượng Web Audio khi kéo thanh trượt (0% - 400%)
   const handleVolumeChange = (e) => {
+    resumeAudioContext();
     const newVol = parseInt(e.target.value, 10);
     setVolume(newVol);
-    if (!isLocal) {
-      audioController.setVolume(id, newVol / 100);
-      if (isMuted && newVol > 0) {
-        setIsMuted(false);
-        audioController.setMuted(id, false);
-      }
+    if (isMuted && newVol > 0) {
+      setIsMuted(false);
     }
   };
 
+  // Nhấp đúp vào icon loa hoặc nhãn % để đặt nhanh về 100%
+  const handleResetVolume = (e) => {
+    e.stopPropagation();
+    resumeAudioContext();
+    setVolume(100);
+    setIsMuted(false);
+  };
+
   // Toggle Mute
-  const handleToggleMute = () => {
-    const nextMuted = !isMuted;
-    setIsMuted(nextMuted);
-    if (!isLocal) {
-      audioController.setMuted(id, nextMuted);
-    }
+  const handleToggleMute = (e) => {
+    e.stopPropagation();
+    resumeAudioContext();
+    setIsMuted(prev => !prev);
   };
 
   // Toggle Toàn màn hình (Fullscreen)
@@ -296,7 +398,15 @@ export default function StreamPlayer({
     <div
       ref={containerRef}
       onClick={handleManualPlay}
-      className={`relative group bg-slate-950 rounded-2xl overflow-hidden border transition-colors duration-200 flex flex-col justify-center items-center ${
+      style={
+        ambientEnabled && isVideoReady && !isFullscreen
+          ? {
+              boxShadow: `0 0 36px -6px rgba(${ambientColor}, 0.52), 0 0 72px -18px rgba(${ambientColor}, 0.32)`,
+              borderColor: `rgba(${ambientColor}, 0.45)`
+            }
+          : undefined
+      }
+      className={`relative group bg-slate-950 rounded-2xl overflow-hidden border transition-[colors,box-shadow,border-color] duration-500 flex flex-col justify-center items-center ${
         isFullscreen && isIdleHidden ? 'cursor-none' : ''
       } ${
         isSpotlight
@@ -449,8 +559,23 @@ export default function StreamPlayer({
           )}
         </div>
 
-        {/* Nút Reset Stream & Fullscreen */}
+        {/* Nút Ambient Light, Reset Stream & Fullscreen */}
         <div className="flex items-center gap-1.5 pointer-events-auto bg-slate-950/90 p-1 rounded-full border border-slate-800">
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setAmbientEnabled(prev => !prev);
+            }}
+            title={ambientEnabled ? 'Tắt ánh sáng môi trường (Ambient Light)' : 'Bật ánh sáng môi trường (Ambient Light)'}
+            className={`p-1.5 rounded-full transition-colors active:scale-95 ${
+              ambientEnabled
+                ? 'text-indigo-400 bg-indigo-500/15 hover:bg-indigo-500/25'
+                : 'text-slate-400 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <Sparkles className="w-4 h-4" />
+          </button>
+
           <button
             onClick={handleResetClick}
             disabled={isResetting}
@@ -481,15 +606,16 @@ export default function StreamPlayer({
         {!isLocal ? (
           <div className="flex items-center gap-2.5">
             <div className="flex items-center gap-2.5 bg-slate-950/90 px-3.5 py-2 rounded-xl border border-slate-800/80">
-              {/* Nút Mute / Unmute */}
+              {/* Nút Mute / Unmute (nhấp đúp để đặt nhanh về 100%) */}
               <button
                 onClick={handleToggleMute}
+                onDoubleClick={handleResetVolume}
                 className={`p-1 rounded-lg transition-colors ${
                   isMuted || volume === 0
                     ? 'text-red-400 hover:bg-red-500/20'
                     : 'text-indigo-400 hover:bg-indigo-500/20'
                 }`}
-                title={isMuted ? 'Bật âm thanh' : 'Tắt tiếng'}
+                title={isMuted ? 'Bật âm thanh (Nhấp đúp: 100%)' : 'Tắt tiếng (Nhấp đúp: 100%)'}
               >
                 {isMuted || volume === 0 ? (
                   <VolumeX className="w-4 h-4" />
@@ -498,20 +624,23 @@ export default function StreamPlayer({
                 )}
               </button>
 
-              {/* Thanh trượt âm lượng 0% - 200% (Web Audio GainNode) */}
+              {/* Thanh trượt âm lượng 0% - 400% (Web Audio GainNode + DynamicsCompressorNode) */}
               <div className="flex items-center gap-2">
                 <input
                   type="range"
                   min="0"
-                  max="200"
+                  max="400"
                   step="5"
                   value={isMuted ? 0 : volume}
                   onChange={handleVolumeChange}
+                  onClick={(e) => e.stopPropagation()}
                   className="w-24 h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
-                  title={`Khuếch đại âm lượng: ${volume}%`}
+                  title={`Khuếch đại âm lượng: ${volume}% (Tối đa 400% kèm chống rè)`}
                 />
                 <span
-                  className={`text-xs font-mono font-bold w-12 text-right ${
+                  onDoubleClick={handleResetVolume}
+                  title="Nhấp đúp để đặt nhanh về 100%"
+                  className={`text-xs font-mono font-bold w-12 text-right cursor-pointer select-none ${
                     volume > 100
                       ? 'text-emerald-400'
                       : volume === 0 || isMuted

@@ -87,7 +87,7 @@ export default function ControlBar({
   };
 
   const currentPresetObj = QUALITY_PRESETS[currentPreset] || QUALITY_PRESETS.high;
-  const currentHintObj = CONTENT_HINTS[currentHint] || CONTENT_HINTS.detail;
+  const currentHintObj = CONTENT_HINTS[currentHint] || CONTENT_HINTS.motion;
 
   // Sắp xếp danh sách thành viên: Bạn và Admin luôn ưu tiên hiển thị ở trên cùng
   const memberList = Object.values(peers || {}).sort((a, b) => {

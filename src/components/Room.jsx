@@ -155,7 +155,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
 
   // Settings (Mặc định giữ đúng độ phân giải thật của màn hình)
   const [currentPreset, setCurrentPreset] = useState('native');
-  const [currentHint, setCurrentHint] = useState('detail');
+  const [currentHint, setCurrentHint] = useState('motion');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [activeStats, setActiveStats] = useState(null); // { width, height, fps, codec }
   const [roomNotice, setRoomNotice] = useState(() => {
