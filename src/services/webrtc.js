@@ -84,104 +84,156 @@ export function detectActiveGpuAdapter() {
  * Đọc định dạng Codec video thực tế đang hoạt động từ WebRTC getStats()
  * - outbound-rtp (Streamer): hiển thị nhãn phần cứng kèm tầng GPU (vd: 'AV1 • iGPU', 'AV1 • dGPU'), chỉ gắn '(CPU)' nếu rơi về phần mềm
  * - inbound-rtp (Viewer): trả về tên codec sạch ('AV1', 'VP9', 'H265', 'H264'), không gắn '(CPU)' khi giải mã bằng dav1d
- * @param {RTCPeerConnection} pc
+ * - Dự phòng bắt buộc: nếu getStats() chưa kịp có codecId, đọc codec đứng đầu trong localDescription/remoteDescription SDP
+ * @param {RTCPeerConnection|null} pc
+ * @param {{ isLocal?: boolean, hardwareCodecStage?: string }} [options]
  * @returns {Promise<string>}
  */
-export async function getActiveVideoCodec(pc) {
-  if (!pc || typeof pc.getStats !== 'function') return '';
-  try {
-    const stats = await pc.getStats();
-    let targetReport = null;
+export async function getActiveVideoCodec(pc, options = {}) {
+  const isLocal = Boolean(options?.isLocal);
+  const hardwareCodecStage = options?.hardwareCodecStage || 'primary';
 
-    // 1. Kiểm tra outbound-rtp (dành cho Streamer) có lưu lượng phát thực tế
-    for (const report of stats.values()) {
-      if (
-        report.type === 'outbound-rtp' &&
-        (report.kind === 'video' || report.mediaType === 'video') &&
-        report.codecId &&
-        (report.bytesSent > 0 || report.framesEncoded > 0)
-      ) {
-        targetReport = report;
-        break;
-      }
+  const formatCodecLabel = (rawName, asOutbound, impl = '') => {
+    let codecName = String(rawName || '').toUpperCase().replace(/^VIDEO\//, '');
+    if (codecName === 'HEVC') codecName = 'H265';
+    if (!['AV1', 'VP9', 'H265', 'H264', 'VP8'].includes(codecName)) return '';
+
+    if (!asOutbound) {
+      return codecName;
     }
 
-    // 2. Kiểm tra inbound-rtp (dành cho Viewer) có lưu lượng nhận thực tế
-    if (!targetReport) {
+    const lowerImpl = impl.toLowerCase();
+    const isCpuEncoder =
+      lowerImpl.includes('libaom') ||
+      lowerImpl.includes('libvpx') ||
+      lowerImpl.includes('openh264') ||
+      lowerImpl.includes('ffmpeg') ||
+      lowerImpl.includes('software');
+
+    if (isCpuEncoder) {
+      return `${codecName} (CPU)`;
+    }
+
+    const gpuInfo = detectActiveGpuAdapter();
+    return gpuInfo?.tier ? `${codecName} • ${gpuInfo.tier}` : codecName;
+  };
+
+  const getSdpFallbackCodec = () => {
+    if (!pc) return '';
+    const localSdp = pc.localDescription?.sdp;
+    const remoteSdp = pc.remoteDescription?.sdp;
+
+    for (const { sdp, preferOutbound } of [
+      { sdp: localSdp, preferOutbound: true },
+      { sdp: remoteSdp, preferOutbound: isLocal }
+    ]) {
+      if (!sdp) continue;
+      const byMid = parseOfferCodecOrderByMid(sdp);
+      const entries = Object.values(byMid);
+      if (entries.length === 0) continue;
+
+      const targetEntry =
+        entries.find(e => (preferOutbound ? e.direction === 'sendonly' || e.direction === 'sendrecv' : e.direction === 'recvonly' || e.direction === 'sendrecv') && e.order.length > 0) ||
+        entries.find(e => e.order.length > 0);
+
+      if (targetEntry && targetEntry.order.length > 0) {
+        const label = formatCodecLabel(targetEntry.order[0], isLocal || targetEntry.direction === 'sendonly');
+        if (label) return label;
+      }
+    }
+    return '';
+  };
+
+  if (pc && typeof pc.getStats === 'function') {
+    try {
+      const stats = await pc.getStats();
+      let targetReport = null;
+
+      // 1. Kiểm tra outbound-rtp (dành cho Streamer) có lưu lượng phát thực tế
       for (const report of stats.values()) {
         if (
-          report.type === 'inbound-rtp' &&
+          report.type === 'outbound-rtp' &&
           (report.kind === 'video' || report.mediaType === 'video') &&
           report.codecId &&
-          (report.bytesReceived > 0 || report.framesDecoded > 0)
+          (report.bytesSent > 0 || report.framesEncoded > 0)
         ) {
           targetReport = report;
           break;
         }
       }
-    }
 
-    // 3. Fallback: duyệt report rtp video bất kỳ có codecId
-    if (!targetReport) {
+      // 2. Kiểm tra inbound-rtp (dành cho Viewer) có lưu lượng nhận thực tế
+      if (!targetReport) {
+        for (const report of stats.values()) {
+          if (
+            report.type === 'inbound-rtp' &&
+            (report.kind === 'video' || report.mediaType === 'video') &&
+            report.codecId &&
+            (report.bytesReceived > 0 || report.framesDecoded > 0)
+          ) {
+            targetReport = report;
+            break;
+          }
+        }
+      }
+
+      // 3. Fallback: duyệt report rtp video bất kỳ có codecId
+      if (!targetReport) {
+        for (const report of stats.values()) {
+          if (
+            (report.type === 'outbound-rtp' || report.type === 'inbound-rtp') &&
+            (report.kind === 'video' || report.mediaType === 'video') &&
+            report.codecId
+          ) {
+            targetReport = report;
+            break;
+          }
+        }
+      }
+
+      if (targetReport && targetReport.codecId && stats.has(targetReport.codecId)) {
+        const codecReport = stats.get(targetReport.codecId);
+        if (codecReport && codecReport.mimeType) {
+          const isOutbound = targetReport.type === 'outbound-rtp';
+          const label = formatCodecLabel(codecReport.mimeType, isOutbound, targetReport.encoderImplementation || '');
+          if (label) return label;
+        }
+      }
+
+      // 4. Fallback duyệt trực tiếp codec report trong stats
       for (const report of stats.values()) {
-        if (
-          (report.type === 'outbound-rtp' || report.type === 'inbound-rtp') &&
-          (report.kind === 'video' || report.mediaType === 'video') &&
-          report.codecId
-        ) {
-          targetReport = report;
-          break;
+        if (report.type === 'codec' && report.mimeType && report.mimeType.toLowerCase().startsWith('video/')) {
+          const label = formatCodecLabel(report.mimeType, isLocal);
+          if (label) return label;
         }
       }
+    } catch (err) {
+      console.debug('[WebRTC] getActiveVideoCodec error:', err);
     }
 
-    if (targetReport && targetReport.codecId && stats.has(targetReport.codecId)) {
-      const codecReport = stats.get(targetReport.codecId);
-      if (codecReport && codecReport.mimeType) {
-        // mimeType dạng "video/H264", "video/H265", "video/HEVC", "video/VP9", "video/AV1", "video/VP8"
-        const parts = codecReport.mimeType.split('/');
-        let codecName = (parts[1] || parts[0]).toUpperCase();
-        if (codecName === 'HEVC') codecName = 'H265';
-
-        // Viewer (inbound-rtp): luôn trả về tên codec sạch, không gắn (CPU) khi dùng dav1d
-        if (targetReport.type === 'inbound-rtp') {
-          return codecName;
-        }
-
-        // Streamer (outbound-rtp): chỉ kiểm tra encoderImplementation
-        const impl = (targetReport.encoderImplementation || '').toLowerCase();
-        const isCpuEncoder =
-          impl.includes('libaom') ||
-          impl.includes('libvpx') ||
-          impl.includes('openh264') ||
-          impl.includes('ffmpeg') ||
-          impl.includes('software');
-
-        if (isCpuEncoder) {
-          return `${codecName} (CPU)`;
-        }
-
-        const gpuInfo = detectActiveGpuAdapter();
-        return gpuInfo?.tier ? `${codecName} • ${gpuInfo.tier}` : codecName;
-      }
-    }
-
-    // 4. Fallback duyệt trực tiếp codec report
-    for (const report of stats.values()) {
-      if (report.type === 'codec' && report.mimeType && report.mimeType.toLowerCase().startsWith('video/')) {
-        const parts = report.mimeType.split('/');
-        let name = (parts[1] || parts[0]).toUpperCase();
-        if (name === 'HEVC') name = 'H265';
-        if (['AV1', 'VP9', 'H265', 'H264', 'VP8'].includes(name)) {
-          return name;
-        }
-      }
-    }
-  } catch (err) {
-    console.debug('[WebRTC] getActiveVideoCodec error:', err);
+    // 5. Cơ chế dự phòng bắt buộc từ SDP (khi getStats() chưa kịp có codecId)
+    const sdpCodec = getSdpFallbackCodec();
+    if (sdpCodec) return sdpCodec;
   }
+
+  // 6. Nếu là luồng phát local nhưng chưa có peer kết nối (hoặc chưa có SDP), lấy codec ưu tiên đầu tiên từ capabilities
+  if (isLocal) {
+    try {
+      const preferred = await getStreamerCodecPreferences(hardwareCodecStage);
+      if (preferred && preferred.length > 0) {
+        const label = formatCodecLabel(preferred[0].mimeType, true);
+        if (label) return label;
+      }
+    } catch (e) {}
+  }
+
   return '';
 }
+
+export const getConnectionType = async (pc) => {
+  const info = await getActiveConnectionMode(pc);
+  return info?.label || '';
+};
 
 /**
  * Đọc thời gian trễ mạng (Round Trip Time) theo mili-giây từ RTCPeerConnection stats

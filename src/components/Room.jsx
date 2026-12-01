@@ -11,7 +11,7 @@ import {
   getSessionUid
 } from '../services/firebase';
 import { getIceServers, QUALITY_PRESETS, CONTENT_HINTS } from '../config';
-import { MeshManager, getActiveConnectionMode } from '../services/webrtc';
+import { MeshManager, getActiveConnectionMode, getActiveVideoCodec } from '../services/webrtc';
 import { audioController } from '../services/audio';
 import StreamPlayer from './StreamPlayer';
 import ControlBar from './ControlBar';
@@ -214,6 +214,8 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
 
   // Trạng thái tuyến kết nối mạng thực tế (IPv6 P2P, IPv4 P2P, Cloudflare TURN)
   const [connectionInfo, setConnectionInfo] = useState(null);
+  const [streamCodecs, setStreamCodecs] = useState({}); // { local?: string, [uid]: string }
+  const [streamConnectionTypes, setStreamConnectionTypes] = useState({}); // { local?: string, [uid]: string }
 
   // ICE Status
   const [iceConfig, setIceConfig] = useState({
@@ -459,8 +461,41 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
     const checkConnections = async () => {
       const mesh = meshManagerRef.current;
       if (!mesh) {
-        if (!isCancelled) setConnectionInfo(null);
+        if (!isCancelled) {
+          setConnectionInfo(null);
+          setStreamCodecs({});
+          setStreamConnectionTypes({});
+        }
         return;
+      }
+
+      // Cập nhật Codec & Loại kết nối cho cả luồng của chính mình (localStream) và luồng của bạn bè (remoteStreams)
+      const nextCodecs = {};
+      const nextConnTypes = {};
+      if (localStream) {
+        const localPc = mesh.getConnectedPeerConnection();
+        const [localCodec, localMode] = await Promise.all([
+          getActiveVideoCodec(localPc, { isLocal: true, hardwareCodecStage: mesh.hardwareCodecStage }),
+          localPc ? getActiveConnectionMode(localPc) : Promise.resolve(null)
+        ]);
+        if (localCodec) nextCodecs.local = localCodec;
+        if (localMode?.label) nextConnTypes.local = localMode.label;
+      }
+
+      for (const peerUid of Object.keys(remoteStreams || {})) {
+        const pc = mesh.getPeerConnection(peerUid);
+        if (!pc) continue;
+        const [codec, mode] = await Promise.all([
+          getActiveVideoCodec(pc, { isLocal: false }),
+          getActiveConnectionMode(pc)
+        ]);
+        if (codec) nextCodecs[peerUid] = codec;
+        if (mode?.label) nextConnTypes[peerUid] = mode.label;
+      }
+
+      if (!isCancelled) {
+        setStreamCodecs(nextCodecs);
+        setStreamConnectionTypes(nextConnTypes);
       }
 
       // Lấy danh sách các peer đang có kết nối WebRTC hoạt động
@@ -567,7 +602,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
       isCancelled = true;
       clearInterval(intervalId);
     };
-  }, [peers, spotlightId, myUid]);
+  }, [peers, spotlightId, myUid, localStream, remoteStreams]);
 
   // 3. Tự động đồng bộ lại luồng nếu peer đã bật Live (isSharing: true) trên Firebase nhưng Viewer chưa nhận được video track
   useEffect(() => {
@@ -960,6 +995,8 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 qualityLabel={spotlightStream.qualityLabel}
                 contentHintLabel={spotlightStream.contentHintLabel}
                 connectionState={spotlightStream.connectionState}
+                videoCodec={streamCodecs[spotlightStream.id] || ''}
+                connectionType={streamConnectionTypes[spotlightStream.id] || ''}
                 peerConnection={
                   spotlightStream.isLocal
                     ? meshManagerRef.current?.getConnectedPeerConnection()
@@ -986,6 +1023,8 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                       qualityLabel={s.qualityLabel}
                       contentHintLabel={s.contentHintLabel}
                       connectionState={s.connectionState}
+                      videoCodec={streamCodecs[s.id] || ''}
+                      connectionType={streamConnectionTypes[s.id] || ''}
                       peerConnection={
                         s.isLocal
                           ? meshManagerRef.current?.getConnectedPeerConnection()
@@ -1025,6 +1064,8 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 qualityLabel={activeStreams[0].qualityLabel}
                 contentHintLabel={activeStreams[0].contentHintLabel}
                 connectionState={activeStreams[0].connectionState}
+                videoCodec={streamCodecs[activeStreams[0].id] || ''}
+                connectionType={streamConnectionTypes[activeStreams[0].id] || ''}
                 peerConnection={
                   activeStreams[0].isLocal
                     ? meshManagerRef.current?.getConnectedPeerConnection()
@@ -1084,6 +1125,8 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 qualityLabel={activeStreams[1].qualityLabel}
                 contentHintLabel={activeStreams[1].contentHintLabel}
                 connectionState={activeStreams[1].connectionState}
+                videoCodec={streamCodecs[activeStreams[1].id] || ''}
+                connectionType={streamConnectionTypes[activeStreams[1].id] || ''}
                 peerConnection={
                   activeStreams[1].isLocal
                     ? meshManagerRef.current?.getConnectedPeerConnection()
@@ -1114,6 +1157,8 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 qualityLabel={s.qualityLabel}
                 contentHintLabel={s.contentHintLabel}
                 connectionState={s.connectionState}
+                videoCodec={streamCodecs[s.id] || ''}
+                connectionType={streamConnectionTypes[s.id] || ''}
                 peerConnection={
                   s.isLocal
                     ? meshManagerRef.current?.getConnectedPeerConnection()

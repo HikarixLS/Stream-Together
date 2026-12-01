@@ -12,6 +12,8 @@ export default function StreamPlayer({
   qualityLabel,
   contentHintLabel,
   connectionState = 'connected',
+  videoCodec = '',
+  connectionType = '',
   peerConnection = null,
   onStatsUpdate = null,
   onResetStream = null
@@ -92,15 +94,15 @@ export default function StreamPlayer({
       if (fps <= 0) fps = 60; // Mặc định chuẩn màn hình
 
       // Đọc Codec từ RTCPeerConnection (outbound-rtp hoặc inbound-rtp)
-      let currentCodec = '';
+      let currentCodec = videoCodec || '';
       let currentLatency = null;
-      if (peerConnection) {
+      if (peerConnection || isLocal) {
         try {
           const [codecRes, latencyRes] = await Promise.all([
-            getActiveVideoCodec(peerConnection),
-            getActiveLatencyMs(peerConnection)
+            getActiveVideoCodec(peerConnection, { isLocal }),
+            peerConnection ? getActiveLatencyMs(peerConnection) : Promise.resolve(null)
           ]);
-          currentCodec = codecRes;
+          if (codecRes) currentCodec = codecRes;
           currentLatency = latencyRes;
         } catch (e) {}
       }
@@ -394,6 +396,8 @@ export default function StreamPlayer({
     }, 1000);
   };
 
+  const displayCodec = videoCodec || streamStats.codec;
+
   return (
     <div
       ref={containerRef}
@@ -514,22 +518,16 @@ export default function StreamPlayer({
             </span>
           )}
 
-          {/* Hiển thị Độ phân giải thật & FPS & Codec & Latency */}
+          {/* Hiển thị Độ phân giải thật & FPS */}
           {streamStats.width > 0 ? (
             <span
               className="flex items-center gap-1.5 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-500/40 text-indigo-200"
-              title={`Độ phân giải thật: ${streamStats.width}×${streamStats.height} - Tần số quét: ${streamStats.fps} FPS${streamStats.codec ? ` - Codec: ${streamStats.codec}` : ''}${streamStats.latencyMs !== null ? ` - Trễ: ${streamStats.latencyMs}ms` : ''}`}
+              title={`Độ phân giải thật: ${streamStats.width}×${streamStats.height} - Tần số quét: ${streamStats.fps} FPS${displayCodec ? ` - Codec: ${displayCodec}` : ''}${streamStats.latencyMs !== null ? ` - Trễ: ${streamStats.latencyMs}ms` : ''}`}
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
               <span>{streamStats.width}×{streamStats.height}</span>
               <span className="text-indigo-400/60">@</span>
               <span className="text-emerald-400">{streamStats.fps}fps</span>
-              {streamStats.codec && (
-                <>
-                  <span className="text-indigo-400/60">•</span>
-                  <span className="text-amber-300 font-bold">{streamStats.codec}</span>
-                </>
-              )}
               {streamStats.latencyMs !== null && (
                 <>
                   <span className="text-indigo-400/60">•</span>
@@ -543,18 +541,35 @@ export default function StreamPlayer({
             </span>
           ) : null}
 
-          {!isLocal && connectionState && (
+          {/* Huy hiệu Codec (kèm tầng iGPU / dGPU) */}
+          {displayCodec && (
             <span
-              className={`text-[10px] font-medium border-l border-slate-700 pl-2 ${
-                connectionState === 'connected'
-                  ? 'text-emerald-400'
-                  : connectionState === 'failed'
-                  ? 'text-red-400'
-                  : 'text-amber-400'
-              }`}
-              title={`Trạng thái mạng P2P: ${connectionState}`}
+              className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/40 text-amber-200 shrink-0"
+              title={`Codec video đang chạy: ${displayCodec}`}
             >
-              {connectionState === 'connected' ? 'P2P Live' : connectionState === 'failed' ? 'Mạng yếu / NAT' : 'Đang nối'}
+              {displayCodec}
+            </span>
+          )}
+
+          {/* Huy hiệu Loại kết nối mạng (IPv6 P2P / IPv4 P2P / Cloudflare TURN) cho luồng từ người khác */}
+          {!isLocal && (connectionType || connectionState) && (
+            <span
+              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${
+                connectionType === 'IPv6 P2P'
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : connectionType === 'IPv4 P2P'
+                  ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                  : connectionType === 'Cloudflare TURN'
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                  : connectionState === 'connected'
+                  ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                  : connectionState === 'failed'
+                  ? 'bg-red-500/15 border-red-500/30 text-red-400'
+                  : 'bg-amber-500/15 border-amber-500/30 text-amber-400'
+              }`}
+              title={`Tuyến kết nối: ${connectionType || connectionState}`}
+            >
+              {connectionType || (connectionState === 'connected' ? 'P2P Live' : connectionState === 'failed' ? 'Mạng yếu / NAT' : 'Đang nối')}
             </span>
           )}
         </div>
