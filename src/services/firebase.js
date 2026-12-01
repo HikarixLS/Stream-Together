@@ -193,16 +193,60 @@ export async function updateRoomPassword(roomId, uid, newPassword) {
  * @param {string} preset
  * @param {string} hint
  */
-export async function updatePeerSharingStatus(roomId, uid, isSharing, preset = 'native', hint = 'detail') {
+export async function updatePeerSharingStatus(roomId, uid, isSharing, preset = 'native', hint = 'motion', extra = {}) {
   try {
     const peerRef = ref(db, `rooms/${roomId}/peers/${uid}`);
-    await update(peerRef, {
+    const payload = {
       isSharing: Boolean(isSharing),
       preset: String(preset || 'native'),
-      hint: String(hint || 'detail')
-    });
+      hint: String(hint || 'motion'),
+      streamType: isSharing ? String(extra.streamType || 'screen') : ''
+    };
+    if (extra.wpFileName !== undefined) {
+      payload.wpFileName = String(extra.wpFileName || '').slice(0, 100);
+    }
+    if (extra.wpIsPlaying !== undefined) {
+      payload.wpIsPlaying = Boolean(extra.wpIsPlaying);
+    }
+    if (typeof extra.wpCurrentTime === 'number' && Number.isFinite(extra.wpCurrentTime)) {
+      payload.wpCurrentTime = Number(extra.wpCurrentTime.toFixed(2));
+    }
+    if (typeof extra.wpDuration === 'number' && Number.isFinite(extra.wpDuration)) {
+      payload.wpDuration = Number(extra.wpDuration.toFixed(2));
+    }
+    if (typeof extra.wpUpdatedAt === 'number') {
+      payload.wpUpdatedAt = extra.wpUpdatedAt;
+    }
+    await update(peerRef, payload);
   } catch (err) {
     console.warn('[Firebase] Lỗi cập nhật trạng thái sharing:', err);
+  }
+}
+
+/**
+ * Đồng bộ trạng thái phát Watch Party (Play/Pause/Seek) cho phòng
+ */
+export async function updatePeerWatchPartyState(roomId, uid, state = {}) {
+  try {
+    const peerRef = ref(db, `rooms/${roomId}/peers/${uid}`);
+    const payload = {
+      wpUpdatedAt: Date.now()
+    };
+    if (state.isPlaying !== undefined) {
+      payload.wpIsPlaying = Boolean(state.isPlaying);
+    }
+    if (typeof state.currentTime === 'number' && Number.isFinite(state.currentTime)) {
+      payload.wpCurrentTime = Number(state.currentTime.toFixed(2));
+    }
+    if (state.fileName !== undefined) {
+      payload.wpFileName = String(state.fileName || '').slice(0, 100);
+    }
+    if (typeof state.duration === 'number' && Number.isFinite(state.duration)) {
+      payload.wpDuration = Number(state.duration.toFixed(2));
+    }
+    await update(peerRef, payload);
+  } catch (err) {
+    console.warn('[Firebase] Lỗi đồng bộ Watch Party:', err);
   }
 }
 

@@ -252,6 +252,80 @@ export const getConnectionType = async (pc) => {
   return info?.label || '';
 };
 
+const telemetryPrevBytesMap = new WeakMap();
+
+/**
+ * Đọc Telemetry chi tiết (Bitrate Mbps, Packet Loss %, RTT ms) từ RTCPeerConnection
+ * @param {RTCPeerConnection|null} pc
+ * @returns {Promise<{ bitrateMbps: number|null, packetLossPct: number|null, rttMs: number|null }>}
+ */
+export async function getDetailedTelemetry(pc) {
+  if (!pc || typeof pc.getStats !== 'function') {
+    return { bitrateMbps: null, packetLossPct: null, rttMs: null };
+  }
+  try {
+    const stats = await pc.getStats();
+    const now = performance.now();
+    let totalBytes = 0;
+    let foundRtp = false;
+    let packetsLost = 0;
+    let packetsTotal = 0;
+    let rttMs = null;
+
+    for (const report of stats.values()) {
+      if (
+        (report.type === 'outbound-rtp' || report.type === 'inbound-rtp') &&
+        (report.kind === 'video' || report.mediaType === 'video')
+      ) {
+        const bytes = report.type === 'outbound-rtp' ? (report.bytesSent || 0) : (report.bytesReceived || 0);
+        if (bytes > 0) {
+          totalBytes += bytes;
+          foundRtp = true;
+        }
+        if (report.type === 'inbound-rtp') {
+          packetsLost += report.packetsLost || 0;
+          packetsTotal += (report.packetsReceived || 0) + (report.packetsLost || 0);
+        }
+      } else if (report.type === 'remote-inbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) {
+        packetsLost += report.packetsLost || 0;
+        if (typeof report.fractionLost === 'number') {
+          packetsTotal = packetsTotal || 100;
+        }
+        if (typeof report.roundTripTime === 'number' && rttMs === null) {
+          rttMs = Math.round(report.roundTripTime * 1000);
+        }
+      } else if (
+        report.type === 'candidate-pair' &&
+        (report.state === 'succeeded' || report.nominated === true) &&
+        typeof report.currentRoundTripTime === 'number'
+      ) {
+        rttMs = Math.round(report.currentRoundTripTime * 1000);
+      }
+    }
+
+    let bitrateMbps = null;
+    if (foundRtp) {
+      const prev = telemetryPrevBytesMap.get(pc);
+      if (prev && now > prev.time) {
+        const deltaSec = (now - prev.time) / 1000;
+        const deltaBytes = Math.max(0, totalBytes - prev.bytes);
+        if (deltaSec >= 0.2) {
+          bitrateMbps = Number(((deltaBytes * 8) / deltaSec / 1_000_000).toFixed(2));
+        }
+      }
+      telemetryPrevBytesMap.set(pc, { bytes: totalBytes, time: now });
+    }
+
+    const packetLossPct = packetsTotal > 0
+      ? Number(Math.max(0, (packetsLost / packetsTotal) * 100).toFixed(2))
+      : 0;
+
+    return { bitrateMbps, packetLossPct, rttMs };
+  } catch (e) {
+    return { bitrateMbps: null, packetLossPct: null, rttMs: null };
+  }
+}
+
 /**
  * Đọc thời gian trễ mạng (Round Trip Time) theo mili-giây từ RTCPeerConnection stats
  * @param {RTCPeerConnection} pc
@@ -854,6 +928,15 @@ export class MeshManager {
     this.currentPresetKey = 'native';
     this.currentHintKey = 'motion';
     this.isScreenSharing = false;
+    this.streamType = null; // 'screen' | 'local-file' | null
+    this.localVideoElement = null;
+    this.localObjectUrl = null;
+    this.localAudioCtx = null;
+    this.localAudioSource = null;
+    this.localGainNode = null;
+    this.localMediaDest = null;
+    this.localFileName = '';
+    this.customBitrateMbps = 0; // 0 = Auto theo preset
     this.gpuInfo = detectActiveGpuAdapter();
     this.blockedSendMimeTypes = new Set();
     if (!this.gpuInfo.supportsHardwareAv1Encode) {
@@ -1439,6 +1522,7 @@ export class MeshManager {
     this.rawStream = stream;
     this.rawVideoTrack = stream.getVideoTracks()[0];
     this.isScreenSharing = true;
+    this.streamType = 'screen';
 
     if (this.rawVideoTrack) {
       this.rawVideoTrack.contentHint = 'motion';
@@ -1502,10 +1586,248 @@ export class MeshManager {
   }
 
   /**
-   * Dừng chia sẻ màn hình và dọn dẹp senders
+   * Phát trực tiếp file video cục bộ chuẩn gốc (Local File Watch Party):
+   * - Tạo <video> ẩn (không muted để Chromium vẫn xuất mẫu âm thanh)
+   * - Tách AudioContext thành 2 nhánh: MediaStreamAudioDestinationNode (gửi WebRTC) và GainNode (loa máy phát)
+   * - Lấy video track qua captureStream() / mozCaptureStream() và đẩy tới toàn bộ peer trong phòng
+   * @param {File} file
+   */
+  async startLocalVideoStream(file) {
+    if (!file) throw new Error('Không tìm thấy file video');
+
+    this.stopScreenShare();
+
+    const objectUrl = URL.createObjectURL(file);
+    const sourceVideo = document.createElement('video');
+    sourceVideo.playsInline = true;
+    sourceVideo.preload = 'auto';
+    sourceVideo.crossOrigin = 'anonymous';
+    sourceVideo.src = objectUrl;
+    // Giữ phần tử ẩn nhưng gắn vào DOM để Chromium không throttle giải mã
+    sourceVideo.style.position = 'fixed';
+    sourceVideo.style.left = '-9999px';
+    sourceVideo.style.top = '-9999px';
+    sourceVideo.style.width = '1px';
+    sourceVideo.style.height = '1px';
+    sourceVideo.style.opacity = '0';
+    sourceVideo.style.pointerEvents = 'none';
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.appendChild(sourceVideo);
+    }
+
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      sourceVideo.addEventListener('loadedmetadata', finish, { once: true });
+      sourceVideo.addEventListener('error', finish, { once: true });
+      setTimeout(finish, 3000);
+    });
+
+    const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
+    let audioCtx = null;
+    let sourceNode = null;
+    let localGain = null;
+    let mediaDest = null;
+
+    if (AudioCtxClass) {
+      audioCtx = new AudioCtxClass();
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume().catch(() => {});
+      }
+      sourceNode = audioCtx.createMediaElementSource(sourceVideo);
+      mediaDest = audioCtx.createMediaStreamDestination();
+      localGain = audioCtx.createGain();
+      localGain.gain.setValueAtTime(1.0, audioCtx.currentTime);
+
+      // Nhánh 1: Gửi qua WebRTC cho người xem
+      sourceNode.connect(mediaDest);
+      // Nhánh 2: Phát ra loa máy người phát (không bị lặp tiếng)
+      sourceNode.connect(localGain);
+      localGain.connect(audioCtx.destination);
+    }
+
+    await sourceVideo.play().catch(err => {
+      console.warn('[WebRTC] Local video autoplay warning:', err);
+    });
+
+    const captured =
+      typeof sourceVideo.captureStream === 'function'
+        ? sourceVideo.captureStream()
+        : (typeof sourceVideo.mozCaptureStream === 'function' ? sourceVideo.mozCaptureStream() : null);
+
+    if (!captured) {
+      try { URL.revokeObjectURL(objectUrl); } catch (e) {}
+      if (sourceVideo.parentNode) sourceVideo.parentNode.removeChild(sourceVideo);
+      if (audioCtx) audioCtx.close().catch(() => {});
+      throw new Error('Trình duyệt không hỗ trợ captureStream() cho file video cục bộ');
+    }
+
+    const videoTracks = captured.getVideoTracks();
+    const destAudioTracks = mediaDest?.stream ? mediaDest.stream.getAudioTracks() : captured.getAudioTracks();
+
+    this.localVideoElement = sourceVideo;
+    this.localObjectUrl = objectUrl;
+    this.localAudioCtx = audioCtx;
+    this.localAudioSource = sourceNode;
+    this.localGainNode = localGain;
+    this.localMediaDest = mediaDest;
+    this.localFileName = file.name || 'video';
+    this.rawStream = captured;
+    this.rawVideoTrack = videoTracks[0] || null;
+    this.isScreenSharing = true;
+    this.streamType = 'local-file';
+    this.currentHintKey = 'motion';
+
+    if (this.rawVideoTrack) {
+      this.rawVideoTrack.contentHint = 'motion';
+    }
+
+    this.localStream = new MediaStream([
+      ...(this.rawVideoTrack ? [this.rawVideoTrack] : []),
+      ...destAudioTracks
+    ]);
+
+    for (const [otherUid, peerEntry] of this.peers.entries()) {
+      const pc = peerEntry.pc;
+      if (pc.signalingState === 'closed') continue;
+
+      for (const track of this.localStream.getTracks()) {
+        const existingTr = peerEntry.outboundTransceivers?.[track.kind];
+        if (existingTr && !existingTr.stopped) {
+          try {
+            if (existingTr.direction !== 'sendonly') {
+              existingTr.direction = 'sendonly';
+            }
+            await existingTr.sender.replaceTrack(track);
+            if (typeof existingTr.sender.setStreams === 'function') {
+              existingTr.sender.setStreams(this.localStream);
+            }
+          } catch (e) {
+            const newTr = pc.addTransceiver(track, {
+              direction: 'sendonly',
+              streams: [this.localStream]
+            });
+            peerEntry.outboundTransceivers[track.kind] = newTr;
+          }
+        } else {
+          const tr = pc.addTransceiver(track, {
+            direction: 'sendonly',
+            streams: [this.localStream]
+          });
+          peerEntry.outboundTransceivers[track.kind] = tr;
+        }
+      }
+
+      await this._applyCodecPrefs(pc);
+      if (pc.signalingState === 'stable') {
+        await applyEncodingPreset(pc, this.currentPresetKey, 'motion');
+        if (this.customBitrateMbps > 0) {
+          await setSenderMaxBitrate(pc, this.customBitrateMbps * 1000000);
+        }
+      }
+
+      await this.syncPeerStream(otherUid);
+    }
+
+    this._startHardwareMonitor();
+
+    return {
+      stream: this.localStream,
+      videoElement: sourceVideo,
+      fileName: this.localFileName,
+      duration: Number.isFinite(sourceVideo.duration) ? sourceVideo.duration : 0
+    };
+  }
+
+  /**
+   * Điều chỉnh âm lượng loa cục bộ khi đang phát Watch Party (0.0 -> 4.0)
+   */
+  setLocalFileVolume(volumeRatio) {
+    if (!this.localGainNode || !this.localAudioCtx) return;
+    if (this.localAudioCtx.state === 'suspended') {
+      this.localAudioCtx.resume().catch(() => {});
+    }
+    const clamped = Math.max(0, Math.min(4.0, Number(volumeRatio) || 0));
+    this.localGainNode.gain.setValueAtTime(clamped, this.localAudioCtx.currentTime);
+  }
+
+  /**
+   * Điều khiển Play / Pause / Seek trên thẻ <video> nguồn của Watch Party
+   */
+  async controlLocalFile({ isPlaying, currentTime } = {}) {
+    const vid = this.localVideoElement;
+    if (!vid) return;
+    if (typeof currentTime === 'number' && Number.isFinite(currentTime)) {
+      vid.currentTime = Math.max(0, Math.min(vid.duration || currentTime, currentTime));
+    }
+    if (typeof isPlaying === 'boolean') {
+      if (isPlaying) {
+        if (this.localAudioCtx && this.localAudioCtx.state === 'suspended') {
+          await this.localAudioCtx.resume().catch(() => {});
+        }
+        await vid.play().catch(() => {});
+      } else {
+        vid.pause();
+      }
+    }
+  }
+
+  /**
+   * Chỉnh trực tiếp giới hạn Bitrate (Mbps) trên mọi kết nối đang phát (0 = Auto theo preset)
+   */
+  async setCustomBitrate(mbps) {
+    this.customBitrateMbps = Number(mbps) || 0;
+    for (const peerEntry of this.peers.values()) {
+      const pc = peerEntry.pc;
+      if (!pc || pc.signalingState === 'closed') continue;
+      if (this.customBitrateMbps > 0) {
+        await setSenderMaxBitrate(pc, this.customBitrateMbps * 1000000);
+      } else if (pc.signalingState === 'stable') {
+        await applyEncodingPreset(pc, this.currentPresetKey, this.currentHintKey);
+      }
+    }
+  }
+
+  /**
+   * Dừng chia sẻ màn hình / Watch Party và dọn dẹp tài nguyên
    */
   stopScreenShare() {
     this._stopHardwareMonitor();
+    if (this.localVideoElement) {
+      try {
+        this.localVideoElement.pause();
+        this.localVideoElement.removeAttribute('src');
+        this.localVideoElement.load();
+        if (this.localVideoElement.parentNode) {
+          this.localVideoElement.parentNode.removeChild(this.localVideoElement);
+        }
+      } catch (e) {}
+      this.localVideoElement = null;
+    }
+    if (this.localObjectUrl) {
+      try {
+        URL.revokeObjectURL(this.localObjectUrl);
+      } catch (e) {}
+      this.localObjectUrl = null;
+    }
+    if (this.localAudioCtx) {
+      try {
+        this.localAudioSource?.disconnect();
+        this.localGainNode?.disconnect();
+        this.localMediaDest?.disconnect();
+      } catch (e) {}
+      this.localAudioCtx.close().catch(() => {});
+      this.localAudioCtx = null;
+      this.localAudioSource = null;
+      this.localGainNode = null;
+      this.localMediaDest = null;
+    }
+    this.localFileName = '';
+    this.streamType = null;
     if (this.rawStream) {
       this.rawStream.getTracks().forEach(track => {
         try {

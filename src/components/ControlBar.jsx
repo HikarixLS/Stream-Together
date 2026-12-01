@@ -20,7 +20,8 @@ import {
   Monitor,
   Zap,
   Shield,
-  Wifi
+  Wifi,
+  Film
 } from 'lucide-react';
 import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
 
@@ -32,7 +33,10 @@ export default function ControlBar({
   roomPassword = '',
   onOpenPasswordModal,
   isScreenSharing,
+  isLocalFileSharing = false,
   onToggleScreenShare,
+  onSelectLocalVideoFile,
+  onStopLocalVideoFile,
   currentPreset,
   onChangePreset,
   currentHint,
@@ -50,6 +54,7 @@ export default function ControlBar({
 
   const membersRef = useRef(null);
   const inviteRef = useRef(null);
+  const fileInputRef = useRef(null);
 
   // Đóng popover khi bấm ra ngoài
   useEffect(() => {
@@ -275,17 +280,17 @@ export default function ControlBar({
           <button
             onClick={onToggleScreenShare}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-lg active:scale-95 ${
-              isScreenSharing
+              isScreenSharing && !isLocalFileSharing
                 ? 'bg-red-600 hover:bg-red-500 text-white shadow-red-600/20'
                 : 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-600/25 ring-1 ring-indigo-400/30'
             }`}
             title={
-              isScreenSharing
+              isScreenSharing && !isLocalFileSharing
                 ? 'Dừng chia sẻ màn hình'
                 : 'Chia sẻ màn hình (Mẹo: Chọn Cửa sổ → tích Chia sẻ âm thanh cửa sổ → bấm Ẩn thanh nổi để Fullscreen sạch và không lọt tiếng Discord/app nền)'
             }
           >
-            {isScreenSharing ? (
+            {isScreenSharing && !isLocalFileSharing ? (
               <>
                 <TvMinimalPlay className="w-4 h-4" />
                 <span>Dừng chia sẻ</span>
@@ -296,6 +301,39 @@ export default function ControlBar({
                 <span>Chia sẻ màn hình</span>
               </>
             )}
+          </button>
+
+          {/* Nút Phát file video (Local File Watch Party) */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="video/*,.mp4,.mkv,.webm,.mov"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file && typeof onSelectLocalVideoFile === 'function') {
+                onSelectLocalVideoFile(file);
+              }
+              e.target.value = '';
+            }}
+          />
+          <button
+            onClick={() => {
+              if (isLocalFileSharing && typeof onStopLocalVideoFile === 'function') {
+                onStopLocalVideoFile();
+              } else {
+                fileInputRef.current?.click();
+              }
+            }}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-all active:scale-95 ${
+              isLocalFileSharing
+                ? 'bg-red-600/90 hover:bg-red-500 text-white border-red-400/40 shadow-lg shadow-red-600/20'
+                : 'bg-slate-900 border-slate-800 hover:border-indigo-500/50 text-slate-200 hover:text-white'
+            }`}
+            title={isLocalFileSharing ? 'Dừng phát file video Watch Party' : 'Phát file video cục bộ chuẩn gốc (MP4, MKV, WebM, MOV)'}
+          >
+            <Film className={`w-4 h-4 ${isLocalFileSharing ? 'text-white' : 'text-emerald-400'}`} />
+            <span className="hidden sm:inline">{isLocalFileSharing ? 'Dừng phát file' : 'Phát file video'}</span>
           </button>
 
           {/* Nút Cài đặt Chất lượng Stream */}

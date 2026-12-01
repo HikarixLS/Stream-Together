@@ -1,6 +1,30 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Volume2, VolumeX, Maximize, Minimize, RotateCcw, Monitor, Play, Loader2, Wifi, AlertTriangle, Sparkles } from 'lucide-react';
-import { getActiveVideoCodec, getActiveLatencyMs } from '../services/webrtc';
+import {
+  Volume2,
+  VolumeX,
+  Maximize,
+  Minimize,
+  RotateCcw,
+  Monitor,
+  Play,
+  Pause,
+  Loader2,
+  AlertTriangle,
+  Sparkles,
+  Film,
+  Moon,
+  Wand2,
+  Activity,
+  PictureInPicture2
+} from 'lucide-react';
+import { getActiveVideoCodec, getActiveLatencyMs, getDetailedTelemetry } from '../services/webrtc';
+
+function formatTimeMMSS(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
 
 export default function StreamPlayer({
   id,
@@ -14,6 +38,12 @@ export default function StreamPlayer({
   connectionState = 'connected',
   videoCodec = '',
   connectionType = '',
+  streamType = 'screen',
+  watchPartyState = null,
+  onWatchPartyControl = null,
+  onLocalFileVolumeChange = null,
+  customBitrateMbps = 0,
+  onCustomBitrateChange = null,
   peerConnection = null,
   onStatsUpdate = null,
   onResetStream = null
@@ -22,11 +52,20 @@ export default function StreamPlayer({
   const containerRef = useRef(null);
   const idleTimerRef = useRef(null);
   const audioPipelineRef = useRef(null); // { ctx, source, gainNode, compressor }
+  const pipWindowRef = useRef(null);
 
   const [volume, setVolume] = useState(100); // 0% -> 400%
+  const [localFileVolume, setLocalFileVolume] = useState(100); // 0% -> 400% loa cục bộ
   const [isMuted, setIsMuted] = useState(false);
   const [ambientEnabled, setAmbientEnabled] = useState(true);
   const [ambientColor, setAmbientColor] = useState('99, 102, 241'); // RGB mặc định (indigo-500)
+  const [nightVisionEnabled, setNightVisionEnabled] = useState(false);
+  const [sharpenEnabled, setSharpenEnabled] = useState(false);
+  const [showTelemetry, setShowTelemetry] = useState(false);
+  const [telemetry, setTelemetry] = useState({ bitrateMbps: null, packetLossPct: null, rttMs: null });
+  const [isPipActive, setIsPipActive] = useState(false);
+  const [seekDraft, setSeekDraft] = useState(null);
+  const [nowTick, setNowTick] = useState(Date.now());
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isIdleHidden, setIsIdleHidden] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
@@ -98,12 +137,14 @@ export default function StreamPlayer({
       let currentLatency = null;
       if (peerConnection || isLocal) {
         try {
-          const [codecRes, latencyRes] = await Promise.all([
+          const [codecRes, latencyRes, telemetryRes] = await Promise.all([
             getActiveVideoCodec(peerConnection, { isLocal }),
-            peerConnection ? getActiveLatencyMs(peerConnection) : Promise.resolve(null)
+            peerConnection ? getActiveLatencyMs(peerConnection) : Promise.resolve(null),
+            peerConnection ? getDetailedTelemetry(peerConnection) : Promise.resolve({ bitrateMbps: null, packetLossPct: null, rttMs: null })
           ]);
           if (codecRes) currentCodec = codecRes;
           currentLatency = latencyRes;
+          setTelemetry(telemetryRes);
         } catch (e) {}
       }
 
@@ -398,6 +439,119 @@ export default function StreamPlayer({
 
   const displayCodec = videoCodec || streamStats.codec;
 
+  // Cập nhật đồng hồ Watch Party mỗi 500ms để thanh tua mượt cho cả người xem
+  useEffect(() => {
+    if (streamType !== 'local-file' || !watchPartyState?.isPlaying) return;
+    const t = setInterval(() => setNowTick(Date.now()), 500);
+    return () => clearInterval(t);
+  }, [streamType, watchPartyState?.isPlaying]);
+
+  // Đóng Document Picture-in-Picture khi component unmount
+  useEffect(() => {
+    return () => {
+      if (pipWindowRef.current && !pipWindowRef.current.closed) {
+        try {
+          pipWindowRef.current.close();
+        } catch (e) {}
+      }
+    };
+  }, []);
+
+  // Document Picture-in-Picture (Chromium 116+) với fallback Video PiP
+  const handleTogglePip = async (e) => {
+    e.stopPropagation();
+    const video = videoRef.current;
+    if (!video || !stream) return;
+
+    if (pipWindowRef.current && !pipWindowRef.current.closed) {
+      pipWindowRef.current.close();
+      pipWindowRef.current = null;
+      setIsPipActive(false);
+      return;
+    }
+
+    if ('documentPictureInPicture' in window) {
+      try {
+        const pipWin = await window.documentPictureInPicture.requestWindow({
+          width: 640,
+          height: 360
+        });
+        pipWindowRef.current = pipWin;
+        setIsPipActive(true);
+
+        pipWin.document.body.style.margin = '0';
+        pipWin.document.body.style.backgroundColor = '#020617';
+        pipWin.document.body.style.display = 'flex';
+        pipWin.document.body.style.flexDirection = 'column';
+        pipWin.document.body.style.height = '100vh';
+        pipWin.document.body.style.overflow = 'hidden';
+        pipWin.document.body.style.fontFamily = 'system-ui, sans-serif';
+
+        const pipVideo = pipWin.document.createElement('video');
+        pipVideo.srcObject = stream;
+        pipVideo.autoplay = true;
+        pipVideo.playsInline = true;
+        pipVideo.muted = true;
+        pipVideo.style.width = '100%';
+        pipVideo.style.height = '100%';
+        pipVideo.style.objectFit = 'contain';
+        pipVideo.style.backgroundColor = '#000';
+        pipWin.document.body.appendChild(pipVideo);
+        pipVideo.play().catch(() => {});
+
+        const labelBar = pipWin.document.createElement('div');
+        labelBar.textContent = `${isLocal ? 'Màn hình của bạn' : name}${displayCodec ? ` • ${displayCodec}` : ''}`;
+        labelBar.style.position = 'fixed';
+        labelBar.style.top = '8px';
+        labelBar.style.left = '8px';
+        labelBar.style.padding = '4px 10px';
+        labelBar.style.borderRadius = '9999px';
+        labelBar.style.background = 'rgba(2, 6, 23, 0.85)';
+        labelBar.style.border = '1px solid rgba(51, 65, 85, 0.8)';
+        labelBar.style.color = '#e2e8f0';
+        labelBar.style.fontSize = '11px';
+        labelBar.style.fontWeight = '600';
+        labelBar.style.pointerEvents = 'none';
+        pipWin.document.body.appendChild(labelBar);
+
+        pipWin.addEventListener('pagehide', () => {
+          pipWindowRef.current = null;
+          setIsPipActive(false);
+        });
+        return;
+      } catch (err) {
+        console.warn('[StreamPlayer] Document PiP fallback:', err);
+      }
+    }
+
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+        setIsPipActive(false);
+      } else if (typeof video.requestPictureInPicture === 'function') {
+        await video.requestPictureInPicture();
+        setIsPipActive(true);
+      }
+    } catch (err) {
+      console.warn('[StreamPlayer] Video PiP error:', err);
+    }
+  };
+
+  const wpDuration = watchPartyState?.duration || 0;
+  const wpBaseTime = watchPartyState?.currentTime || 0;
+  const wpElapsed = watchPartyState?.isPlaying && watchPartyState?.updatedAt
+    ? Math.max(0, (nowTick - watchPartyState.updatedAt) / 1000)
+    : 0;
+  const syncedCurrentTime = wpDuration > 0
+    ? Math.min(wpDuration, wpBaseTime + wpElapsed)
+    : (wpBaseTime + wpElapsed);
+  const displayMediaTime = seekDraft !== null ? seekDraft : syncedCurrentTime;
+
+  const videoFilter = [
+    nightVisionEnabled ? 'brightness(1.35) contrast(1.18) saturate(1.08)' : '',
+    sharpenEnabled ? 'url(#stream-together-sharpen)' : ''
+  ].filter(Boolean).join(' ') || 'none';
+
   return (
     <div
       ref={containerRef}
@@ -418,12 +572,20 @@ export default function StreamPlayer({
           : 'w-full h-full min-h-[260px] border-slate-800 hover:border-slate-700'
       }`}
     >
+      {/* SVG Filter cho bộ lọc Tăng độ sắc nét (Sharpen) */}
+      <svg width="0" height="0" className="hidden" aria-hidden="true">
+        <filter id="stream-together-sharpen">
+          <feConvolveMatrix order="3" preserveAlpha="true" kernelMatrix="0 -0.35 0 -0.35 2.4 -0.35 0 -0.35 0" />
+        </filter>
+      </svg>
+
       {/* Video Element: Luôn muted để trình duyệt không bao giờ chặn autoplay gây đen màn hình */}
       <video
         ref={videoRef}
         autoPlay
         playsInline
         muted
+        style={{ filter: videoFilter }}
         onLoadedMetadata={() => {
           if (videoRef.current) {
             videoRef.current.play().catch(() => {});
@@ -574,8 +736,38 @@ export default function StreamPlayer({
           )}
         </div>
 
-        {/* Nút Ambient Light, Reset Stream & Fullscreen */}
-        <div className="flex items-center gap-1.5 pointer-events-auto bg-slate-950/90 p-1 rounded-full border border-slate-800">
+        {/* Nút Bộ lọc, Telemetry, PiP, Ambient Light, Reset Stream & Fullscreen */}
+        <div className="flex items-center gap-1 pointer-events-auto bg-slate-950/90 p-1 rounded-full border border-slate-800">
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setNightVisionEnabled(prev => !prev);
+            }}
+            title={nightVisionEnabled ? 'Tắt kích sáng vùng tối (Night Vision)' : 'Bật kích sáng vùng tối (Night Vision)'}
+            className={`p-1.5 rounded-full transition-colors active:scale-95 ${
+              nightVisionEnabled
+                ? 'text-amber-300 bg-amber-500/20 hover:bg-amber-500/30'
+                : 'text-slate-400 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <Moon className="w-4 h-4" />
+          </button>
+
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setSharpenEnabled(prev => !prev);
+            }}
+            title={sharpenEnabled ? 'Tắt tăng độ sắc nét (Sharpen)' : 'Bật tăng độ sắc nét (Sharpen)'}
+            className={`p-1.5 rounded-full transition-colors active:scale-95 ${
+              sharpenEnabled
+                ? 'text-cyan-300 bg-cyan-500/20 hover:bg-cyan-500/30'
+                : 'text-slate-400 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <Wand2 className="w-4 h-4" />
+          </button>
+
           <button
             onClick={(e) => {
               e.stopPropagation();
@@ -589,6 +781,33 @@ export default function StreamPlayer({
             }`}
           >
             <Sparkles className="w-4 h-4" />
+          </button>
+
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowTelemetry(prev => !prev);
+            }}
+            title="Bật/Tắt Telemetry HUD & Chỉnh Bitrate"
+            className={`p-1.5 rounded-full transition-colors active:scale-95 ${
+              showTelemetry
+                ? 'text-emerald-300 bg-emerald-500/20 hover:bg-emerald-500/30'
+                : 'text-slate-400 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <Activity className="w-4 h-4" />
+          </button>
+
+          <button
+            onClick={handleTogglePip}
+            title={isPipActive ? 'Đóng Picture-in-Picture' : 'Mở cửa sổ nổi (Document Picture-in-Picture)'}
+            className={`p-1.5 rounded-full transition-colors active:scale-95 ${
+              isPipActive
+                ? 'text-indigo-300 bg-indigo-500/20 hover:bg-indigo-500/30'
+                : 'text-slate-400 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <PictureInPicture2 className="w-4 h-4" />
           </button>
 
           <button
@@ -610,14 +829,161 @@ export default function StreamPlayer({
         </div>
       </div>
 
-      {/* Footer Overlay: Bộ chỉnh âm lượng 0% - 200% (Cho Viewer) hoặc Trạng thái phát (Cho Streamer) */}
+      {/* Telemetry HUD & Chỉnh Bitrate */}
+      {showTelemetry && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute top-14 right-3 z-20 w-64 bg-slate-950/95 border border-slate-800 rounded-2xl p-3 shadow-2xl text-[11px] font-mono text-slate-200 space-y-2 pointer-events-auto"
+        >
+          <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
+            <span className="font-bold text-emerald-400 flex items-center gap-1.5">
+              <Activity className="w-3.5 h-3.5" />
+              Telemetry HUD
+            </span>
+            <span className="text-slate-400">{displayCodec || 'Auto'}</span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <div className="bg-slate-900/80 rounded-lg px-2 py-1">
+              <div className="text-[10px] text-slate-400">Bitrate</div>
+              <div className="font-bold text-indigo-300">
+                {telemetry.bitrateMbps !== null ? `${telemetry.bitrateMbps} Mbps` : 'Đang đo...'}
+              </div>
+            </div>
+            <div className="bg-slate-900/80 rounded-lg px-2 py-1">
+              <div className="text-[10px] text-slate-400">Packet Loss</div>
+              <div className={`font-bold ${telemetry.packetLossPct > 1 ? 'text-red-400' : 'text-emerald-400'}`}>
+                {telemetry.packetLossPct !== null ? `${telemetry.packetLossPct}%` : '0%'}
+              </div>
+            </div>
+            <div className="bg-slate-900/80 rounded-lg px-2 py-1">
+              <div className="text-[10px] text-slate-400">Độ phân giải</div>
+              <div className="font-bold text-slate-200">
+                {streamStats.width > 0 ? `${streamStats.width}×${streamStats.height}` : '--'}
+              </div>
+            </div>
+            <div className="bg-slate-900/80 rounded-lg px-2 py-1">
+              <div className="text-[10px] text-slate-400">FPS / RTT</div>
+              <div className="font-bold text-cyan-300">
+                {streamStats.fps || '--'} / {telemetry.rttMs !== null ? `${telemetry.rttMs}ms` : '--'}
+              </div>
+            </div>
+          </div>
+
+          {isLocal && typeof onCustomBitrateChange === 'function' && (
+            <div className="pt-1 border-t border-slate-800">
+              <div className="text-[10px] text-slate-400 mb-1.5">Chỉnh Bitrate phát trực tiếp:</div>
+              <div className="flex flex-wrap gap-1">
+                {[
+                  { label: 'Auto', val: 0 },
+                  { label: '4M', val: 4 },
+                  { label: '8M', val: 8 },
+                  { label: '12M', val: 12 },
+                  { label: '20M', val: 20 },
+                  { label: '30M', val: 30 }
+                ].map(opt => (
+                  <button
+                    key={opt.val}
+                    onClick={() => onCustomBitrateChange(opt.val)}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-colors ${
+                      customBitrateMbps === opt.val
+                        ? 'bg-indigo-600 border-indigo-400 text-white'
+                        : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Footer Overlay: Watch Party Media Bar (nếu local-file) + Bộ chỉnh âm lượng 0% - 400% */}
       <div
-        className={`absolute bottom-3 left-3 right-3 flex items-center justify-between transition-opacity duration-200 z-10 ${
+        className={`absolute bottom-3 left-3 right-3 flex flex-col gap-2 transition-opacity duration-200 z-10 ${
           isFullscreen && isIdleHidden
             ? 'opacity-0 pointer-events-none'
+            : streamType === 'local-file'
+            ? 'opacity-95 group-hover:opacity-100 pointer-events-auto'
             : 'opacity-0 group-hover:opacity-100 pointer-events-auto'
         }`}
       >
+        {streamType === 'local-file' && watchPartyState && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex items-center gap-3 bg-slate-950/95 px-3.5 py-2 rounded-xl border border-emerald-500/30 shadow-lg"
+          >
+            {isLocal && typeof onWatchPartyControl === 'function' ? (
+              <button
+                onClick={() => onWatchPartyControl({ isPlaying: !watchPartyState.isPlaying })}
+                className="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors shrink-0"
+                title={watchPartyState.isPlaying ? 'Tạm dừng' : 'Phát tiếp'}
+              >
+                {watchPartyState.isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              </button>
+            ) : (
+              <span className="p-1.5 rounded-lg bg-emerald-500/15 text-emerald-400 shrink-0">
+                <Film className="w-3.5 h-3.5" />
+              </span>
+            )}
+
+            <div className="flex-1 min-w-0 flex items-center gap-2.5">
+              <input
+                type="range"
+                min={0}
+                max={wpDuration || 100}
+                step={0.5}
+                disabled={!isLocal || !wpDuration}
+                value={Math.min(wpDuration || 100, displayMediaTime)}
+                onChange={(e) => setSeekDraft(parseFloat(e.target.value))}
+                onMouseUp={(e) => {
+                  const val = parseFloat(e.currentTarget.value);
+                  setSeekDraft(null);
+                  if (isLocal && onWatchPartyControl) onWatchPartyControl({ currentTime: val });
+                }}
+                onTouchEnd={(e) => {
+                  const val = parseFloat(e.currentTarget.value);
+                  setSeekDraft(null);
+                  if (isLocal && onWatchPartyControl) onWatchPartyControl({ currentTime: val });
+                }}
+                className="flex-1 h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-emerald-400 disabled:cursor-default"
+              />
+              <span className="text-[11px] font-mono text-slate-300 shrink-0">
+                {formatTimeMMSS(displayMediaTime)} / {formatTimeMMSS(wpDuration)}
+              </span>
+            </div>
+
+            {watchPartyState.fileName && (
+              <span className="hidden md:inline-block text-[11px] text-emerald-300 font-medium truncate max-w-[160px]" title={watchPartyState.fileName}>
+                {watchPartyState.fileName}
+              </span>
+            )}
+
+            {isLocal && typeof onLocalFileVolumeChange === 'function' && (
+              <div className="hidden sm:flex items-center gap-1.5 border-l border-slate-800 pl-2.5">
+                <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
+                <input
+                  type="range"
+                  min="0"
+                  max="400"
+                  step="5"
+                  value={localFileVolume}
+                  onChange={(e) => {
+                    const v = parseInt(e.target.value, 10);
+                    setLocalFileVolume(v);
+                    onLocalFileVolumeChange(v);
+                  }}
+                  className="w-16 h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-emerald-400"
+                  title={`Âm lượng loa máy phát: ${localFileVolume}%`}
+                />
+                <span className="text-[10px] font-mono text-slate-300 w-9 text-right">{localFileVolume}%</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="flex items-center justify-between">
         {!isLocal ? (
           <div className="flex items-center gap-2.5">
             <div className="flex items-center gap-2.5 bg-slate-950/90 px-3.5 py-2 rounded-xl border border-slate-800/80">
@@ -724,6 +1090,7 @@ export default function StreamPlayer({
             <span>{contentHintLabel}</span>
           </div>
         )}
+        </div>
       </div>
     </div>
   );

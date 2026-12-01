@@ -4,6 +4,7 @@ import {
   registerPeer,
   listenToPeers,
   updatePeerSharingStatus,
+  updatePeerWatchPartyState,
   updatePeerAdminStatus,
   leaveRoom,
   inspectRoom,
@@ -17,7 +18,7 @@ import StreamPlayer from './StreamPlayer';
 import ControlBar from './ControlBar';
 import QualitySettingsModal from './QualitySettingsModal';
 import AdminPasswordModal from './AdminPasswordModal';
-import { Tv, Sparkles, AlertCircle, Info, Lock, Key, ArrowRight } from 'lucide-react';
+import { Tv, Sparkles, AlertCircle, Info, Lock, Key, ArrowRight, Film } from 'lucide-react';
 
 export default function Room({ roomId, userName, isCreator = false, initialPassword = '', onLeave }) {
   // Dùng chung session UID duy nhất trong cả phiên làm việc (sessionStorage)
@@ -216,6 +217,11 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
   const [connectionInfo, setConnectionInfo] = useState(null);
   const [streamCodecs, setStreamCodecs] = useState({}); // { local?: string, [uid]: string }
   const [streamConnectionTypes, setStreamConnectionTypes] = useState({}); // { local?: string, [uid]: string }
+  const [localStreamType, setLocalStreamType] = useState(null); // 'screen' | 'local-file' | null
+  const [localWatchParty, setLocalWatchParty] = useState(null); // { fileName, isPlaying, currentTime, duration, updatedAt }
+  const [isDragOverStage, setIsDragOverStage] = useState(false);
+  const [customBitrateMbps, setCustomBitrateMbps] = useState(0);
+  const watchPartyCleanupRef = useRef(null);
 
   // ICE Status
   const [iceConfig, setIceConfig] = useState({
@@ -721,11 +727,17 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
   // Xử lý Bắt đầu / Dừng chia sẻ màn hình
   const handleToggleScreenShare = async () => {
     if (isScreenSharing) {
+      if (watchPartyCleanupRef.current) {
+        watchPartyCleanupRef.current();
+        watchPartyCleanupRef.current = null;
+      }
       if (meshManagerRef.current) {
         meshManagerRef.current.stopScreenShare();
       }
       setLocalStream(null);
       setIsScreenSharing(false);
+      setLocalStreamType(null);
+      setLocalWatchParty(null);
       await updatePeerSharingStatus(roomId, myUid, false);
       if (spotlightId === 'local') {
         setSpotlightId(null);
@@ -738,7 +750,9 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         const stream = await meshManagerRef.current.startScreenShare(currentPreset, currentHint);
         setLocalStream(stream);
         setIsScreenSharing(true);
-        await updatePeerSharingStatus(roomId, myUid, true, currentPreset, currentHint);
+        setLocalStreamType('screen');
+        setLocalWatchParty(null);
+        await updatePeerSharingStatus(roomId, myUid, true, currentPreset, currentHint, { streamType: 'screen' });
 
         const videoTrack = stream.getVideoTracks()[0];
         if (videoTrack) {
@@ -755,6 +769,130 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
           setErrorMessage('Không thể khởi chạy chia sẻ màn hình: ' + err.message);
         }
       }
+    }
+  };
+
+  // Phát trực tiếp file video cục bộ chuẩn gốc (Local File Watch Party)
+  const handleStartLocalVideoFile = async (file) => {
+    if (!file || !meshManagerRef.current) return;
+    try {
+      setErrorMessage('');
+      if (watchPartyCleanupRef.current) {
+        watchPartyCleanupRef.current();
+        watchPartyCleanupRef.current = null;
+      }
+
+      const { stream, videoElement, fileName, duration } = await meshManagerRef.current.startLocalVideoStream(file);
+      const initialState = {
+        fileName,
+        isPlaying: !videoElement.paused,
+        currentTime: videoElement.currentTime || 0,
+        duration: duration || 0,
+        updatedAt: Date.now()
+      };
+
+      setLocalStream(stream);
+      setIsScreenSharing(true);
+      setLocalStreamType('local-file');
+      setLocalWatchParty(initialState);
+      setCurrentHint('motion');
+
+      await updatePeerSharingStatus(roomId, myUid, true, currentPreset, 'motion', {
+        streamType: 'local-file',
+        wpFileName: fileName,
+        wpIsPlaying: initialState.isPlaying,
+        wpCurrentTime: initialState.currentTime,
+        wpDuration: initialState.duration,
+        wpUpdatedAt: initialState.updatedAt
+      });
+
+      let lastFirebaseSync = 0;
+      const syncState = (force = false) => {
+        const now = Date.now();
+        const nextState = {
+          fileName,
+          isPlaying: !videoElement.paused,
+          currentTime: videoElement.currentTime || 0,
+          duration: Number.isFinite(videoElement.duration) ? videoElement.duration : duration || 0,
+          updatedAt: now
+        };
+        setLocalWatchParty(nextState);
+        if (force || now - lastFirebaseSync >= 1500) {
+          lastFirebaseSync = now;
+          updatePeerWatchPartyState(roomId, myUid, nextState);
+        }
+      };
+
+      const onTimeUpdate = () => syncState(false);
+      const onPlay = () => syncState(true);
+      const onPause = () => syncState(true);
+      const onSeeked = () => syncState(true);
+      const onLoadedMetadata = () => syncState(true);
+
+      videoElement.addEventListener('timeupdate', onTimeUpdate);
+      videoElement.addEventListener('play', onPlay);
+      videoElement.addEventListener('pause', onPause);
+      videoElement.addEventListener('seeked', onSeeked);
+      videoElement.addEventListener('loadedmetadata', onLoadedMetadata);
+
+      watchPartyCleanupRef.current = () => {
+        videoElement.removeEventListener('timeupdate', onTimeUpdate);
+        videoElement.removeEventListener('play', onPlay);
+        videoElement.removeEventListener('pause', onPause);
+        videoElement.removeEventListener('seeked', onSeeked);
+        videoElement.removeEventListener('loadedmetadata', onLoadedMetadata);
+      };
+    } catch (err) {
+      console.error('Local file Watch Party error:', err);
+      setErrorMessage(err.message || 'Không thể phát file video cục bộ này.');
+    }
+  };
+
+  const handleStopLocalVideoFile = async () => {
+    if (watchPartyCleanupRef.current) {
+      watchPartyCleanupRef.current();
+      watchPartyCleanupRef.current = null;
+    }
+    if (meshManagerRef.current) {
+      meshManagerRef.current.stopScreenShare();
+    }
+    setLocalStream(null);
+    setIsScreenSharing(false);
+    setLocalStreamType(null);
+    setLocalWatchParty(null);
+    await updatePeerSharingStatus(roomId, myUid, false);
+    if (spotlightId === 'local') {
+      setSpotlightId(null);
+    }
+  };
+
+  const handleWatchPartyControl = async ({ isPlaying, currentTime }) => {
+    if (!meshManagerRef.current || localStreamType !== 'local-file') return;
+    await meshManagerRef.current.controlLocalFile({ isPlaying, currentTime });
+    const vid = meshManagerRef.current.localVideoElement;
+    if (vid) {
+      const nextState = {
+        fileName: meshManagerRef.current.localFileName || localWatchParty?.fileName || '',
+        isPlaying: !vid.paused,
+        currentTime: vid.currentTime || 0,
+        duration: Number.isFinite(vid.duration) ? vid.duration : (localWatchParty?.duration || 0),
+        updatedAt: Date.now()
+      };
+      setLocalWatchParty(nextState);
+      await updatePeerWatchPartyState(roomId, myUid, nextState);
+    }
+  };
+
+  const handleLocalFileVolumeChange = (volumePct) => {
+    if (meshManagerRef.current) {
+      meshManagerRef.current.setLocalFileVolume((Number(volumePct) || 0) / 100);
+    }
+  };
+
+  const handleCustomBitrateChange = async (mbps) => {
+    setCustomBitrateMbps(mbps);
+    if (meshManagerRef.current) {
+      await meshManagerRef.current.setCustomBitrate(mbps);
     }
   };
 
@@ -890,6 +1028,8 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
       isLocal: true,
       name: userName,
       stream: localStream,
+      streamType: localStreamType || 'screen',
+      watchPartyState: localStreamType === 'local-file' ? localWatchParty : null,
       qualityLabel: QUALITY_PRESETS[currentPreset]?.badge,
       contentHintLabel: CONTENT_HINTS[currentHint]?.label,
       connectionState: 'connected'
@@ -904,6 +1044,16 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         isLocal: false,
         name: peerInfo.name || 'Người dùng',
         stream: stream,
+        streamType: peerInfo.streamType || 'screen',
+        watchPartyState: peerInfo.streamType === 'local-file'
+          ? {
+              fileName: peerInfo.wpFileName || '',
+              isPlaying: Boolean(peerInfo.wpIsPlaying),
+              currentTime: typeof peerInfo.wpCurrentTime === 'number' ? peerInfo.wpCurrentTime : 0,
+              duration: typeof peerInfo.wpDuration === 'number' ? peerInfo.wpDuration : 0,
+              updatedAt: peerInfo.wpUpdatedAt || 0
+            }
+          : null,
         qualityLabel: peerInfo.preset && QUALITY_PRESETS[peerInfo.preset]
           ? QUALITY_PRESETS[peerInfo.preset].badge
           : QUALITY_PRESETS.native.badge,
@@ -952,8 +1102,42 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         </div>
       )}
 
-      {/* STAGE AREA (Khu vực sân khấu - Chiếm tối đa diện tích) */}
-      <main className="flex-1 relative p-3 sm:p-4 overflow-hidden flex flex-col justify-center items-center">
+      {/* STAGE AREA (Khu vực sân khấu - Chiếm tối đa diện tích, hỗ trợ Drag & Drop file video) */}
+      <main
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!isDragOverStage) setIsDragOverStage(true);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget)) {
+            setIsDragOverStage(false);
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDragOverStage(false);
+          const file = e.dataTransfer?.files?.[0];
+          if (file && (file.type.startsWith('video/') || /\.(mp4|mkv|webm|mov)$/i.test(file.name))) {
+            handleStartLocalVideoFile(file);
+          } else if (file) {
+            setErrorMessage('Vui lòng chọn file video hợp lệ (.mp4, .mkv, .webm, .mov).');
+          }
+        }}
+        className="flex-1 relative p-3 sm:p-4 overflow-hidden flex flex-col justify-center items-center"
+      >
+        {isDragOverStage && (
+          <div className="absolute inset-3 rounded-3xl border-2 border-dashed border-emerald-400 bg-slate-950/85 backdrop-blur-sm z-40 flex flex-col items-center justify-center gap-3 pointer-events-none">
+            <div className="w-16 h-16 rounded-2xl bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center text-emerald-300">
+              <Film className="w-8 h-8" />
+            </div>
+            <p className="text-sm font-bold text-emerald-200">
+              Thả file video vào đây để phát Watch Party chuẩn gốc
+            </p>
+            <p className="text-xs text-slate-400">
+              Hỗ trợ MP4, MKV, WebM, MOV • Đồng bộ âm thanh & phát trực tiếp qua WebRTC
+            </p>
+          </div>
+        )}
         {activeStreams.length === 0 ? (
           /* Trạng thái chưa có ai chia sẻ */
           <div className="max-w-md w-full text-center p-8 rounded-3xl bg-slate-900/40 border border-slate-800/80 backdrop-blur-md shadow-2xl flex flex-col items-center">
@@ -997,6 +1181,12 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 connectionState={spotlightStream.connectionState}
                 videoCodec={streamCodecs[spotlightStream.id] || ''}
                 connectionType={streamConnectionTypes[spotlightStream.id] || ''}
+                streamType={spotlightStream.streamType}
+                watchPartyState={spotlightStream.watchPartyState}
+                onWatchPartyControl={spotlightStream.isLocal ? handleWatchPartyControl : undefined}
+                onLocalFileVolumeChange={spotlightStream.isLocal && spotlightStream.streamType === 'local-file' ? handleLocalFileVolumeChange : undefined}
+                customBitrateMbps={customBitrateMbps}
+                onCustomBitrateChange={spotlightStream.isLocal ? handleCustomBitrateChange : undefined}
                 peerConnection={
                   spotlightStream.isLocal
                     ? meshManagerRef.current?.getConnectedPeerConnection()
@@ -1025,6 +1215,12 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                       connectionState={s.connectionState}
                       videoCodec={streamCodecs[s.id] || ''}
                       connectionType={streamConnectionTypes[s.id] || ''}
+                      streamType={s.streamType}
+                      watchPartyState={s.watchPartyState}
+                      onWatchPartyControl={s.isLocal ? handleWatchPartyControl : undefined}
+                      onLocalFileVolumeChange={s.isLocal && s.streamType === 'local-file' ? handleLocalFileVolumeChange : undefined}
+                      customBitrateMbps={customBitrateMbps}
+                      onCustomBitrateChange={s.isLocal ? handleCustomBitrateChange : undefined}
                       peerConnection={
                         s.isLocal
                           ? meshManagerRef.current?.getConnectedPeerConnection()
@@ -1066,6 +1262,12 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 connectionState={activeStreams[0].connectionState}
                 videoCodec={streamCodecs[activeStreams[0].id] || ''}
                 connectionType={streamConnectionTypes[activeStreams[0].id] || ''}
+                streamType={activeStreams[0].streamType}
+                watchPartyState={activeStreams[0].watchPartyState}
+                onWatchPartyControl={activeStreams[0].isLocal ? handleWatchPartyControl : undefined}
+                onLocalFileVolumeChange={activeStreams[0].isLocal && activeStreams[0].streamType === 'local-file' ? handleLocalFileVolumeChange : undefined}
+                customBitrateMbps={customBitrateMbps}
+                onCustomBitrateChange={activeStreams[0].isLocal ? handleCustomBitrateChange : undefined}
                 peerConnection={
                   activeStreams[0].isLocal
                     ? meshManagerRef.current?.getConnectedPeerConnection()
@@ -1127,6 +1329,12 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 connectionState={activeStreams[1].connectionState}
                 videoCodec={streamCodecs[activeStreams[1].id] || ''}
                 connectionType={streamConnectionTypes[activeStreams[1].id] || ''}
+                streamType={activeStreams[1].streamType}
+                watchPartyState={activeStreams[1].watchPartyState}
+                onWatchPartyControl={activeStreams[1].isLocal ? handleWatchPartyControl : undefined}
+                onLocalFileVolumeChange={activeStreams[1].isLocal && activeStreams[1].streamType === 'local-file' ? handleLocalFileVolumeChange : undefined}
+                customBitrateMbps={customBitrateMbps}
+                onCustomBitrateChange={activeStreams[1].isLocal ? handleCustomBitrateChange : undefined}
                 peerConnection={
                   activeStreams[1].isLocal
                     ? meshManagerRef.current?.getConnectedPeerConnection()
@@ -1159,6 +1367,12 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 connectionState={s.connectionState}
                 videoCodec={streamCodecs[s.id] || ''}
                 connectionType={streamConnectionTypes[s.id] || ''}
+                streamType={s.streamType}
+                watchPartyState={s.watchPartyState}
+                onWatchPartyControl={s.isLocal ? handleWatchPartyControl : undefined}
+                onLocalFileVolumeChange={s.isLocal && s.streamType === 'local-file' ? handleLocalFileVolumeChange : undefined}
+                customBitrateMbps={customBitrateMbps}
+                onCustomBitrateChange={s.isLocal ? handleCustomBitrateChange : undefined}
                 peerConnection={
                   s.isLocal
                     ? meshManagerRef.current?.getConnectedPeerConnection()
@@ -1181,7 +1395,10 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         roomPassword={roomPassword}
         onOpenPasswordModal={() => setShowAdminPasswordModal(true)}
         isScreenSharing={isScreenSharing}
+        isLocalFileSharing={localStreamType === 'local-file'}
         onToggleScreenShare={handleToggleScreenShare}
+        onSelectLocalVideoFile={handleStartLocalVideoFile}
+        onStopLocalVideoFile={handleStopLocalVideoFile}
         currentPreset={currentPreset}
         onChangePreset={handleChangePreset}
         currentHint={currentHint}
