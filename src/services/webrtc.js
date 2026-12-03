@@ -1601,31 +1601,52 @@ export class MeshManager {
     const sourceVideo = document.createElement('video');
     sourceVideo.playsInline = true;
     sourceVideo.preload = 'auto';
-    sourceVideo.crossOrigin = 'anonymous';
     sourceVideo.src = objectUrl;
-    // Giữ phần tử ẩn nhưng gắn vào DOM để Chromium không throttle giải mã
-    sourceVideo.style.position = 'fixed';
-    sourceVideo.style.left = '-9999px';
-    sourceVideo.style.top = '-9999px';
-    sourceVideo.style.width = '1px';
-    sourceVideo.style.height = '1px';
-    sourceVideo.style.opacity = '0';
-    sourceVideo.style.pointerEvents = 'none';
+    // Gắn vào DOM trong viewport với kích thước 16x16, opacity 0.01 để Chromium luôn giải mã khung hình
+    Object.assign(sourceVideo.style, {
+      position: 'fixed',
+      bottom: '0',
+      right: '0',
+      width: '16px',
+      height: '16px',
+      opacity: '0.01',
+      pointerEvents: 'none',
+      zIndex: '-1',
+    });
     if (typeof document !== 'undefined' && document.body) {
       document.body.appendChild(sourceVideo);
     }
 
-    await new Promise((resolve) => {
+    const cleanupTempSource = () => {
+      try {
+        sourceVideo.pause();
+        sourceVideo.removeAttribute('src');
+        sourceVideo.load();
+        if (sourceVideo.parentNode) {
+          sourceVideo.parentNode.removeChild(sourceVideo);
+        }
+      } catch (e) {}
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch (e) {}
+    };
+
+    const loadResult = await new Promise((resolve) => {
       let done = false;
-      const finish = () => {
+      const finish = (ok) => {
         if (done) return;
         done = true;
-        resolve();
+        resolve(ok);
       };
-      sourceVideo.addEventListener('loadedmetadata', finish, { once: true });
-      sourceVideo.addEventListener('error', finish, { once: true });
-      setTimeout(finish, 3000);
+      sourceVideo.addEventListener('loadeddata', () => finish(true), { once: true });
+      sourceVideo.addEventListener('error', () => finish(false), { once: true });
+      setTimeout(() => finish(sourceVideo.readyState >= 2), 6000);
     });
+
+    if (!loadResult || sourceVideo.videoWidth === 0 || sourceVideo.videoHeight === 0) {
+      cleanupTempSource();
+      throw new Error('Trình duyệt không hỗ trợ codec hình ảnh của file này. Vui lòng dùng file .mp4 (H.264/HEVC) hoặc .webm.');
+    }
 
     const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
     let audioCtx = null;
@@ -1645,7 +1666,7 @@ export class MeshManager {
 
       // Nhánh 1: Gửi qua WebRTC cho người xem
       sourceNode.connect(mediaDest);
-      // Nhánh 2: Phát ra loa máy người phát (không bị lặp tiếng)
+      // Nhánh 2: Phát ra loa máy người phát (tuyệt đối không đặt sourceVideo.muted = true)
       sourceNode.connect(localGain);
       localGain.connect(audioCtx.destination);
     }
@@ -1659,14 +1680,20 @@ export class MeshManager {
         ? sourceVideo.captureStream()
         : (typeof sourceVideo.mozCaptureStream === 'function' ? sourceVideo.mozCaptureStream() : null);
 
-    if (!captured) {
-      try { URL.revokeObjectURL(objectUrl); } catch (e) {}
-      if (sourceVideo.parentNode) sourceVideo.parentNode.removeChild(sourceVideo);
-      if (audioCtx) audioCtx.close().catch(() => {});
-      throw new Error('Trình duyệt không hỗ trợ captureStream() cho file video cục bộ');
+    const videoTrack = captured ? captured.getVideoTracks()[0] : null;
+    if (!captured || !videoTrack) {
+      cleanupTempSource();
+      if (audioCtx) {
+        try {
+          sourceNode?.disconnect();
+          localGain?.disconnect();
+          mediaDest?.disconnect();
+        } catch (e) {}
+        audioCtx.close().catch(() => {});
+      }
+      throw new Error('Không thể trích xuất luồng hình ảnh từ file video này. Khuyên dùng file .mp4 chuẩn H.264/HEVC.');
     }
 
-    const videoTracks = captured.getVideoTracks();
     const destAudioTracks = mediaDest?.stream ? mediaDest.stream.getAudioTracks() : captured.getAudioTracks();
 
     this.localVideoElement = sourceVideo;
@@ -1677,17 +1704,15 @@ export class MeshManager {
     this.localMediaDest = mediaDest;
     this.localFileName = file.name || 'video';
     this.rawStream = captured;
-    this.rawVideoTrack = videoTracks[0] || null;
+    this.rawVideoTrack = videoTrack;
     this.isScreenSharing = true;
     this.streamType = 'local-file';
     this.currentHintKey = 'motion';
 
-    if (this.rawVideoTrack) {
-      this.rawVideoTrack.contentHint = 'motion';
-    }
+    this.rawVideoTrack.contentHint = 'motion';
 
     this.localStream = new MediaStream([
-      ...(this.rawVideoTrack ? [this.rawVideoTrack] : []),
+      this.rawVideoTrack,
       ...destAudioTracks
     ]);
 

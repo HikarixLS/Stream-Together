@@ -249,8 +249,16 @@ export default function StreamPlayer({
 
     const intervalId = setInterval(checkVideoReady, 500);
 
+    const handleVisibility = () => {
+      if (!document.hidden && streamType === 'local-file' && video.paused) {
+        video.play().catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
     return () => {
       clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibility);
       if (audioPipelineRef.current) {
         const { audioCtx, source, gainNode, compressor } = audioPipelineRef.current;
         try {
