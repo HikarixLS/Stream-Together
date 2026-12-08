@@ -382,6 +382,10 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         },
         onCodecNegotiationError: (msg) => {
           setErrorMessage(msg);
+        },
+        onCodecAutoFallback: (nextCodec, msg) => {
+          setLockedCodec(nextCodec);
+          setRoomNotice(msg);
         }
       });
 
@@ -686,6 +690,10 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         },
         onCodecNegotiationError: (msg) => {
           setErrorMessage(msg);
+        },
+        onCodecAutoFallback: (nextCodec, msg) => {
+          setLockedCodec(nextCodec);
+          setRoomNotice(msg);
         }
       });
       meshManagerRef.current = mesh;
@@ -908,14 +916,15 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
   };
 
   const handleChangeLockedCodec = async (codecVal) => {
-    setLockedCodec(codecVal);
     setErrorMessage('');
     if (meshManagerRef.current) {
       const res = await meshManagerRef.current.setLockedSendCodec(codecVal);
-      if (res && !res.ok && res.error) {
-        setErrorMessage(res.error);
+      if (res && !res.ok) {
+        if (res.error) setErrorMessage(res.error);
+        return;
       }
     }
+    setLockedCodec(codecVal);
   };
 
   // Thay đổi Preset chất lượng trực tiếp trong lúc stream

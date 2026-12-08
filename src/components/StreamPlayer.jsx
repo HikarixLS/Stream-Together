@@ -140,7 +140,36 @@ export default function StreamPlayer({
             peerConnection ? getActiveLatencyMs(peerConnection) : Promise.resolve(null),
             peerConnection ? getDetailedTelemetry(peerConnection) : Promise.resolve({ bitrateMbps: null, packetLossPct: null, rttMs: null })
           ]);
-          if (codecRes) currentCodec = codecRes;
+          if (codecRes) {
+            currentCodec = codecRes;
+          }
+          // Xác thực lại trực tiếp từ outbound-rtp: chỉ gắn 'AV1 • dGPU' khi powerEfficientEncoder === true và encoderImplementation thuộc nhóm phần cứng
+          if (isLocal && peerConnection && typeof peerConnection.getStats === 'function' && currentCodec.startsWith('AV1')) {
+            try {
+              const rawStats = await peerConnection.getStats();
+              for (const report of rawStats.values()) {
+                if (
+                  report.type === 'outbound-rtp' &&
+                  (report.kind === 'video' || report.mediaType === 'video') &&
+                  report.framesEncoded > 0
+                ) {
+                  const impl = report.encoderImplementation || '';
+                  const isHwAv1Group =
+                    impl.includes('MediaFoundation') ||
+                    impl.includes('D3D12VideoEncodeAccelerator') ||
+                    impl.includes('ExternalEncoder');
+                  if (report.powerEfficientEncoder === true && isHwAv1Group) {
+                    currentCodec = 'AV1 • dGPU';
+                  } else if (impl.toLowerCase().includes('libaom') || report.powerEfficientEncoder === false) {
+                    currentCodec = 'AV1 (CPU)';
+                  } else if (!isHwAv1Group) {
+                    currentCodec = 'AV1';
+                  }
+                  break;
+                }
+              }
+            } catch (e) {}
+          }
           currentLatency = latencyRes;
           setTelemetry(telemetryRes);
         } catch (e) {}
@@ -396,7 +425,7 @@ export default function StreamPlayer({
     }, 1000);
   };
 
-  const displayCodec = videoCodec || streamStats.codec;
+  const displayCodec = streamStats.codec || videoCodec;
 
   // Cập nhật đồng hồ Watch Party mỗi 500ms để thanh tua mượt cho cả người xem
   useEffect(() => {
