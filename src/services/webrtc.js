@@ -15,6 +15,7 @@ import {
   cleanupPairSignal
 } from './firebase';
 import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
+import { initSilentHardwareProbe, getHardwareProbeResult, waitForHardwareProbe } from './hardwareProbe';
 
 let cachedGpuAdapter = null;
 
@@ -106,9 +107,6 @@ export async function getActiveVideoCodec(pc, options = {}) {
   let blockedSendMimeTypes = options?.blockedSendMimeTypes || null;
   if (!blockedSendMimeTypes) {
     blockedSendMimeTypes = new Set();
-    if (!detectActiveGpuAdapter().supportsHardwareAv1Encode) {
-      blockedSendMimeTypes.add('video/av1');
-    }
   }
 
   const formatCodecLabel = (rawName, asOutbound, impl = '', powerEfficientEncoder = undefined) => {
@@ -149,7 +147,8 @@ export async function getActiveVideoCodec(pc, options = {}) {
       if (powerEfficientEncoder === true && isHardwareGroup) {
         return `AV1 • ${gpuInfo?.tier || 'GPU'}`;
       }
-      if (!impl && cachedCanHardwareEncodeAv1 === true && gpuInfo?.tier === 'dGPU') {
+      const probe = getHardwareProbeResult();
+      if (!impl && probe?.av1Hardware && gpuInfo?.tier === 'dGPU') {
         return 'AV1 • dGPU';
       }
       return 'AV1';
@@ -476,44 +475,14 @@ export async function getActiveConnectionMode(pc) {
   }
 }
 
-// Cache kiểm tra năng lực nén cứng AV1 qua MediaCapabilities.encodingInfo()
-let cachedCanHardwareEncodeAv1 = null;
-
 /**
- * Xác thực nhân cứng AV1 trước khi đàm phán SDP qua navigator.mediaCapabilities.encodingInfo().
- * Chỉ xác nhận true khi supported === true && powerEfficient === true.
+ * Trả về kết quả kiểm tra phần cứng AV1 từ bài test loopback ngầm (hardwareProbe.js).
+ * Không dùng MediaCapabilities.encodingInfo() để chặn trước khi người dùng tự chọn AV1.
  * @returns {Promise<boolean>}
  */
 export async function verifyHardwareAv1Encode() {
-  if (cachedCanHardwareEncodeAv1 !== null) return cachedCanHardwareEncodeAv1;
-
-  let canHardwareEncodeAv1 = false;
-  try {
-    if (
-      typeof navigator !== 'undefined' &&
-      navigator.mediaCapabilities &&
-      typeof navigator.mediaCapabilities.encodingInfo === 'function'
-    ) {
-      const info = await navigator.mediaCapabilities.encodingInfo({
-        type: 'webrtc',
-        video: {
-          contentType: 'video/AV1; codecs="av01.0.08M.08"',
-          width: 1920,
-          height: 1080,
-          bitrate: 10000000,
-          framerate: 60
-        }
-      });
-      canHardwareEncodeAv1 = Boolean(info && info.supported === true && info.powerEfficient === true);
-    }
-  } catch (err) {
-    console.debug('[WebRTC] verifyHardwareAv1Encode error:', err);
-    canHardwareEncodeAv1 = false;
-  }
-
-  cachedCanHardwareEncodeAv1 = canHardwareEncodeAv1;
-  console.info(`[WebRTC] verifyHardwareAv1Encode (MediaCapabilities): canHardwareEncodeAv1=${canHardwareEncodeAv1}`);
-  return cachedCanHardwareEncodeAv1;
+  const probe = await waitForHardwareProbe();
+  return Boolean(probe?.av1Hardware);
 }
 
 /**
@@ -713,29 +682,22 @@ export async function getStreamerCodecPreferences(blockedSendMimeTypes = null, l
   }
   if (!codecs || codecs.length === 0) return [];
 
-  // Xác thực nhân cứng AV1 qua MediaCapabilities.encodingInfo() trước khi đàm phán SDP
-  const canHardwareEncodeAv1 = await verifyHardwareAv1Encode();
-
   const normalizedLock = lockedSendCodec && lockedSendCodec !== 'auto'
     ? String(lockedSendCodec).toLowerCase()
     : null;
 
-  // Nếu canHardwareEncodeAv1 === false, không bao giờ cho phép phát AV1 — tự động chuyển về H.264 High Profile / H.265
-  const effectiveLock = normalizedLock === 'video/av1' && !canHardwareEncodeAv1
-    ? 'video/h264'
-    : normalizedLock;
-
-  if (effectiveLock) {
+  // Khi người dùng chủ động chọn một codec cụ thể (bao gồm AV1), cho phép chọn ngay không chặn trước
+  if (normalizedLock) {
     const primaryMatches = codecs.filter(c => {
       const m = (c.mimeType || '').toLowerCase();
-      return m === effectiveLock || (effectiveLock === 'video/h265' && m === 'video/hevc');
+      return m === normalizedLock || (normalizedLock === 'video/h265' && m === 'video/hevc');
     });
     if (primaryMatches.length > 1) {
-      if (effectiveLock === 'video/av1') {
+      if (normalizedLock === 'video/av1') {
         primaryMatches.sort((a, b) => getAv1ProfileRank(a) - getAv1ProfileRank(b));
-      } else if (effectiveLock === 'video/h264') {
+      } else if (normalizedLock === 'video/h264') {
         primaryMatches.sort((a, b) => getH264ProfileRank(a) - getH264ProfileRank(b));
-      } else if (effectiveLock === 'video/h265') {
+      } else if (normalizedLock === 'video/h265') {
         primaryMatches.sort((a, b) => getH265ProfileRank(a) - getH265ProfileRank(b));
       }
     }
@@ -750,6 +712,8 @@ export async function getStreamerCodecPreferences(blockedSendMimeTypes = null, l
     }
   }
 
+  // Chế độ Tự động ('auto'): dùng kết quả hwCodecPriority từ kiểm tra phần cứng ngầm
+  const probe = await waitForHardwareProbe();
   let blockedSet;
   if (blockedSendMimeTypes instanceof Set) {
     blockedSet = new Set(Array.from(blockedSendMimeTypes, m => String(m).toLowerCase()));
@@ -759,19 +723,34 @@ export async function getStreamerCodecPreferences(blockedSendMimeTypes = null, l
     blockedSet = new Set();
   }
 
-  if (!canHardwareEncodeAv1 || !detectActiveGpuAdapter().supportsHardwareAv1Encode) {
-    blockedSet.add('video/av1');
+  if (probe?.hwCodecPriority && probe.hwCodecPriority.length > 0) {
+    const hwOrder = [];
+    for (const m of probe.hwCodecPriority) {
+      const lower = m.toLowerCase();
+      if (blockedSet.has(lower)) continue;
+      if (lower === 'video/av1') hwOrder.push('video/AV1');
+      else if (lower === 'video/h265') hwOrder.push('video/H265', 'video/HEVC');
+      else if (lower === 'video/h264') hwOrder.push('video/H264');
+    }
+
+    if (hwOrder.length > 0) {
+      const allowedHwSet = new Set(hwOrder.map(m => m.toLowerCase()));
+      const auxSet = new Set(['video/rtx', 'video/red', 'video/ulpfec']);
+      const filteredCodecs = codecs.filter(c => {
+        const m = (c.mimeType || '').toLowerCase();
+        return (allowedHwSet.has(m) && !blockedSet.has(m)) || auxSet.has(m);
+      });
+      if (filteredCodecs.length > 0) {
+        return sortCodecsByPriority(filteredCodecs, hwOrder);
+      }
+    }
   }
 
   const allowedCodecs = blockedSet.size > 0
     ? codecs.filter(c => c.mimeType && !blockedSet.has(c.mimeType.toLowerCase()))
     : codecs;
 
-  const fallbackOrder = !canHardwareEncodeAv1
-    ? ['video/H264', 'video/H265', 'video/HEVC', 'video/VP9', 'video/VP8']
-    : STREAMER_HARDWARE_CODEC_ORDER;
-
-  return sortCodecsByPriority(allowedCodecs, fallbackOrder);
+  return sortCodecsByPriority(allowedCodecs, STREAMER_HARDWARE_CODEC_ORDER);
 }
 
 function intersectCodecCapabilities(preferredCodecs, allowedCodecs) {
@@ -1100,12 +1079,10 @@ export class MeshManager {
     this.gpuInfo = detectActiveGpuAdapter();
     this.lockedSendCodec = null; // null = 'auto' | 'video/av1' | 'video/h265' | 'video/h264' | 'video/vp9'
     this.blockedSendMimeTypes = new Set();
-    if (!this.gpuInfo.supportsHardwareAv1Encode) {
-      this.blockedSendMimeTypes.add('video/av1');
-    }
     this.hardwareMonitorInterval = null;
     this.isCheckingHardwareCodec = false;
     this.av1SoftwareStrikeCount = 0;
+    initSilentHardwareProbe();
   }
 
   getStreamerCodecPreferences() {
@@ -1121,21 +1098,11 @@ export class MeshManager {
 
   /**
    * Chọn codec phát hoặc trả về 'auto' và tái đàm phán SDP không rớt kết nối P2P ({ iceRestart: false }).
-   * Nếu người dùng chọn AV1 khi canHardwareEncodeAv1 === false, hiển thị cảnh báo và không cho phép nén CPU.
+   * Cho phép người dùng tích chọn AV1 ngay lập tức mà không chặn trước.
    * @param {string} codecMime 'auto' | 'video/av1' | 'video/h265' | 'video/h264' | 'video/vp9'
    */
   async setLockedSendCodec(codecMime) {
     const normalized = !codecMime || codecMime === 'auto' ? null : String(codecMime).toLowerCase();
-
-    if (normalized === 'video/av1') {
-      const canHardwareEncodeAv1 = await verifyHardwareAv1Encode();
-      if (!canHardwareEncodeAv1) {
-        const msg =
-          'Trình duyệt đang chạy trên iGPU nên không hỗ trợ nén cứng AV1. Hãy chỉnh High Performance (RTX 4070) trong Windows Graphics Settings hoặc chọn H.264';
-        if (this.onCodecNegotiationError) this.onCodecNegotiationError(msg);
-        return { ok: false, error: msg };
-      }
-    }
 
     this.lockedSendCodec = normalized;
     this.av1SoftwareStrikeCount = 0;
@@ -1226,19 +1193,24 @@ export class MeshManager {
             const mime = (codecReport?.mimeType || '').toLowerCase();
             const impl = (report.encoderImplementation || '').toLowerCase();
 
-            // 1. Chặn đứng fallback AV1 -> libaom CPU (2 lần kiểm tra liên tiếp mỗi 1s)
+            // 1. Giám sát khi đang phát AV1: giữ nguyên nếu là phần cứng (D3D12VideoEncodeAccelerator/MediaFoundation hoặc powerEfficientEncoder=true),
+            // chỉ tự chuyển sang H.264 GPU khi encoderImplementation thực sự báo 'libaom' và powerEfficientEncoder === false sau 3 giây (3 lần kiểm tra)
             if (mime === 'video/av1') {
-              const isAv1Software = impl.includes('libaom') || report.powerEfficientEncoder === false;
-              if (isAv1Software) {
+              const isHardwareAv1 =
+                report.powerEfficientEncoder === true ||
+                impl.includes('d3d12videoencodeaccelerator') ||
+                impl.includes('mediafoundation');
+              const isConfirmedLibaomCpu = !isHardwareAv1 && impl.includes('libaom') && report.powerEfficientEncoder === false;
+
+              if (isConfirmedLibaomCpu) {
                 this.av1SoftwareStrikeCount += 1;
                 console.warn(
-                  `[WebRTC] Cảnh báo AV1 CPU/không hiệu quả (${this.av1SoftwareStrikeCount}/2): impl=${report.encoderImplementation}, powerEfficientEncoder=${report.powerEfficientEncoder}`
+                  `[WebRTC] Cảnh báo AV1 đang nén bằng CPU libaom (${this.av1SoftwareStrikeCount}/3): impl=${report.encoderImplementation}, powerEfficientEncoder=${report.powerEfficientEncoder}`
                 );
-                if (this.av1SoftwareStrikeCount >= 2) {
+                if (this.av1SoftwareStrikeCount >= 3) {
                   this.av1SoftwareStrikeCount = 0;
                   this.blockedSendMimeTypes.add('video/av1');
                   this.lockedSendCodec = 'video/h264';
-                  cachedCanHardwareEncodeAv1 = false;
 
                   const preferredH264 = await getStreamerCodecPreferences(this.blockedSendMimeTypes, 'video/h264');
                   for (const entry of this.peers.values()) {
@@ -1256,7 +1228,7 @@ export class MeshManager {
                     await this._negotiatePeer(entry, { iceRestart: false });
                   }
 
-                  const notifyMsg = 'Đã tự chuyển sang H.264 GPU để tránh trình duyệt nén AV1 bằng CPU';
+                  const notifyMsg = 'Trình duyệt đang nén AV1 bằng CPU (libaom) — Đã tự chuyển sang H.264 GPU';
                   console.warn(`[WebRTC] ${notifyMsg}`);
                   if (this.onCodecAutoFallback) {
                     this.onCodecAutoFallback('video/h264', notifyMsg);

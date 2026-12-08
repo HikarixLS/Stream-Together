@@ -1,0 +1,245 @@
+/**
+ * Kiểm tra cấu hình phần cứng GPU & khả năng nén cứng codec ngầm khi vừa tải trang (~0.5 giây).
+ * - Bước A: Nhận diện GPU thực tế qua WebGL WEBGL_debug_renderer_info.
+ * - Bước B: Loopback RTCPeerConnection ngầm kiểm tra video/av1 và video/h265 (profile-id=1).
+ * - Bước C: Lưu cache hwCodecPriority cho toàn bộ phiên làm việc.
+ */
+
+let probePromise = null;
+let cachedProbeResult = null;
+
+const HARDWARE_IMPL_REGEX = /MediaFoundation|D3D12VideoEncodeAccelerator|ExternalEncoder|NVENC|QSV|AMF/i;
+
+function detectGpuRendererSync() {
+  let renderer = '';
+  try {
+    if (typeof document !== 'undefined') {
+      const canvas = document.createElement('canvas');
+      const gl =
+        canvas.getContext('webgl2', { powerPreference: 'default' }) ||
+        canvas.getContext('webgl', { powerPreference: 'default' }) ||
+        canvas.getContext('experimental-webgl');
+
+      if (gl) {
+        const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
+        if (debugInfo) {
+          renderer = String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) || '');
+        }
+        if (!renderer) {
+          renderer = String(gl.getParameter(gl.RENDERER) || '');
+        }
+        const loseCtx = gl.getExtension('WEBGL_lose_context');
+        if (loseCtx && typeof loseCtx.loseContext === 'function') {
+          loseCtx.loseContext();
+        }
+      }
+    }
+  } catch (e) {}
+
+  const lower = renderer.toLowerCase();
+  const isDiscreteGpu =
+    lower.includes('nvidia') ||
+    lower.includes('geforce') ||
+    /\brtx\b|\bgtx\b|\bquadro\b/.test(lower) ||
+    /\brx\s*\d/.test(lower) ||
+    /arc\s*\(?tm\)?\s*[ab]/i.test(lower);
+
+  return { renderer, isDiscreteGpu };
+}
+
+/**
+ * Chạy bài test mã hóa loopback ngầm (~400ms) cho một codec cụ thể (video/av1 hoặc video/h265)
+ * @param {'video/av1' | 'video/h265'} targetMime
+ * @returns {Promise<boolean>}
+ */
+export async function probeCodecHardware(targetMime) {
+  if (
+    typeof window === 'undefined' ||
+    typeof document === 'undefined' ||
+    typeof RTCPeerConnection === 'undefined' ||
+    typeof RTCRtpSender === 'undefined' ||
+    typeof RTCRtpSender.getCapabilities !== 'function'
+  ) {
+    return false;
+  }
+
+  const allCodecs = RTCRtpSender.getCapabilities('video')?.codecs || [];
+  const lowerTarget = targetMime.toLowerCase();
+
+  let matching = allCodecs.filter(c => {
+    const m = (c.mimeType || '').toLowerCase();
+    if (lowerTarget === 'video/h265') {
+      if (m !== 'video/h265' && m !== 'video/hevc') return false;
+      const fmtp = (c.sdpFmtpLine || '').toLowerCase();
+      // Với H.265 chỉ lọc profile-id=1 (Main 8-bit) hoặc không khai báo profile-id
+      return !/profile-id=/i.test(fmtp) || /(?:^|;|\s)profile-id=1(?:;|\s|$)/.test(fmtp);
+    }
+    if (lowerTarget === 'video/av1') {
+      return m === 'video/av1';
+    }
+    return m === lowerTarget;
+  });
+
+  if (matching.length === 0) return false;
+
+  if (lowerTarget === 'video/av1' && matching.length > 1) {
+    matching.sort((a, b) => {
+      const fa = (a.sdpFmtpLine || '').toLowerCase();
+      const fb = (b.sdpFmtpLine || '').toLowerCase();
+      const ra = /(?:^|;|\s)profile-id=0(?:;|\s|$)/.test(fa) ? 0 : !/profile-id=/i.test(fa) ? 1 : 2;
+      const rb = /(?:^|;|\s)profile-id=0(?:;|\s|$)/.test(fb) ? 0 : !/profile-id=/i.test(fb) ? 1 : 2;
+      return ra - rb;
+    });
+  }
+
+  const auxCodecs = allCodecs.filter(c => {
+    const m = (c.mimeType || '').toLowerCase();
+    return m === 'video/rtx' || m === 'video/red' || m === 'video/ulpfec';
+  });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 72;
+  const ctx = canvas.getContext('2d');
+  let drawTimer = null;
+  let tick = 0;
+
+  const drawFrame = () => {
+    if (!ctx) return;
+    tick = (tick + 1) % 60;
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, 128, 72);
+    ctx.fillStyle = '#6366f1';
+    ctx.fillRect((tick * 2) % 96, 18, 32, 36);
+  };
+  drawFrame();
+  drawTimer = setInterval(drawFrame, 65);
+
+  let stream = null;
+  let track = null;
+  let pc1 = null;
+  let pc2 = null;
+
+  try {
+    if (typeof canvas.captureStream !== 'function') return false;
+    stream = canvas.captureStream(15);
+    track = stream.getVideoTracks()[0];
+    if (!track) return false;
+
+    pc1 = new RTCPeerConnection();
+    pc2 = new RTCPeerConnection();
+
+    pc1.onicecandidate = (e) => {
+      if (e.candidate && pc2.signalingState !== 'closed') {
+        pc2.addIceCandidate(e.candidate).catch(() => {});
+      }
+    };
+    pc2.onicecandidate = (e) => {
+      if (e.candidate && pc1.signalingState !== 'closed') {
+        pc1.addIceCandidate(e.candidate).catch(() => {});
+      }
+    };
+
+    const tr = pc1.addTransceiver(track, { direction: 'sendonly', streams: [stream] });
+    if (typeof tr.setCodecPreferences === 'function') {
+      tr.setCodecPreferences([...matching, ...auxCodecs]);
+    }
+
+    const offer = await pc1.createOffer();
+    await pc1.setLocalDescription(offer);
+    await pc2.setRemoteDescription(offer);
+    const answer = await pc2.createAnswer();
+    await pc2.setLocalDescription(answer);
+    await pc1.setRemoteDescription(answer);
+
+    // Chờ ~400ms để bộ mã hóa xuất khung hình thực tế
+    await new Promise((resolve) => setTimeout(resolve, 400));
+
+    const stats = await pc1.getStats();
+    for (const report of stats.values()) {
+      if (
+        report.type === 'outbound-rtp' &&
+        (report.kind === 'video' || report.mediaType === 'video') &&
+        (report.framesEncoded > 0 || report.bytesSent > 0)
+      ) {
+        const impl = report.encoderImplementation || '';
+        const isLibaom = impl.toLowerCase().includes('libaom') || impl.toLowerCase().includes('software');
+        if (isLibaom) return false;
+
+        if (report.powerEfficientEncoder === true || HARDWARE_IMPL_REGEX.test(impl)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } catch (err) {
+    console.debug(`[HardwareProbe] probeCodecHardware(${targetMime}) error:`, err);
+    return false;
+  } finally {
+    if (drawTimer) clearInterval(drawTimer);
+    try {
+      if (track) track.stop();
+      if (stream) stream.getTracks().forEach(t => t.stop());
+    } catch (e) {}
+    try {
+      if (pc1) pc1.close();
+      if (pc2) pc2.close();
+    } catch (e) {}
+  }
+}
+
+/**
+ * Khởi chạy bài kiểm tra phần cứng ngầm một lần duy nhất khi website tải lên.
+ */
+export function initSilentHardwareProbe() {
+  if (probePromise) return probePromise;
+
+  probePromise = (async () => {
+    const start = performance.now();
+    const gpu = detectGpuRendererSync();
+
+    const [av1Hw, h265Hw] = await Promise.all([
+      probeCodecHardware('video/av1'),
+      probeCodecHardware('video/h265')
+    ]);
+
+    const hwCodecPriority = [];
+    if (av1Hw) hwCodecPriority.push('video/av1');
+    if (h265Hw) hwCodecPriority.push('video/h265');
+    // Luôn đặt video/h264 (profile-level-id=640032 High Profile) làm chuẩn phần cứng nền tảng
+    hwCodecPriority.push('video/h264');
+
+    cachedProbeResult = {
+      ...gpu,
+      av1Hardware: av1Hw,
+      h265Hardware: h265Hw,
+      hwCodecPriority,
+      elapsedMs: Math.round(performance.now() - start)
+    };
+
+    console.info(
+      `[HardwareProbe] Hoàn tất sau ${cachedProbeResult.elapsedMs}ms | GPU: ${cachedProbeResult.renderer || 'Unknown'} (${cachedProbeResult.isDiscreteGpu ? 'dGPU' : 'iGPU'}) | hwCodecPriority:`,
+      hwCodecPriority
+    );
+    return cachedProbeResult;
+  })();
+
+  return probePromise;
+}
+
+export function getHardwareProbeResult() {
+  return cachedProbeResult;
+}
+
+export async function waitForHardwareProbe(timeoutMs = 900) {
+  if (cachedProbeResult) return cachedProbeResult;
+  const p = initSilentHardwareProbe();
+  try {
+    return await Promise.race([
+      p,
+      new Promise((resolve) => setTimeout(() => resolve(cachedProbeResult), timeoutMs))
+    ]);
+  } catch (e) {
+    return cachedProbeResult;
+  }
+}
