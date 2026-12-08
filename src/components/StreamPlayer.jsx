@@ -10,12 +10,12 @@ import {
   Pause,
   Loader2,
   AlertTriangle,
-  Sparkles,
   Film,
   Moon,
   Wand2,
   Activity,
-  PictureInPicture2
+  PictureInPicture2,
+  Lock
 } from 'lucide-react';
 import { getActiveVideoCodec, getActiveLatencyMs, getDetailedTelemetry } from '../services/webrtc';
 
@@ -37,6 +37,7 @@ export default function StreamPlayer({
   contentHintLabel,
   connectionState = 'connected',
   videoCodec = '',
+  lockedCodec = 'auto',
   connectionType = '',
   streamType = 'screen',
   watchPartyState = null,
@@ -57,8 +58,6 @@ export default function StreamPlayer({
   const [volume, setVolume] = useState(100); // 0% -> 400%
   const [localFileVolume, setLocalFileVolume] = useState(100); // 0% -> 400% loa cục bộ
   const [isMuted, setIsMuted] = useState(false);
-  const [ambientEnabled, setAmbientEnabled] = useState(true);
-  const [ambientColor, setAmbientColor] = useState('99, 102, 241'); // RGB mặc định (indigo-500)
   const [nightVisionEnabled, setNightVisionEnabled] = useState(false);
   const [sharpenEnabled, setSharpenEnabled] = useState(false);
   const [showTelemetry, setShowTelemetry] = useState(false);
@@ -138,7 +137,7 @@ export default function StreamPlayer({
       if (peerConnection || isLocal) {
         try {
           const [codecRes, latencyRes, telemetryRes] = await Promise.all([
-            getActiveVideoCodec(peerConnection, { isLocal }),
+            getActiveVideoCodec(peerConnection, { isLocal, lockedSendCodec: isLocal ? lockedCodec : null }),
             peerConnection ? getActiveLatencyMs(peerConnection) : Promise.resolve(null),
             peerConnection ? getDetailedTelemetry(peerConnection) : Promise.resolve({ bitrateMbps: null, packetLossPct: null, rttMs: null })
           ]);
@@ -173,7 +172,7 @@ export default function StreamPlayer({
       video.removeEventListener('loadedmetadata', updateStats);
       clearInterval(intervalId);
     };
-  }, [stream, peerConnection]);
+  }, [stream, peerConnection, lockedCodec]);
 
   // Gắn MediaStream vào thẻ <video> và theo dõi trạng thái hiển thị khung hình
   useEffect(() => {
@@ -280,53 +279,6 @@ export default function StreamPlayer({
     const targetGain = isMuted ? 0 : Math.max(0, Math.min(4, volume / 100));
     gainNode.gain.setValueAtTime(targetGain, audioCtx.currentTime);
   }, [volume, isMuted]);
-
-  // Hiệu ứng Ánh sáng môi trường (Ambient Light) siêu nhẹ (<1% CPU/GPU): lấy mẫu canvas 8x8 mỗi 400ms
-  useEffect(() => {
-    if (!ambientEnabled || !isVideoReady || isFullscreen) return;
-    const video = videoRef.current;
-    if (!video) return;
-
-    const sampleCanvas = document.createElement('canvas');
-    sampleCanvas.width = 8;
-    sampleCanvas.height = 8;
-    const ctx = sampleCanvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return;
-
-    const sampleColor = () => {
-      if (document.hidden || video.paused || video.videoWidth === 0 || video.videoHeight === 0) return;
-      try {
-        ctx.drawImage(video, 0, 0, 8, 8);
-        const data = ctx.getImageData(0, 0, 8, 8).data;
-        let rSum = 0;
-        let gSum = 0;
-        let bSum = 0;
-        let count = 0;
-        for (let i = 0; i < data.length; i += 4) {
-          const r = data[i];
-          const g = data[i + 1];
-          const b = data[i + 2];
-          // Bỏ qua pixel quá tối để màu quầng sáng rõ nét hơn
-          if (r + g + b > 45) {
-            rSum += r;
-            gSum += g;
-            bSum += b;
-            count++;
-          }
-        }
-        if (count > 0) {
-          const avgR = Math.round(rSum / count);
-          const avgG = Math.round(gSum / count);
-          const avgB = Math.round(bSum / count);
-          setAmbientColor(`${avgR}, ${avgG}, ${avgB}`);
-        }
-      } catch (e) {}
-    };
-
-    sampleColor();
-    const timerId = setInterval(sampleColor, 400);
-    return () => clearInterval(timerId);
-  }, [ambientEnabled, isVideoReady, isFullscreen, stream]);
 
   const resumeAudioContext = () => {
     const pipeline = audioPipelineRef.current;
@@ -564,15 +516,7 @@ export default function StreamPlayer({
     <div
       ref={containerRef}
       onClick={handleManualPlay}
-      style={
-        ambientEnabled && isVideoReady && !isFullscreen
-          ? {
-              boxShadow: `0 0 36px -6px rgba(${ambientColor}, 0.52), 0 0 72px -18px rgba(${ambientColor}, 0.32)`,
-              borderColor: `rgba(${ambientColor}, 0.45)`
-            }
-          : undefined
-      }
-      className={`relative group bg-slate-950 rounded-2xl overflow-hidden border transition-[colors,box-shadow,border-color] duration-500 flex flex-col justify-center items-center ${
+      className={`relative group bg-slate-950 rounded-2xl overflow-hidden border transition-colors duration-200 flex flex-col justify-center items-center ${
         isFullscreen && isIdleHidden ? 'cursor-none' : ''
       } ${
         isSpotlight
@@ -711,13 +655,18 @@ export default function StreamPlayer({
             </span>
           ) : null}
 
-          {/* Huy hiệu Codec (kèm tầng iGPU / dGPU) */}
+          {/* Huy hiệu Codec (kèm tầng iGPU / dGPU & biểu tượng Khóa nếu đang khóa cứng) */}
           {displayCodec && (
             <span
-              className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/40 text-amber-200 shrink-0"
-              title={`Codec video đang chạy: ${displayCodec}`}
+              className={`inline-flex items-center gap-1 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border shrink-0 ${
+                lockedCodec && lockedCodec !== 'auto'
+                  ? 'bg-amber-500/25 border-amber-400/70 text-amber-200 shadow-sm'
+                  : 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+              }`}
+              title={lockedCodec && lockedCodec !== 'auto' ? `Đang khóa cứng codec: ${displayCodec}` : `Codec video đang chạy: ${displayCodec}`}
             >
-              {displayCodec}
+              {lockedCodec && lockedCodec !== 'auto' && <Lock className="w-2.5 h-2.5 text-amber-300 shrink-0" />}
+              <span>{displayCodec}</span>
             </span>
           )}
 
@@ -744,7 +693,7 @@ export default function StreamPlayer({
           )}
         </div>
 
-        {/* Nút Bộ lọc, Telemetry, PiP, Ambient Light, Reset Stream & Fullscreen */}
+        {/* Nút Bộ lọc, Telemetry, PiP, Reset Stream & Fullscreen */}
         <div className="flex items-center gap-1 pointer-events-auto bg-slate-950/90 p-1 rounded-full border border-slate-800">
           <button
             onClick={(e) => {
@@ -774,21 +723,6 @@ export default function StreamPlayer({
             }`}
           >
             <Wand2 className="w-4 h-4" />
-          </button>
-
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              setAmbientEnabled(prev => !prev);
-            }}
-            title={ambientEnabled ? 'Tắt ánh sáng môi trường (Ambient Light)' : 'Bật ánh sáng môi trường (Ambient Light)'}
-            className={`p-1.5 rounded-full transition-colors active:scale-95 ${
-              ambientEnabled
-                ? 'text-indigo-400 bg-indigo-500/15 hover:bg-indigo-500/25'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800'
-            }`}
-          >
-            <Sparkles className="w-4 h-4" />
           </button>
 
           <button

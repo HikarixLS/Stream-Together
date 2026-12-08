@@ -102,6 +102,7 @@ export function detectActiveGpuAdapter() {
  */
 export async function getActiveVideoCodec(pc, options = {}) {
   const isLocal = Boolean(options?.isLocal);
+  const lockedSendCodec = options?.lockedSendCodec || null;
   let blockedSendMimeTypes = options?.blockedSendMimeTypes || null;
   if (!blockedSendMimeTypes) {
     blockedSendMimeTypes = new Set();
@@ -236,7 +237,7 @@ export async function getActiveVideoCodec(pc, options = {}) {
   // 6. Nếu là luồng phát local nhưng chưa có peer kết nối (hoặc chưa có SDP), lấy codec ưu tiên đầu tiên từ capabilities
   if (isLocal) {
     try {
-      const preferred = await getStreamerCodecPreferences(blockedSendMimeTypes);
+      const preferred = await getStreamerCodecPreferences(blockedSendMimeTypes, lockedSendCodec);
       if (preferred && preferred.length > 0) {
         const label = formatCodecLabel(preferred[0].mimeType, true);
         if (label) return label;
@@ -594,13 +595,36 @@ export function getViewerCodecPreferences() {
 }
 
 /**
+ * Kiểm tra danh sách codec video trình duyệt hiện tại hỗ trợ phát (RTCRtpSender.getCapabilities)
+ * @returns {{ 'video/av1': boolean, 'video/h265': boolean, 'video/h264': boolean, 'video/vp9': boolean, 'video/vp8': boolean }}
+ */
+export function getSupportedSendVideoCodecs() {
+  let codecs = [];
+  if (typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function') {
+    codecs = RTCRtpSender.getCapabilities('video')?.codecs || [];
+  } else if (typeof RTCRtpReceiver !== 'undefined' && typeof RTCRtpReceiver.getCapabilities === 'function') {
+    codecs = RTCRtpReceiver.getCapabilities('video')?.codecs || [];
+  }
+  const mimeSet = new Set(codecs.map(c => (c.mimeType || '').toLowerCase()));
+  return {
+    'video/av1': mimeSet.has('video/av1'),
+    'video/h265': mimeSet.has('video/h265') || mimeSet.has('video/hevc'),
+    'video/h264': mimeSet.has('video/h264'),
+    'video/vp9': mimeSet.has('video/vp9'),
+    'video/vp8': mimeSet.has('video/vp8')
+  };
+}
+
+/**
  * Thứ tự ưu tiên phát cho Người phát (Streamer) tuân thủ RFC 3264:
- * - Lọc bỏ hoàn toàn mọi codec có mimeType nằm trong blockedSendMimeTypes (tuyệt đối không để ở cuối danh sách).
- * - Sắp xếp các codec phần cứng còn lại theo thứ tự: AV1 (profile-id=0) -> H265 -> H264 -> VP9 -> VP8 (+ rtx/red/ulpfec ở cuối).
+ * - Nếu lockedSendCodec được đặt (khác null / 'auto'):
+ *   CHỈ giữ lại duy nhất codec có mimeType trùng khớp (kèm video/rtx, video/red, video/ulpfec) và xóa 100% các codec video còn lại.
+ * - Nếu không khóa: lọc bỏ mọi codec trong blockedSendMimeTypes và sắp xếp theo phần cứng GPU.
  * @param {Set<string>|string[]|null} blockedSendMimeTypes
+ * @param {string|null} lockedSendCodec
  * @returns {Promise<RTCRtpCodecCapability[]>}
  */
-export async function getStreamerCodecPreferences(blockedSendMimeTypes = null) {
+export async function getStreamerCodecPreferences(blockedSendMimeTypes = null, lockedSendCodec = null) {
   let codecs = null;
   if (typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function') {
     codecs = RTCRtpSender.getCapabilities('video')?.codecs;
@@ -609,6 +633,29 @@ export async function getStreamerCodecPreferences(blockedSendMimeTypes = null) {
     codecs = RTCRtpReceiver.getCapabilities('video')?.codecs;
   }
   if (!codecs || codecs.length === 0) return [];
+
+  const normalizedLock = lockedSendCodec && lockedSendCodec !== 'auto'
+    ? String(lockedSendCodec).toLowerCase()
+    : null;
+
+  if (normalizedLock) {
+    const primaryMatches = codecs.filter(c => {
+      const m = (c.mimeType || '').toLowerCase();
+      return m === normalizedLock || (normalizedLock === 'video/h265' && m === 'video/hevc');
+    });
+    if (normalizedLock === 'video/av1' && primaryMatches.length > 1) {
+      primaryMatches.sort((a, b) => getAv1ProfileRank(a) - getAv1ProfileRank(b));
+    }
+
+    const auxCodecs = codecs.filter(c => {
+      const m = (c.mimeType || '').toLowerCase();
+      return m === 'video/rtx' || m === 'video/red' || m === 'video/ulpfec';
+    });
+
+    if (primaryMatches.length > 0) {
+      return [...primaryMatches, ...auxCodecs];
+    }
+  }
 
   let blockedSet;
   if (blockedSendMimeTypes instanceof Set) {
@@ -678,6 +725,10 @@ export async function applyVideoCodecPreferences(pc, optionsOrFlag = null) {
     optionsOrFlag && typeof optionsOrFlag === 'object' && optionsOrFlag.blockedSendMimeTypes
       ? optionsOrFlag.blockedSendMimeTypes
       : null;
+  const lockedSendCodec =
+    optionsOrFlag && typeof optionsOrFlag === 'object' && optionsOrFlag.lockedSendCodec
+      ? optionsOrFlag.lockedSendCodec
+      : null;
 
   try {
     const transceivers = pc.getTransceivers();
@@ -702,7 +753,7 @@ export async function applyVideoCodecPreferences(pc, optionsOrFlag = null) {
 
       if (isSendTransceiver) {
         if (!streamerCodecs) {
-          streamerCodecs = await getStreamerCodecPreferences(blockedSendMimeTypes);
+          streamerCodecs = await getStreamerCodecPreferences(blockedSendMimeTypes, lockedSendCodec);
         }
         let targetSendCodecs = streamerCodecs;
         if (tr.direction === 'sendrecv' && receiverRawCodecs) {
@@ -913,13 +964,14 @@ export async function setSenderMaxBitrate(pc, maxBitrate) {
 }
 
 export class MeshManager {
-  constructor({ roomId, myUid, iceServers, onRemoteStreamAdded, onRemoteStreamRemoved, onConnectionStateChange }) {
+  constructor({ roomId, myUid, iceServers, onRemoteStreamAdded, onRemoteStreamRemoved, onConnectionStateChange, onCodecNegotiationError }) {
     this.roomId = roomId;
     this.myUid = myUid;
     this.iceServers = iceServers || [];
     this.onRemoteStreamAdded = onRemoteStreamAdded;
     this.onRemoteStreamRemoved = onRemoteStreamRemoved;
     this.onConnectionStateChange = onConnectionStateChange;
+    this.onCodecNegotiationError = onCodecNegotiationError;
 
     this.peers = new Map(); // otherUid -> peerEntry
     this.localStream = null;
@@ -938,6 +990,7 @@ export class MeshManager {
     this.localFileName = '';
     this.customBitrateMbps = 0; // 0 = Auto theo preset
     this.gpuInfo = detectActiveGpuAdapter();
+    this.lockedSendCodec = null; // null = 'auto' | 'video/av1' | 'video/h265' | 'video/h264' | 'video/vp9'
     this.blockedSendMimeTypes = new Set();
     if (!this.gpuInfo.supportsHardwareAv1Encode) {
       this.blockedSendMimeTypes.add('video/av1');
@@ -947,13 +1000,65 @@ export class MeshManager {
   }
 
   getStreamerCodecPreferences() {
-    return getStreamerCodecPreferences(this.blockedSendMimeTypes);
+    return getStreamerCodecPreferences(this.blockedSendMimeTypes, this.lockedSendCodec);
   }
 
   _applyCodecPrefs(pc) {
     return applyVideoCodecPreferences(pc, {
-      blockedSendMimeTypes: this.blockedSendMimeTypes
+      blockedSendMimeTypes: this.blockedSendMimeTypes,
+      lockedSendCodec: this.lockedSendCodec
     });
+  }
+
+  /**
+   * Khóa cứng codec phát hoặc trả về 'auto' và tái đàm phán SDP không rớt kết nối P2P ({ iceRestart: false }).
+   * @param {string} codecMime 'auto' | 'video/av1' | 'video/h265' | 'video/h264' | 'video/vp9'
+   */
+  async setLockedSendCodec(codecMime) {
+    const normalized = !codecMime || codecMime === 'auto' ? null : String(codecMime).toLowerCase();
+    this.lockedSendCodec = normalized;
+
+    if (!this.isScreenSharing || !this.localStream) {
+      return { ok: true };
+    }
+
+    try {
+      const preferredCodecs = await this.getStreamerCodecPreferences();
+      if (normalized) {
+        const hasTarget = preferredCodecs.some(c => {
+          const m = (c.mimeType || '').toLowerCase();
+          return m === normalized || (normalized === 'video/h265' && m === 'video/hevc');
+        });
+        if (!hasTarget) {
+          const msg = 'Trình duyệt không hỗ trợ phát codec đã chọn. Hãy chọn H.264 hoặc chuyển về Tự động.';
+          if (this.onCodecNegotiationError) this.onCodecNegotiationError(msg);
+          return { ok: false, error: msg };
+        }
+      }
+
+      for (const peerEntry of this.peers.values()) {
+        const pc = peerEntry.pc;
+        if (!pc || pc.signalingState === 'closed') continue;
+
+        for (const tr of pc.getTransceivers()) {
+          if (tr.stopped) continue;
+          const kind = tr.receiver?.track?.kind || tr.sender?.track?.kind;
+          if (kind !== 'video' || typeof tr.setCodecPreferences !== 'function') continue;
+          const hasOutgoingTrack = Boolean(tr.sender && tr.sender.track);
+          if (tr.direction === 'sendonly' || (tr.direction === 'sendrecv' && hasOutgoingTrack)) {
+            tr.setCodecPreferences(preferredCodecs);
+          }
+        }
+
+        await this._negotiatePeer(peerEntry, { iceRestart: false });
+      }
+      return { ok: true };
+    } catch (err) {
+      console.warn('[WebRTC] Lỗi chuyển đổi khóa codec:', err);
+      const msg = 'Người xem không hỗ trợ giải mã codec đã khóa. Hãy chọn H.264 hoặc chuyển về Tự động';
+      if (this.onCodecNegotiationError) this.onCodecNegotiationError(msg);
+      return { ok: false, error: msg };
+    }
   }
 
   _startHardwareMonitor() {
@@ -977,6 +1082,8 @@ export class MeshManager {
    *   thêm mimeType vào blockedSendMimeTypes, áp dụng lại setCodecPreferences và tái đàm phán SDP ngay lập tức.
    */
   async _verifyHardwareEncoder() {
+    // Vô hiệu hóa hoàn toàn tự động hạ bậc khi người dùng đang bật Khóa Codec
+    if (this.lockedSendCodec !== null) return;
     if (!this.isScreenSharing || !this.localStream || this.isCheckingHardwareCodec) return;
     this.isCheckingHardwareCodec = true;
 
@@ -1323,6 +1430,27 @@ export class MeshManager {
 
             const isSender = Boolean(this.isScreenSharing && this.localStream);
             if (isSender) {
+              // Kiểm tra nếu đang khóa cứng codec nhưng Answer của Viewer từ chối codec đó (m=video 0 hoặc không có payload khớp)
+              if (this.lockedSendCodec !== null && answerData.sdp) {
+                const outVideoTr = peerEntry.outboundTransceivers?.video;
+                const videoMid = outVideoTr?.mid;
+                const answerByMid = parseOfferCodecOrderByMid(answerData.sdp);
+                const targetSec = videoMid && answerByMid[videoMid] ? answerByMid[videoMid] : Object.values(answerByMid).find(Boolean);
+                const expectedMime = this.lockedSendCodec === 'video/h265' ? 'video/H265' : `video/${this.lockedSendCodec.split('/')[1]?.toUpperCase()}`;
+                const hasRejectedPortZero = new RegExp(`^m=video\\s+0\\b`, 'm').test(answerData.sdp);
+                const codecMissingInAnswer = targetSec && (
+                  targetSec.direction === 'inactive' ||
+                  targetSec.order.length === 0 ||
+                  !targetSec.order.some(m => m.toUpperCase() === expectedMime.toUpperCase())
+                );
+                if (hasRejectedPortZero || codecMissingInAnswer) {
+                  const errMsg = 'Người xem không hỗ trợ giải mã codec đã khóa. Hãy chọn H.264 hoặc chuyển về Tự động';
+                  console.warn(`[WebRTC] ${errMsg}`);
+                  if (this.onCodecNegotiationError) {
+                    this.onCodecNegotiationError(errMsg);
+                  }
+                }
+              }
               await applyEncodingPreset(pc, this.currentPresetKey, this.currentHintKey);
             }
 
@@ -1386,7 +1514,7 @@ export class MeshManager {
    * - Nếu kết nối đang bận (signalingState !== 'stable' hoặc makingOffer === true), đánh dấu pendingNegotiation = true
    *   để tự động gửi lại Offer ngay khi trở về trạng thái stable (tránh rơi mất track 2K/4K khi xảy ra Glare).
    */
-  async _negotiatePeer(peerEntry) {
+  async _negotiatePeer(peerEntry, { iceRestart = false } = {}) {
     if (!peerEntry || !peerEntry.pc) return;
     const { pc, otherUid, pairId } = peerEntry;
     if (pc.signalingState === 'closed') return;
@@ -1410,7 +1538,7 @@ export class MeshManager {
         return;
       }
 
-      const offer = await pc.createOffer();
+      const offer = await pc.createOffer({ iceRestart: Boolean(iceRestart) });
       if (pc.signalingState !== 'stable') {
         peerEntry.pendingNegotiation = true;
         return;

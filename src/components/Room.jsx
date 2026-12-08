@@ -221,6 +221,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
   const [localWatchParty, setLocalWatchParty] = useState(null); // { fileName, isPlaying, currentTime, duration, updatedAt }
   const [isDragOverStage, setIsDragOverStage] = useState(false);
   const [customBitrateMbps, setCustomBitrateMbps] = useState(0);
+  const [lockedCodec, setLockedCodec] = useState('auto'); // 'auto' | 'video/av1' | 'video/h265' | 'video/h264' | 'video/vp9'
   const watchPartyCleanupRef = useRef(null);
 
   // ICE Status
@@ -378,6 +379,9 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         },
         onConnectionStateChange: (otherUid, state) => {
           handlePeerConnectionStateChange(otherUid, state);
+        },
+        onCodecNegotiationError: (msg) => {
+          setErrorMessage(msg);
         }
       });
 
@@ -481,7 +485,11 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
       if (localStream) {
         const localPc = mesh.getConnectedPeerConnection();
         const [localCodec, localMode] = await Promise.all([
-          getActiveVideoCodec(localPc, { isLocal: true, hardwareCodecStage: mesh.hardwareCodecStage }),
+          getActiveVideoCodec(localPc, {
+            isLocal: true,
+            blockedSendMimeTypes: mesh.blockedSendMimeTypes,
+            lockedSendCodec: mesh.lockedSendCodec
+          }),
           localPc ? getActiveConnectionMode(localPc) : Promise.resolve(null)
         ]);
         if (localCodec) nextCodecs.local = localCodec;
@@ -675,6 +683,9 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         },
         onConnectionStateChange: (otherUid, state) => {
           handlePeerConnectionStateChange(otherUid, state);
+        },
+        onCodecNegotiationError: (msg) => {
+          setErrorMessage(msg);
         }
       });
       meshManagerRef.current = mesh;
@@ -893,6 +904,17 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
     setCustomBitrateMbps(mbps);
     if (meshManagerRef.current) {
       await meshManagerRef.current.setCustomBitrate(mbps);
+    }
+  };
+
+  const handleChangeLockedCodec = async (codecVal) => {
+    setLockedCodec(codecVal);
+    setErrorMessage('');
+    if (meshManagerRef.current) {
+      const res = await meshManagerRef.current.setLockedSendCodec(codecVal);
+      if (res && !res.ok && res.error) {
+        setErrorMessage(res.error);
+      }
     }
   };
 
@@ -1180,6 +1202,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 contentHintLabel={spotlightStream.contentHintLabel}
                 connectionState={spotlightStream.connectionState}
                 videoCodec={streamCodecs[spotlightStream.id] || ''}
+                lockedCodec={spotlightStream.isLocal ? lockedCodec : 'auto'}
                 connectionType={streamConnectionTypes[spotlightStream.id] || ''}
                 streamType={spotlightStream.streamType}
                 watchPartyState={spotlightStream.watchPartyState}
@@ -1214,6 +1237,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                       contentHintLabel={s.contentHintLabel}
                       connectionState={s.connectionState}
                       videoCodec={streamCodecs[s.id] || ''}
+                      lockedCodec={s.isLocal ? lockedCodec : 'auto'}
                       connectionType={streamConnectionTypes[s.id] || ''}
                       streamType={s.streamType}
                       watchPartyState={s.watchPartyState}
@@ -1261,6 +1285,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 contentHintLabel={activeStreams[0].contentHintLabel}
                 connectionState={activeStreams[0].connectionState}
                 videoCodec={streamCodecs[activeStreams[0].id] || ''}
+                lockedCodec={activeStreams[0].isLocal ? lockedCodec : 'auto'}
                 connectionType={streamConnectionTypes[activeStreams[0].id] || ''}
                 streamType={activeStreams[0].streamType}
                 watchPartyState={activeStreams[0].watchPartyState}
@@ -1328,6 +1353,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 contentHintLabel={activeStreams[1].contentHintLabel}
                 connectionState={activeStreams[1].connectionState}
                 videoCodec={streamCodecs[activeStreams[1].id] || ''}
+                lockedCodec={activeStreams[1].isLocal ? lockedCodec : 'auto'}
                 connectionType={streamConnectionTypes[activeStreams[1].id] || ''}
                 streamType={activeStreams[1].streamType}
                 watchPartyState={activeStreams[1].watchPartyState}
@@ -1366,6 +1392,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
                 contentHintLabel={s.contentHintLabel}
                 connectionState={s.connectionState}
                 videoCodec={streamCodecs[s.id] || ''}
+                lockedCodec={s.isLocal ? lockedCodec : 'auto'}
                 connectionType={streamConnectionTypes[s.id] || ''}
                 streamType={s.streamType}
                 watchPartyState={s.watchPartyState}
@@ -1403,6 +1430,8 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         onChangePreset={handleChangePreset}
         currentHint={currentHint}
         onChangeHint={handleChangeHint}
+        lockedCodec={lockedCodec}
+        onChangeLockedCodec={handleChangeLockedCodec}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onLeaveRoom={handleLeaveRoom}
         connectionInfo={connectionInfo}
