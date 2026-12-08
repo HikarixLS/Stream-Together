@@ -1054,8 +1054,8 @@ export class MeshManager {
       }
       return { ok: true };
     } catch (err) {
-      console.warn('[WebRTC] Lỗi chuyển đổi khóa codec:', err);
-      const msg = 'Người xem không hỗ trợ giải mã codec đã khóa. Hãy chọn H.264 hoặc chuyển về Tự động';
+      console.warn('[WebRTC] Lỗi chuyển đổi codec đã chọn:', err);
+      const msg = 'Người xem không hỗ trợ giải mã codec đã chọn. Hãy chọn H.264 hoặc chuyển về Tự động';
       if (this.onCodecNegotiationError) this.onCodecNegotiationError(msg);
       return { ok: false, error: msg };
     }
@@ -1444,7 +1444,7 @@ export class MeshManager {
                   !targetSec.order.some(m => m.toUpperCase() === expectedMime.toUpperCase())
                 );
                 if (hasRejectedPortZero || codecMissingInAnswer) {
-                  const errMsg = 'Người xem không hỗ trợ giải mã codec đã khóa. Hãy chọn H.264 hoặc chuyển về Tự động';
+                  const errMsg = 'Người xem không hỗ trợ giải mã codec đã chọn. Hãy chọn H.264 hoặc chuyển về Tự động';
                   console.warn(`[WebRTC] ${errMsg}`);
                   if (this.onCodecNegotiationError) {
                     this.onCodecNegotiationError(errMsg);

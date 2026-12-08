@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { X, Check, Cpu, Film, Gamepad2, Sparkles, Monitor } from 'lucide-react';
 import { QUALITY_PRESETS, CONTENT_HINTS, PRIMARY_PRESET_KEYS, normalizePresetKey } from '../config';
+import { getSupportedSendVideoCodecs } from '../services/webrtc';
 
 export default function QualitySettingsModal({
   isOpen,
@@ -9,11 +10,48 @@ export default function QualitySettingsModal({
   onChangePreset,
   currentHint,
   onChangeHint,
+  selectedCodec = 'auto',
+  onChangeCodec,
   isStreaming = false
 }) {
+  const supportedCodecs = useMemo(() => getSupportedSendVideoCodecs(), []);
+
   if (!isOpen) return null;
 
   const normalizedCurrent = normalizePresetKey(currentPreset);
+
+  const codecOptions = [
+    {
+      value: 'auto',
+      label: 'Tự động (Ưu tiên GPU)',
+      description: 'Tự chọn codec phần cứng tối ưu theo card đồ họa',
+      supported: true
+    },
+    {
+      value: 'video/av1',
+      label: 'AV1',
+      description: 'Siêu nét, tiết kiệm băng thông nhất (RTX 40+, RX 7000+, Intel Arc)',
+      supported: supportedCodecs['video/av1']
+    },
+    {
+      value: 'video/h265',
+      label: 'H.265 (HEVC)',
+      description: 'Nén phần cứng chất lượng cao (GTX 16+, RTX, AMD, Intel)',
+      supported: supportedCodecs['video/h265']
+    },
+    {
+      value: 'video/h264',
+      label: 'H.264',
+      description: 'Tương thích phần cứng phổ thông 100% mọi thiết bị',
+      supported: supportedCodecs['video/h264']
+    },
+    {
+      value: 'video/vp9',
+      label: 'VP9',
+      description: 'Ổn định trên mọi trình duyệt Chromium / Firefox',
+      supported: supportedCodecs['video/vp9']
+    }
+  ];
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 animate-fade-in">
@@ -141,14 +179,67 @@ export default function QualitySettingsModal({
             </div>
           </div>
 
-          {/* CPU & Codec note */}
+          {/* 3. Chọn Codec phát */}
+          <div>
+            <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-3">
+              3. Chọn Codec phát (Video Codec)
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {codecOptions.map((opt) => {
+                const isSelected = selectedCodec === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={!opt.supported}
+                    onClick={() => {
+                      if (!opt.supported || typeof onChangeCodec !== 'function') return;
+                      onChangeCodec(opt.value);
+                    }}
+                    className={`text-left p-3 rounded-xl border transition-all flex items-start justify-between gap-2 ${
+                      !opt.supported
+                        ? 'opacity-45 cursor-not-allowed bg-slate-950/30 border-slate-800/60'
+                        : isSelected
+                        ? 'bg-indigo-600/15 border-indigo-500 ring-1 ring-indigo-500/50 cursor-pointer'
+                        : 'bg-slate-950/40 border-slate-800 hover:border-slate-700 hover:bg-slate-800/40 cursor-pointer'
+                    } ${opt.value === 'auto' ? 'sm:col-span-2' : ''}`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-sm text-slate-100">{opt.label}</span>
+                        {!opt.supported && (
+                          <span className="text-[10px] font-medium text-amber-400">
+                            (Trình duyệt không hỗ trợ)
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                        {opt.description}
+                      </p>
+                    </div>
+                    <div
+                      className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 mt-0.5 ${
+                        isSelected
+                          ? 'border-indigo-500 bg-indigo-600 text-white'
+                          : 'border-slate-700 bg-slate-900'
+                      }`}
+                    >
+                      {isSelected && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* GPU & Codec note */}
           <div className="p-3 bg-slate-950/60 rounded-xl border border-slate-800/80 flex items-center justify-between gap-2 text-xs text-slate-400">
             <span className="flex items-center gap-1.5 shrink-0">
               <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Tối ưu CPU đa nhân:</span>
+              <span>Ưu tiên phần cứng GPU:</span>
             </span>
             <span className="font-mono font-medium text-slate-200 text-right">
-              VP9 / AV1 / H.265 / H.264 / VP8 (Dành GPU cho game)
+              AV1 / H.265 / H.264 / VP9
             </span>
           </div>
         </div>

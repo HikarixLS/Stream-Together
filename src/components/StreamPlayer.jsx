@@ -14,8 +14,7 @@ import {
   Moon,
   Wand2,
   Activity,
-  PictureInPicture2,
-  Lock
+  PictureInPicture2
 } from 'lucide-react';
 import { getActiveVideoCodec, getActiveLatencyMs, getDetailedTelemetry } from '../services/webrtc';
 
@@ -655,18 +654,13 @@ export default function StreamPlayer({
             </span>
           ) : null}
 
-          {/* Huy hiệu Codec (kèm tầng iGPU / dGPU & biểu tượng Khóa nếu đang khóa cứng) */}
+          {/* Huy hiệu Codec (kèm tầng iGPU / dGPU) */}
           {displayCodec && (
             <span
-              className={`inline-flex items-center gap-1 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border shrink-0 ${
-                lockedCodec && lockedCodec !== 'auto'
-                  ? 'bg-amber-500/25 border-amber-400/70 text-amber-200 shadow-sm'
-                  : 'bg-amber-500/15 border-amber-400/40 text-amber-200'
-              }`}
-              title={lockedCodec && lockedCodec !== 'auto' ? `Đang khóa cứng codec: ${displayCodec}` : `Codec video đang chạy: ${displayCodec}`}
+              className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/40 text-amber-200 shrink-0"
+              title={`Codec video đang chạy: ${displayCodec}`}
             >
-              {lockedCodec && lockedCodec !== 'auto' && <Lock className="w-2.5 h-2.5 text-amber-300 shrink-0" />}
-              <span>{displayCodec}</span>
+              {displayCodec}
             </span>
           )}
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Users,
   Share2,
@@ -21,11 +21,9 @@ import {
   Zap,
   Shield,
   Wifi,
-  Film,
-  Cpu
+  Film
 } from 'lucide-react';
 import { QUALITY_PRESETS, CONTENT_HINTS } from '../config';
-import { getSupportedSendVideoCodecs } from '../services/webrtc';
 
 export default function ControlBar({
   roomId,
@@ -43,8 +41,7 @@ export default function ControlBar({
   onChangePreset,
   currentHint,
   onChangeHint,
-  lockedCodec = 'auto',
-  onChangeLockedCodec,
+  selectedCodec = 'auto',
   onOpenSettings,
   onLeaveRoom,
   connectionInfo = null,
@@ -54,23 +51,22 @@ export default function ControlBar({
 }) {
   const [showMembers, setShowMembers] = useState(false);
   const [showInviteMenu, setShowInviteMenu] = useState(false);
-  const [showCodecMenu, setShowCodecMenu] = useState(false);
   const [copiedType, setCopiedType] = useState(null); // 'link' | 'code' | null
 
   const membersRef = useRef(null);
   const inviteRef = useRef(null);
-  const codecRef = useRef(null);
   const fileInputRef = useRef(null);
 
-  const supportedSendCodecs = useMemo(() => getSupportedSendVideoCodecs(), []);
-  const codecOptions = [
-    { value: 'auto', label: 'Tự động (Ưu tiên GPU)', shortLabel: 'Auto GPU', supported: true },
-    { value: 'video/av1', label: 'Khóa AV1', shortLabel: 'AV1', supported: supportedSendCodecs['video/av1'] },
-    { value: 'video/h265', label: 'Khóa H.265 (HEVC)', shortLabel: 'H.265', supported: supportedSendCodecs['video/h265'] },
-    { value: 'video/h264', label: 'Khóa H.264', shortLabel: 'H.264', supported: supportedSendCodecs['video/h264'] },
-    { value: 'video/vp9', label: 'Khóa VP9', shortLabel: 'VP9', supported: supportedSendCodecs['video/vp9'] }
-  ];
-  const currentCodecObj = codecOptions.find(o => o.value === lockedCodec) || codecOptions[0];
+  const selectedCodecLabel =
+    selectedCodec === 'video/av1'
+      ? 'AV1'
+      : selectedCodec === 'video/h265'
+      ? 'H.265'
+      : selectedCodec === 'video/h264'
+      ? 'H.264'
+      : selectedCodec === 'video/vp9'
+      ? 'VP9'
+      : '';
 
   // Đóng popover khi bấm ra ngoài
   useEffect(() => {
@@ -80,9 +76,6 @@ export default function ControlBar({
       }
       if (inviteRef.current && !inviteRef.current.contains(e.target)) {
         setShowInviteMenu(false);
-      }
-      if (codecRef.current && !codecRef.current.contains(e.target)) {
-        setShowCodecMenu(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -359,7 +352,7 @@ export default function ControlBar({
           <button
             onClick={onOpenSettings}
             className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-xs text-slate-200 transition-all active:scale-95"
-            title="Cài đặt độ phân giải, bitrate và ưu tiên hiển thị (đổi trực tiếp lúc đang stream)"
+            title="Cài đặt độ phân giải, bitrate, chế độ hiển thị và codec phát (đổi trực tiếp lúc đang stream)"
           >
             <Sliders className="w-3.5 h-3.5 text-indigo-400" />
             <span className="font-semibold">{currentPresetObj.badge}</span>
@@ -367,77 +360,15 @@ export default function ControlBar({
             <span className="hidden md:inline text-[11px] text-slate-400 font-mono">
               {currentPresetObj.bitrateLabel}
             </span>
-          </button>
-
-          {/* Bộ chọn Khóa Codec (Strict Codec Lock) */}
-          <div className="relative" ref={codecRef}>
-            <button
-              onClick={() => setShowCodecMenu(prev => !prev)}
-              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs transition-all active:scale-95 ${
-                lockedCodec !== 'auto'
-                  ? 'bg-amber-500/15 border-amber-400/50 text-amber-200 hover:bg-amber-500/20'
-                  : 'bg-slate-900 border-slate-800 hover:border-slate-700 text-slate-200'
-              }`}
-              title="Chọn & khóa cứng codec phát (không tự hạ codec khi đang stream)"
-            >
-              {lockedCodec !== 'auto' ? (
-                <Lock className="w-3.5 h-3.5 text-amber-300" />
-              ) : (
-                <Cpu className="w-3.5 h-3.5 text-indigo-400" />
-              )}
-              <span className="font-semibold">{currentCodecObj.shortLabel}</span>
-              <ChevronDown className={`w-3 h-3 text-slate-400 transition-transform ${showCodecMenu ? 'rotate-180' : ''}`} />
-            </button>
-
-            {showCodecMenu && (
-              <div className="absolute bottom-12 left-0 w-72 bg-slate-900/95 backdrop-blur-xl border border-slate-800 rounded-2xl shadow-2xl p-2 z-50 flex flex-col gap-1">
-                <div className="px-3 py-1.5 text-[11px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-800/80 mb-1 flex items-center justify-between">
-                  <span>Khóa Codec Phát</span>
-                  {lockedCodec !== 'auto' && (
-                    <span className="text-[10px] font-semibold text-amber-300 normal-case">Đang khóa cứng</span>
-                  )}
-                </div>
-                {codecOptions.map((opt) => {
-                  const isSelected = lockedCodec === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      disabled={!opt.supported}
-                      onClick={() => {
-                        if (!opt.supported) return;
-                        if (typeof onChangeLockedCodec === 'function') {
-                          onChangeLockedCodec(opt.value);
-                        }
-                        setShowCodecMenu(false);
-                      }}
-                      className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-left text-xs transition-all ${
-                        !opt.supported
-                          ? 'opacity-45 cursor-not-allowed text-slate-500'
-                          : isSelected
-                          ? 'bg-indigo-600/20 border border-indigo-500/40 text-white font-semibold'
-                          : 'hover:bg-slate-800/80 text-slate-200'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        {opt.value === 'auto' ? (
-                          <Cpu className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                        ) : (
-                          <Lock className={`w-3.5 h-3.5 shrink-0 ${isSelected ? 'text-amber-300' : 'text-slate-400'}`} />
-                        )}
-                        <div className="truncate">
-                          <div>{opt.label}</div>
-                          {!opt.supported && (
-                            <div className="text-[10px] text-amber-400/90">(Trình duyệt không hỗ trợ)</div>
-                          )}
-                        </div>
-                      </div>
-                      {isSelected && <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
-                    </button>
-                  );
-                })}
-              </div>
+            {selectedCodecLabel && (
+              <>
+                <span className="hidden md:inline text-slate-500">|</span>
+                <span className="hidden md:inline text-[11px] text-amber-300 font-mono font-semibold">
+                  {selectedCodecLabel}
+                </span>
+              </>
             )}
-          </div>
+          </button>
 
           {/* Dòng thông số kỹ thuật thực tế dưới thanh điều khiển: 🖥️ 1920×1080 • 60 FPS • H264 • 18ms */}
           {activeStats && activeStats.width > 0 && (

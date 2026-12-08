@@ -1430,8 +1430,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         onChangePreset={handleChangePreset}
         currentHint={currentHint}
         onChangeHint={handleChangeHint}
-        lockedCodec={lockedCodec}
-        onChangeLockedCodec={handleChangeLockedCodec}
+        selectedCodec={lockedCodec}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onLeaveRoom={handleLeaveRoom}
         connectionInfo={connectionInfo}
@@ -1440,7 +1439,7 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         activeStats={activeStats}
       />
 
-      {/* Modal Cài đặt 4 Mức Chất lượng Stream (Đổi trực tiếp khi live) */}
+      {/* Modal Cài đặt Chất lượng Stream (Đổi trực tiếp khi live) */}
       <QualitySettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
@@ -1448,6 +1447,8 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         onChangePreset={handleChangePreset}
         currentHint={currentHint}
         onChangeHint={handleChangeHint}
+        selectedCodec={lockedCodec}
+        onChangeCodec={handleChangeLockedCodec}
         isStreaming={isScreenSharing}
       />
 
