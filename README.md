@@ -195,6 +195,14 @@ npm run build
 
 ---
 
+## 🦀 6. Ứng dụng Native Rust cho Windows (đang phát triển)
+
+Thư mục `native-rust/` chứa app Windows native riêng, không dùng Tauri/WebView. Bản nền tảng xác minh encode HEVC bằng NVIDIA NVENC và có bài thử capture màn hình 3 giây theo thao tác của người dùng; video luôn gọi encoder `hevc_nvenc`, không fallback sang CPU. Capture âm thanh hệ thống, WebRTC native và phòng vẫn chưa được triển khai; phòng native không tương thích với website.
+
+Yêu cầu Rust stable, Visual Studio 2022 Build Tools (C++ và Windows SDK) và GPU/driver NVIDIA hỗ trợ NVENC. Xem [`native-rust/README.md`](native-rust/README.md) để chạy.
+
+---
+
 ## 📖 Hướng dẫn sử dụng
 1. Mở trang web, nhập **Tên hiển thị** và bấm **Tạo phòng stream mới** (URL sẽ có dạng `/#room-xxxxxx`).
 2. Bấm **Mời bạn bè** ở thanh dưới cùng để copy link gửi cho bạn bè cùng vào.
