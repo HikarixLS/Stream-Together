@@ -1,7 +1,7 @@
 /**
  * Kiểm tra cấu hình phần cứng GPU & khả năng nén cứng codec ngầm khi vừa tải trang (~0.5 giây).
  * - Bước A: Nhận diện GPU thực tế qua WebGL WEBGL_debug_renderer_info.
- * - Bước B: Loopback RTCPeerConnection ngầm kiểm tra video/av1 và video/h265 (profile-id=1).
+ * - Bước B: Loopback RTCPeerConnection ngầm kiểm tra các codec encode bằng phần cứng.
  * - Bước C: Lưu cache hwCodecPriority cho toàn bộ phiên làm việc.
  */
 
@@ -48,8 +48,8 @@ function detectGpuRendererSync() {
 }
 
 /**
- * Chạy bài test mã hóa loopback ngầm (~400ms) cho một codec cụ thể (video/av1 hoặc video/h265)
- * @param {'video/av1' | 'video/h265'} targetMime
+ * Chạy bài test mã hóa loopback ngầm (~400ms) cho một codec cụ thể.
+ * @param {string} targetMime
  * @returns {Promise<boolean>}
  */
 export async function probeCodecHardware(targetMime) {
@@ -82,12 +82,18 @@ export async function probeCodecHardware(targetMime) {
 
   if (matching.length === 0) return false;
 
-  if (lowerTarget === 'video/av1' && matching.length > 1) {
+  if ((lowerTarget === 'video/av1' || lowerTarget === 'video/h264') && matching.length > 1) {
     matching.sort((a, b) => {
       const fa = (a.sdpFmtpLine || '').toLowerCase();
       const fb = (b.sdpFmtpLine || '').toLowerCase();
-      const ra = /(?:^|;|\s)profile-id=0(?:;|\s|$)/.test(fa) ? 0 : !/profile-id=/i.test(fa) ? 1 : 2;
-      const rb = /(?:^|;|\s)profile-id=0(?:;|\s|$)/.test(fb) ? 0 : !/profile-id=/i.test(fb) ? 1 : 2;
+      const getRank = (fmtp) => {
+        if (lowerTarget === 'video/av1') {
+          return /(?:^|;|\s)profile-id=0(?:;|\s|$)/.test(fmtp) ? 0 : !/profile-id=/i.test(fmtp) ? 1 : 2;
+        }
+        return fmtp.includes('profile-level-id=640032') ? 0 : /profile-level-id=64/i.test(fmtp) ? 1 : 2;
+      };
+      const ra = getRank(fa);
+      const rb = getRank(fb);
       return ra - rb;
     });
   }
@@ -163,8 +169,14 @@ export async function probeCodecHardware(targetMime) {
         (report.framesEncoded > 0 || report.bytesSent > 0)
       ) {
         const impl = report.encoderImplementation || '';
-        const isLibaom = impl.toLowerCase().includes('libaom') || impl.toLowerCase().includes('software');
-        if (isLibaom) return false;
+        const implementation = impl.toLowerCase();
+        const isSoftwareEncoder =
+          implementation.includes('libaom') ||
+          implementation.includes('libvpx') ||
+          implementation.includes('openh264') ||
+          implementation.includes('ffmpeg') ||
+          implementation.includes('software');
+        if (isSoftwareEncoder) return false;
 
         if (report.powerEfficientEncoder === true || HARDWARE_IMPL_REGEX.test(impl)) {
           return true;
@@ -198,21 +210,19 @@ export function initSilentHardwareProbe() {
     const start = performance.now();
     const gpu = detectGpuRendererSync();
 
-    const [av1Hw, h265Hw] = await Promise.all([
-      probeCodecHardware('video/av1'),
-      probeCodecHardware('video/h265')
-    ]);
-
-    const hwCodecPriority = [];
-    if (av1Hw) hwCodecPriority.push('video/av1');
-    if (h265Hw) hwCodecPriority.push('video/h265');
-    // Luôn đặt video/h264 (profile-level-id=640032 High Profile) làm chuẩn phần cứng nền tảng
-    hwCodecPriority.push('video/h264');
+    const codecProbeOrder = ['video/av1', 'video/h265', 'video/h264', 'video/vp9', 'video/vp8'];
+    const codecResults = [];
+    for (const mime of codecProbeOrder) {
+      codecResults.push([mime, await probeCodecHardware(mime)]);
+    }
+    const hardwareCodecs = Object.fromEntries(codecResults);
+    const hwCodecPriority = codecProbeOrder.filter(mime => hardwareCodecs[mime]);
 
     cachedProbeResult = {
       ...gpu,
-      av1Hardware: av1Hw,
-      h265Hardware: h265Hw,
+      av1Hardware: Boolean(hardwareCodecs['video/av1']),
+      h265Hardware: Boolean(hardwareCodecs['video/h265']),
+      hardwareCodecs,
       hwCodecPriority,
       elapsedMs: Math.round(performance.now() - start)
     };

@@ -386,6 +386,21 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         onCodecAutoFallback: (nextCodec, msg) => {
           setLockedCodec(nextCodec);
           setRoomNotice(msg);
+        },
+        onHardwareCodecUnavailable: (msg) => {
+          setErrorMessage(msg);
+          if (watchPartyCleanupRef.current) {
+            watchPartyCleanupRef.current();
+            watchPartyCleanupRef.current = null;
+          }
+          setLocalStream(null);
+          setIsScreenSharing(false);
+          setLocalStreamType(null);
+          setLocalWatchParty(null);
+          setSpotlightId(current => current === 'local' ? null : current);
+          updatePeerSharingStatus(roomId, myUid, false).catch(err => {
+            console.warn('[Room] Không thể cập nhật trạng thái sau khi dừng stream:', err);
+          });
         }
       });
 
@@ -694,6 +709,21 @@ export default function Room({ roomId, userName, isCreator = false, initialPassw
         onCodecAutoFallback: (nextCodec, msg) => {
           setLockedCodec(nextCodec);
           setRoomNotice(msg);
+        },
+        onHardwareCodecUnavailable: (msg) => {
+          setErrorMessage(msg);
+          if (watchPartyCleanupRef.current) {
+            watchPartyCleanupRef.current();
+            watchPartyCleanupRef.current = null;
+          }
+          setLocalStream(null);
+          setIsScreenSharing(false);
+          setLocalStreamType(null);
+          setLocalWatchParty(null);
+          setSpotlightId(current => current === 'local' ? null : current);
+          updatePeerSharingStatus(roomId, myUid, false).catch(err => {
+            console.warn('[Room] Không thể cập nhật trạng thái sau khi dừng stream:', err);
+          });
         }
       });
       meshManagerRef.current = mesh;
