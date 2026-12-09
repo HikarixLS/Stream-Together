@@ -1272,12 +1272,38 @@ export class MeshManager {
   }
 
   async _ensureHardwareVideoEncoder() {
-    const codecs = await this.getStreamerCodecPreferences();
-    const hasHardwareVideoCodec = codecs.some(c => {
+    let codecs = await this.getStreamerCodecPreferences();
+    const getHardwareVideoCodec = (availableCodecs) => availableCodecs.find(c => {
       const mime = (c.mimeType || '').toLowerCase();
       return mime.startsWith('video/') && !['video/rtx', 'video/red', 'video/ulpfec'].includes(mime);
     });
-    if (!hasHardwareVideoCodec) {
+
+    let hardwareVideoCodec = getHardwareVideoCodec(codecs);
+    if (!hardwareVideoCodec && this.lockedSendCodec) {
+      const requestedCodec = this.lockedSendCodec;
+      this.lockedSendCodec = null;
+      codecs = await getStreamerCodecPreferences(this.blockedSendMimeTypes);
+      hardwareVideoCodec = getHardwareVideoCodec(codecs);
+
+      if (hardwareVideoCodec) {
+        const codecLabels = {
+          'video/av1': 'AV1',
+          'video/h265': 'H.265',
+          'video/hevc': 'H.265',
+          'video/h264': 'H.264',
+          'video/vp9': 'VP9',
+          'video/vp8': 'VP8'
+        };
+        const requestedLabel = codecLabels[requestedCodec] || requestedCodec;
+        const fallbackLabel = codecLabels[(hardwareVideoCodec.mimeType || '').toLowerCase()] || hardwareVideoCodec.mimeType;
+        const notice = `Codec ${requestedLabel} không được xác minh có encoder GPU trên trình duyệt này; đã chuyển sang ${fallbackLabel} bằng GPU.`;
+        console.warn(`[WebRTC] ${notice}`);
+        this.onCodecAutoFallback?.('auto', notice);
+        return;
+      }
+    }
+
+    if (!hardwareVideoCodec) {
       throw new Error('Không tìm thấy codec có bộ mã hóa GPU đã xác minh. Hãy cập nhật trình duyệt/driver hoặc dùng thiết bị có encoder phần cứng.');
     }
   }
