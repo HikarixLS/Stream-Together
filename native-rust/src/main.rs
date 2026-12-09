@@ -18,6 +18,16 @@ struct ProbePeerConnectionHandler {
             Arc<dyn webrtc::media_stream::track_remote::TrackRemote>,
         >,
     >,
+    incoming_video_track: Option<
+        tokio::sync::mpsc::UnboundedSender<
+            Arc<dyn webrtc::media_stream::track_remote::TrackRemote>,
+        >,
+    >,
+    incoming_audio_track: Option<
+        tokio::sync::mpsc::UnboundedSender<
+            Arc<dyn webrtc::media_stream::track_remote::TrackRemote>,
+        >,
+    >,
 }
 
 impl ProbePeerConnectionHandler {
@@ -34,6 +44,27 @@ impl ProbePeerConnectionHandler {
             connected: Arc::new(AtomicBool::new(false)),
             connected_notify: Arc::new(tokio::sync::Notify::new()),
             incoming_track,
+            incoming_video_track: None,
+            incoming_audio_track: None,
+        }
+    }
+
+    fn new_room(
+        video_track: tokio::sync::mpsc::UnboundedSender<
+            Arc<dyn webrtc::media_stream::track_remote::TrackRemote>,
+        >,
+        audio_track: tokio::sync::mpsc::UnboundedSender<
+            Arc<dyn webrtc::media_stream::track_remote::TrackRemote>,
+        >,
+    ) -> Self {
+        Self {
+            gathering_complete: Arc::new(AtomicBool::new(false)),
+            gathering_notify: Arc::new(tokio::sync::Notify::new()),
+            connected: Arc::new(AtomicBool::new(false)),
+            connected_notify: Arc::new(tokio::sync::Notify::new()),
+            incoming_track: None,
+            incoming_video_track: Some(video_track),
+            incoming_audio_track: Some(audio_track),
         }
     }
 }
@@ -64,6 +95,25 @@ impl webrtc::peer_connection::PeerConnectionEventHandler for ProbePeerConnection
         if let Some(incoming_track) = &self.incoming_track {
             if incoming_track.send(track).is_err() {
                 eprintln!("WebRTC loopback probe could not pass the incoming track to the test.");
+            }
+        } else if let Some(incoming_video_track) = &self.incoming_video_track {
+            let target = match track.kind().await {
+                rtc::rtp_transceiver::rtp_sender::RtpCodecKind::Video => incoming_video_track,
+                rtc::rtp_transceiver::rtp_sender::RtpCodecKind::Audio => {
+                    if let Some(incoming_audio_track) = &self.incoming_audio_track {
+                        incoming_audio_track
+                    } else {
+                        eprintln!("Native room audio track has no receiver.");
+                        return;
+                    }
+                }
+                _ => {
+                    eprintln!("Native room received an unsupported media track.");
+                    return;
+                }
+            };
+            if target.send(track).is_err() {
+                eprintln!("Native room could not pass a remote media track to its receiver.");
             }
         }
     }
@@ -227,7 +277,7 @@ impl eframe::App for StreamTogetherNativeApp {
                     );
                 });
                 if self.room_role == signaling::PeerRole::Streamer {
-                    ui.label("Joining as streamer starts primary-display capture with NVIDIA NVENC after a viewer connects.");
+                    ui.label("Joining as streamer starts primary-display and system-audio capture after a viewer connects. Video uses NVIDIA NVENC.");
                 }
 
                 if self.room_active.load(Ordering::SeqCst) {
@@ -310,7 +360,7 @@ impl eframe::App for StreamTogetherNativeApp {
                         ui.image((texture.id(), source_size * scale));
                     }
                 }
-                ui.small("The viewer decodes H.265 with FFmpeg hardware auto-selection and renders a 720p preview.");
+                ui.small("The viewer decodes H.265 with FFmpeg hardware auto-selection, renders a 720p preview, and plays system audio.");
             });
 
             ui.add_space(20.0);
@@ -461,7 +511,7 @@ impl eframe::App for StreamTogetherNativeApp {
             ui.add_space(20.0);
             ui.group(|ui| {
                 ui.heading("Migration status");
-                ui.label("Native rooms negotiate H.265 WebRTC and stream primary-display video through NVIDIA NVENC. Viewer-side decode/rendering and streamed system audio are still pending.");
+                ui.label("Native rooms stream H.265 video through NVIDIA NVENC and system audio through G.722. Viewer video and audio playback use FFmpeg and WASAPI.");
                 ui.label("The existing website remains unchanged and is not compatible with native app rooms.");
             });
         });
@@ -580,22 +630,33 @@ async fn run_native_room_peer(
     stop: Arc<AtomicBool>,
     repaint: egui::Context,
 ) -> Result<(), String> {
-    let (incoming_sender, mut incoming_receiver) = tokio::sync::mpsc::unbounded_channel();
-    let handler = Arc::new(ProbePeerConnectionHandler::new(Some(incoming_sender)));
+    let (incoming_video_sender, mut incoming_video_receiver) =
+        tokio::sync::mpsc::unbounded_channel();
+    let (incoming_audio_sender, mut incoming_audio_receiver) =
+        tokio::sync::mpsc::unbounded_channel();
+    let handler = Arc::new(ProbePeerConnectionHandler::new_room(
+        incoming_video_sender,
+        incoming_audio_sender,
+    ));
     let connection =
         build_hevc_peer(Arc::clone(&runtime), Arc::clone(&handler), ice_servers).await?;
-    let mut local_track = None;
+    let mut local_tracks = None;
 
     match role {
         signaling::PeerRole::Streamer => {
-            let track = create_hevc_track()?;
-            let sender = connection
-                .add_track(
-                    Arc::clone(&track) as Arc<dyn webrtc::media_stream::track_local::TrackLocal>
-                )
+            let video_track = create_hevc_track()?;
+            let video_sender = connection
+                .add_track(Arc::clone(&video_track)
+                    as Arc<dyn webrtc::media_stream::track_local::TrackLocal>)
                 .await
                 .map_err(|error| format!("Could not add the HEVC screen track: {error}"))?;
-            local_track = Some((track, sender));
+            let audio_track = create_g722_track()?;
+            let audio_sender = connection
+                .add_track(Arc::clone(&audio_track)
+                    as Arc<dyn webrtc::media_stream::track_local::TrackLocal>)
+                .await
+                .map_err(|error| format!("Could not add the system audio track: {error}"))?;
+            local_tracks = Some((video_track, video_sender, audio_track, audio_sender));
 
             let offer = connection
                 .create_offer(None)
@@ -701,12 +762,43 @@ async fn run_native_room_peer(
 
     let result = match role {
         signaling::PeerRole::Streamer => {
-            let (track, sender) =
-                local_track.ok_or_else(|| "The streamer has no local screen track.".to_owned())?;
-            run_screen_stream(track, sender, stop, Arc::clone(&status), repaint).await
+            let (video_track, video_sender, audio_track, audio_sender) =
+                local_tracks.ok_or_else(|| "The streamer has no local media tracks.".to_owned())?;
+            let video = run_screen_stream(
+                video_track,
+                video_sender,
+                Arc::clone(&stop),
+                Arc::clone(&status),
+                repaint.clone(),
+            );
+            let audio = run_audio_stream(
+                audio_track,
+                audio_sender,
+                Arc::clone(&stop),
+                Arc::clone(&status),
+                repaint.clone(),
+            );
+            let (video_result, audio_result) = tokio::join!(video, audio);
+            video_result?;
+            audio_result
         }
         signaling::PeerRole::Viewer => {
-            receive_video_packets(&mut incoming_receiver, stop, status, room_frame, repaint).await
+            let video = receive_video_packets(
+                &mut incoming_video_receiver,
+                Arc::clone(&stop),
+                Arc::clone(&status),
+                room_frame,
+                repaint.clone(),
+            );
+            let audio = receive_audio_track(
+                &mut incoming_audio_receiver,
+                Arc::clone(&stop),
+                status,
+                repaint,
+            );
+            let (video_result, audio_result) = tokio::join!(video, audio);
+            video_result?;
+            audio_result
         }
     };
 
@@ -715,6 +807,41 @@ async fn run_native_room_peer(
         .await
         .map_err(|error| format!("Could not close the room connection: {error}"))?;
     result
+}
+
+fn create_g722_track()
+-> Result<Arc<webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample>, String> {
+    use rtc::peer_connection::configuration::media_engine::MIME_TYPE_G722;
+    use rtc::rtp_transceiver::rtp_sender::{
+        RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+    };
+    use webrtc::media_stream::MediaStreamTrack;
+
+    let track = webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample::new(
+        Instant::now(),
+        MediaStreamTrack::new(
+            "stream-together".to_owned(),
+            "system-audio".to_owned(),
+            "System audio".to_owned(),
+            RtpCodecKind::Audio,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(uuid::Uuid::new_v4().as_u128() as u32),
+                    ..Default::default()
+                },
+                codec: RTCRtpCodec {
+                    mime_type: MIME_TYPE_G722.to_owned(),
+                    clock_rate: 8000,
+                    channels: 0,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: vec![],
+                },
+                ..Default::default()
+            }],
+        ),
+    )
+    .map_err(|error| format!("Could not create the system audio track: {error}"))?;
+    Ok(Arc::new(track))
 }
 
 fn create_hevc_track()
@@ -899,6 +1026,9 @@ async fn run_screen_stream(
         }
     };
 
+    if stream_result.is_err() {
+        stop.store(true, Ordering::SeqCst);
+    }
     let process_result = match child.try_wait() {
         Ok(Some(exit)) => Ok(exit),
         Ok(None) => child
@@ -925,6 +1055,529 @@ async fn run_screen_stream(
         return Err(format!("FFmpeg capture failed: {stderr_output}"));
     }
     stream_result
+}
+
+async fn run_audio_stream(
+    track: Arc<webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample>,
+    sender: Arc<dyn webrtc::rtp_transceiver::RtpSender>,
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<String>>,
+    repaint: egui::Context,
+) -> Result<(), String> {
+    use std::io::{BufReader, Read, Write};
+    use std::process::Stdio;
+    use webrtc::media_stream::Track;
+
+    let payload_type = sender
+        .get_parameters()
+        .await
+        .map_err(|error| format!("Could not inspect the G.722 sender codec: {error}"))?
+        .rtp_parameters
+        .codecs
+        .first()
+        .map(|codec| codec.payload_type)
+        .ok_or_else(|| "No negotiated G.722 payload type is available.".to_owned())?;
+    let ssrc = track
+        .ssrcs()
+        .await
+        .first()
+        .copied()
+        .ok_or_else(|| "The system audio track has no SSRC.".to_owned())?;
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-i",
+            "pipe:0",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "g722",
+            "-flush_packets",
+            "1",
+            "-f",
+            "g722",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not start the G.722 audio encoder: {error}"))?;
+    let encoder_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "FFmpeg did not provide an audio encoder input stream.".to_owned())?;
+    let encoder_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "FFmpeg did not provide an encoded audio stream.".to_owned())?;
+    let encoder_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "FFmpeg did not provide audio encoder diagnostics.".to_owned())?;
+    let (pcm_sender, pcm_receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+    let (capture_error_sender, capture_error_receiver) = std::sync::mpsc::channel::<String>();
+    let capture_stop = Arc::clone(&stop);
+    let capture_thread = std::thread::spawn(move || {
+        if let Err(error) = run_wasapi_loopback_capture(capture_stop, pcm_sender) {
+            let _ = capture_error_sender.send(error);
+        }
+    });
+    let (encoder_error_sender, encoder_error_receiver) = std::sync::mpsc::channel::<String>();
+    let writer_thread = std::thread::spawn(move || {
+        let mut stdin = encoder_stdin;
+        while let Ok(pcm) = pcm_receiver.recv() {
+            if let Err(error) = stdin.write_all(&pcm) {
+                let _ = encoder_error_sender
+                    .send(format!("Could not feed system audio to FFmpeg: {error}"));
+                break;
+            }
+        }
+    });
+    let (sample_sender, mut sample_receiver) =
+        tokio::sync::mpsc::channel::<Result<rtc::media::Sample, String>>(8);
+    let reader_thread = std::thread::spawn(move || {
+        let mut stdout = BufReader::new(encoder_stdout);
+        loop {
+            let mut data = vec![0; 160];
+            match stdout.read_exact(&mut data) {
+                Ok(()) => {
+                    let sample = rtc::media::Sample {
+                        data: data.into(),
+                        timestamp: Instant::now(),
+                        duration: Duration::from_millis(20),
+                        packet_timestamp: 0,
+                        prev_dropped_packets: 0,
+                        prev_padding_packets: 0,
+                    };
+                    if sample_sender.blocking_send(Ok(sample)).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => {
+                    let _ = sample_sender
+                        .blocking_send(Err(format!("Could not read encoded G.722 audio: {error}")));
+                    break;
+                }
+            }
+        }
+    });
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    let stderr_copy = Arc::clone(&stderr_text);
+    let stderr_thread = std::thread::spawn(move || {
+        let mut stderr = encoder_stderr;
+        match stderr_copy.lock() {
+            Ok(mut text) => {
+                if let Err(error) = stderr.read_to_string(&mut text) {
+                    eprintln!("Could not read FFmpeg audio encoder diagnostics: {error}");
+                }
+            }
+            Err(error) => eprintln!("Could not lock FFmpeg audio encoder diagnostics: {error}"),
+        }
+    });
+
+    set_room_status(&status, "Capturing system audio and streaming G.722.");
+    repaint.request_repaint();
+    let stream_result = loop {
+        if stop.load(Ordering::SeqCst) {
+            break Ok(());
+        }
+        if let Ok(error) = capture_error_receiver.try_recv() {
+            break Err(error);
+        }
+        if let Ok(error) = encoder_error_receiver.try_recv() {
+            break Err(error);
+        }
+        match child.try_wait() {
+            Ok(Some(exit)) => break Err(format!("The G.722 encoder exited unexpectedly: {exit}")),
+            Ok(None) => {}
+            Err(error) => break Err(format!("Could not inspect the G.722 encoder: {error}")),
+        }
+        match tokio::time::timeout(Duration::from_millis(100), sample_receiver.recv()).await {
+            Ok(Some(Ok(sample))) => {
+                if let Err(error) = track
+                    .sample_writer(ssrc, payload_type)
+                    .write_sample(&sample)
+                    .await
+                {
+                    break Err(format!("Could not send encoded system audio: {error}"));
+                }
+            }
+            Ok(Some(Err(error))) => break Err(error),
+            Ok(None) => break Err("The G.722 encoder stream ended unexpectedly.".to_owned()),
+            Err(_) => {}
+        }
+    };
+
+    if stream_result.is_err() {
+        stop.store(true, Ordering::SeqCst);
+    }
+    let process_result = match child.try_wait() {
+        Ok(Some(exit)) => Ok(exit),
+        Ok(None) => child
+            .kill()
+            .and_then(|_| child.wait())
+            .map_err(|error| format!("Could not stop the G.722 audio encoder: {error}")),
+        Err(error) => Err(format!(
+            "Could not inspect the G.722 audio encoder: {error}"
+        )),
+    };
+    capture_thread
+        .join()
+        .map_err(|_| "The WASAPI loopback capture thread failed.".to_owned())?;
+    writer_thread
+        .join()
+        .map_err(|_| "The G.722 encoder input thread failed.".to_owned())?;
+    reader_thread
+        .join()
+        .map_err(|_| "The G.722 encoder output thread failed.".to_owned())?;
+    stderr_thread
+        .join()
+        .map_err(|_| "The G.722 encoder diagnostics thread failed.".to_owned())?;
+
+    let stderr_output = stderr_text
+        .lock()
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_else(|error| format!("Could not read G.722 encoder diagnostics: {error}"));
+    let exit = process_result?;
+    if !exit.success() && !stop.load(Ordering::SeqCst) {
+        return Err(format!(
+            "FFmpeg G.722 audio encoding failed: {stderr_output}"
+        ));
+    }
+    stream_result
+}
+
+fn run_wasapi_loopback_capture(
+    stop: Arc<AtomicBool>,
+    pcm_sender: std::sync::mpsc::SyncSender<Vec<u8>>,
+) -> Result<(), String> {
+    wasapi::initialize_mta()
+        .ok()
+        .map_err(|error| format!("Could not initialize Windows audio capture: {error}"))?;
+    let enumerator = wasapi::DeviceEnumerator::new()
+        .map_err(|error| format!("Could not enumerate Windows audio devices: {error}"))?;
+    let device = enumerator
+        .get_default_device(wasapi::Direction::Render)
+        .map_err(|error| format!("Could not find the default audio output device: {error}"))?;
+    let mut audio_client = device
+        .get_iaudioclient()
+        .map_err(|error| format!("Could not create the WASAPI audio client: {error}"))?;
+    let desired_format =
+        wasapi::WaveFormat::new(32, 32, wasapi::SampleType::Float, 48_000, 2, None);
+    let (_, minimum_period) = audio_client
+        .get_device_period()
+        .map_err(|error| format!("Could not query the audio device period: {error}"))?;
+    audio_client
+        .initialize_client(
+            &desired_format,
+            wasapi::Direction::Capture,
+            wasapi::StreamMode::EventsShared {
+                autoconvert: true,
+                buffer_duration_hns: minimum_period,
+            },
+            None,
+        )
+        .map_err(|error| format!("Could not initialize WASAPI loopback capture: {error}"))?;
+    let event = audio_client
+        .set_get_eventhandle()
+        .map_err(|error| format!("Could not create the audio capture event: {error}"))?;
+    let capture_client = audio_client
+        .get_audiocaptureclient()
+        .map_err(|error| format!("Could not create the audio capture stream: {error}"))?;
+    audio_client
+        .start_stream()
+        .map_err(|error| format!("Could not start WASAPI loopback capture: {error}"))?;
+
+    let capture_result: Result<(), String> = (|| {
+        let mut sample_queue = std::collections::VecDeque::new();
+        while !stop.load(Ordering::SeqCst) {
+            capture_client
+                .read_from_device_to_deque(&mut sample_queue)
+                .map_err(|error| format!("Could not read system audio samples: {error}"))?;
+            let chunk_size = sample_queue.len() / 8 * 8;
+            if chunk_size > 0 {
+                let chunk = sample_queue.drain(..chunk_size).collect::<Vec<_>>();
+                pcm_sender.send(chunk).map_err(|_| {
+                    "The G.722 encoder stopped accepting captured audio.".to_owned()
+                })?;
+            }
+            if !stop.load(Ordering::SeqCst) {
+                event.wait_for_event(100).map_err(|error| {
+                    format!("Could not wait for the next system audio buffer: {error}")
+                })?;
+            }
+        }
+        Ok(())
+    })();
+    let stop_result = audio_client.stop_stream();
+    capture_result?;
+    stop_result.map_err(|error| format!("Could not stop WASAPI loopback capture: {error}"))
+}
+
+async fn receive_audio_track(
+    incoming_receiver: &mut tokio::sync::mpsc::UnboundedReceiver<
+        Arc<dyn webrtc::media_stream::track_remote::TrackRemote>,
+    >,
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<String>>,
+    repaint: egui::Context,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use webrtc::media_stream::track_remote::TrackRemoteEvent;
+
+    let track = tokio::time::timeout(Duration::from_secs(30), incoming_receiver.recv())
+        .await
+        .map_err(|_| "Timed out waiting for the incoming system audio track.".to_owned())?
+        .ok_or_else(|| "The incoming system audio track channel closed.".to_owned())?;
+    let mut decoder = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "g722",
+            "-i",
+            "pipe:0",
+            "-f",
+            "s16le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not start the G.722 audio decoder: {error}"))?;
+    let decoder_stdin = decoder
+        .stdin
+        .take()
+        .ok_or_else(|| "FFmpeg did not provide an audio decoder input stream.".to_owned())?;
+    let decoder_stdout = decoder
+        .stdout
+        .take()
+        .ok_or_else(|| "FFmpeg did not provide decoded audio.".to_owned())?;
+    let mut decoder_stderr = decoder
+        .stderr
+        .take()
+        .ok_or_else(|| "FFmpeg did not provide audio decoder diagnostics.".to_owned())?;
+    let (audio_sender, audio_receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+    let (decoder_error_sender, decoder_error_receiver) = std::sync::mpsc::channel::<String>();
+    let writer_thread = std::thread::spawn(move || {
+        let mut stdin = decoder_stdin;
+        while let Ok(packet) = audio_receiver.recv() {
+            if let Err(error) = stdin.write_all(&packet) {
+                let _ =
+                    decoder_error_sender.send(format!("Could not feed G.722 to FFmpeg: {error}"));
+                break;
+            }
+        }
+    });
+    let (pcm_sender, pcm_receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+    let pcm_reader_thread = std::thread::spawn(move || {
+        let mut stdout = decoder_stdout;
+        loop {
+            let mut pcm = vec![0; 3_840];
+            match stdout.read_exact(&mut pcm) {
+                Ok(()) => {
+                    if pcm_sender.send(pcm).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => {
+                    eprintln!("Could not read decoded system audio: {error}");
+                    break;
+                }
+            }
+        }
+    });
+    let playback_stop = Arc::clone(&stop);
+    let playback_thread =
+        std::thread::spawn(move || run_wasapi_playback(pcm_receiver, playback_stop));
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    let stderr_copy = Arc::clone(&stderr_text);
+    let stderr_thread = std::thread::spawn(move || match stderr_copy.lock() {
+        Ok(mut text) => {
+            if let Err(error) = decoder_stderr.read_to_string(&mut text) {
+                eprintln!("Could not read FFmpeg audio decoder diagnostics: {error}");
+            }
+        }
+        Err(error) => eprintln!("Could not lock FFmpeg audio decoder diagnostics: {error}"),
+    });
+
+    set_room_status(&status, "Receiving and playing system audio.");
+    repaint.request_repaint();
+    let receive_result = loop {
+        if stop.load(Ordering::SeqCst) {
+            break Ok(());
+        }
+        if let Ok(error) = decoder_error_receiver.try_recv() {
+            break Err(error);
+        }
+        match decoder.try_wait() {
+            Ok(Some(exit)) => {
+                break Err(format!(
+                    "The G.722 audio decoder exited unexpectedly: {exit}"
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                break Err(format!(
+                    "Could not inspect the G.722 audio decoder: {error}"
+                ));
+            }
+        }
+        match tokio::time::timeout(Duration::from_millis(100), track.poll()).await {
+            Ok(Some(TrackRemoteEvent::OnRtpPacket(packet))) => {
+                if audio_sender.send(packet.payload.to_vec()).is_err() {
+                    break Err("The audio decoder stopped accepting G.722 packets.".to_owned());
+                }
+            }
+            Ok(Some(TrackRemoteEvent::OnError)) => {
+                break Err("The remote system audio track reported an RTP error.".to_owned());
+            }
+            Ok(None) => break Err("The remote system audio track ended.".to_owned()),
+            Ok(Some(_)) | Err(_) => {}
+        }
+    };
+
+    if receive_result.is_err() {
+        stop.store(true, Ordering::SeqCst);
+    }
+    drop(audio_sender);
+    let process_result = match decoder.try_wait() {
+        Ok(Some(exit)) => Ok(exit),
+        Ok(None) => decoder
+            .kill()
+            .and_then(|_| decoder.wait())
+            .map_err(|error| format!("Could not stop the G.722 audio decoder: {error}")),
+        Err(error) => Err(format!(
+            "Could not inspect the G.722 audio decoder: {error}"
+        )),
+    };
+    writer_thread
+        .join()
+        .map_err(|_| "The G.722 decoder input thread failed.".to_owned())?;
+    pcm_reader_thread
+        .join()
+        .map_err(|_| "The decoded audio reader thread failed.".to_owned())?;
+    let playback_result = playback_thread
+        .join()
+        .map_err(|_| "The WASAPI playback thread failed.".to_owned())?;
+    stderr_thread
+        .join()
+        .map_err(|_| "The audio decoder diagnostics thread failed.".to_owned())?;
+
+    let stderr_output = stderr_text
+        .lock()
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_else(|error| format!("Could not read audio decoder diagnostics: {error}"));
+    let exit = process_result?;
+    if !exit.success() && !stop.load(Ordering::SeqCst) {
+        return Err(format!("FFmpeg G.722 decoding failed: {stderr_output}"));
+    }
+    playback_result?;
+    receive_result
+}
+
+fn run_wasapi_playback(
+    pcm_receiver: std::sync::mpsc::Receiver<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    use std::collections::VecDeque;
+
+    wasapi::initialize_mta()
+        .ok()
+        .map_err(|error| format!("Could not initialize Windows audio playback: {error}"))?;
+    let enumerator = wasapi::DeviceEnumerator::new()
+        .map_err(|error| format!("Could not enumerate Windows audio devices: {error}"))?;
+    let device = enumerator
+        .get_default_device(wasapi::Direction::Render)
+        .map_err(|error| format!("Could not find the default audio output device: {error}"))?;
+    let mut audio_client = device
+        .get_iaudioclient()
+        .map_err(|error| format!("Could not create the WASAPI audio client: {error}"))?;
+    let desired_format = wasapi::WaveFormat::new(16, 16, wasapi::SampleType::Int, 48_000, 2, None);
+    let block_align = desired_format.get_blockalign() as usize;
+    let (_, minimum_period) = audio_client
+        .get_device_period()
+        .map_err(|error| format!("Could not query the audio device period: {error}"))?;
+    audio_client
+        .initialize_client(
+            &desired_format,
+            wasapi::Direction::Render,
+            wasapi::StreamMode::EventsShared {
+                autoconvert: true,
+                buffer_duration_hns: minimum_period,
+            },
+            None,
+        )
+        .map_err(|error| format!("Could not initialize WASAPI audio playback: {error}"))?;
+    let event = audio_client
+        .set_get_eventhandle()
+        .map_err(|error| format!("Could not create the audio playback event: {error}"))?;
+    let render_client = audio_client
+        .get_audiorenderclient()
+        .map_err(|error| format!("Could not create the audio render stream: {error}"))?;
+    let mut sample_queue = VecDeque::new();
+    let buffer_frames = audio_client
+        .get_buffer_size()
+        .map_err(|error| format!("Could not get the audio playback buffer size: {error}"))?;
+    let initial_silence = vec![0; buffer_frames as usize * block_align];
+    render_client
+        .write_to_device(&initial_silence, None)
+        .map_err(|error| format!("Could not prime the WASAPI playback buffer: {error}"))?;
+    audio_client
+        .start_stream()
+        .map_err(|error| format!("Could not start WASAPI audio playback: {error}"))?;
+
+    let playback_result: Result<(), String> = (|| {
+        while !stop.load(Ordering::SeqCst) {
+            let frames = audio_client
+                .get_available_space_in_frames()
+                .map_err(|error| format!("Could not query the playback buffer: {error}"))?;
+            let required_bytes = frames as usize * block_align;
+            while sample_queue.len() < required_bytes {
+                match pcm_receiver.try_recv() {
+                    Ok(pcm) => sample_queue.extend(pcm),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            if sample_queue.len() < required_bytes {
+                sample_queue.resize(required_bytes, 0);
+            }
+            render_client
+                .write_to_device_from_deque(frames as usize, &mut sample_queue, None)
+                .map_err(|error| format!("Could not play received system audio: {error}"))?;
+            if !stop.load(Ordering::SeqCst) {
+                event.wait_for_event(100).map_err(|error| {
+                    format!("Could not wait for the next audio playback buffer: {error}")
+                })?;
+            }
+        }
+        Ok(())
+    })();
+    let stop_result = audio_client.stop_stream();
+    playback_result?;
+    stop_result.map_err(|error| format!("Could not stop WASAPI audio playback: {error}"))
 }
 
 async fn receive_video_packets(
@@ -1088,6 +1741,9 @@ async fn receive_video_packets(
         }
     };
 
+    if receive_result.is_err() {
+        stop.store(true, Ordering::SeqCst);
+    }
     drop(decoder_input_sender);
     let process_result = match decoder.try_wait() {
         Ok(Some(exit)) => Ok(exit),
@@ -1551,6 +2207,9 @@ async fn build_hevc_peer(
 
     let mut media_engine = MediaEngine::default();
     media_engine
+        .register_default_codecs()
+        .map_err(|error| format!("Could not register the default audio/video codecs: {error}"))?;
+    media_engine
         .register_codec(
             RTCRtpCodecParameters {
                 rtp_codec: RTCRtpCodec {
@@ -1560,7 +2219,7 @@ async fn build_hevc_peer(
                     sdp_fmtp_line: String::new(),
                     rtcp_feedback: vec![],
                 },
-                payload_type: 98,
+                payload_type: 120,
                 ..Default::default()
             },
             RtpCodecKind::Video,
