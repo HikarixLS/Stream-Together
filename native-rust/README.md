@@ -2,7 +2,7 @@
 
 This is a Windows-native Rust app, separate from the existing React website. It can test H.265 encoding, capture the primary display with FFmpeg's `ddagrab`, and join Firebase-signaled native rooms. Native peers negotiate an H.265 WebRTC video track; the streamer explicitly chooses **Join and share screen**, which captures the primary display and encodes with `hevc_nvenc` only. There is no CPU encoder fallback.
 
-The viewer currently receives and counts HEVC RTP packets but does not yet decode or render video. System audio is still only a separate, user-triggered WASAPI loopback test; it is not included in room streams. The short capture and audio tests do not save or send captured content. Native rooms are not compatible with website rooms.
+The viewer reassembles HEVC RTP, decodes through FFmpeg with hardware-decoder auto-selection, and renders a 720p preview. System audio is still only a separate, user-triggered WASAPI loopback test; it is not included in room streams. The short capture and audio tests do not save or send captured content. Native rooms are not compatible with website rooms.
 
 ## Requirements
 

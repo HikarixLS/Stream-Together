@@ -132,6 +132,11 @@ enum AudioTestState {
     Failed(String),
 }
 
+struct DecodedVideoFrame {
+    rgba: Vec<u8>,
+    size: [usize; 2],
+}
+
 struct StreamTogetherNativeApp {
     probe: Arc<Mutex<ProbeState>>,
     capture_test: Arc<Mutex<CaptureTestState>>,
@@ -140,6 +145,8 @@ struct StreamTogetherNativeApp {
     display_name: String,
     room_role: signaling::PeerRole,
     room_status: Arc<Mutex<String>>,
+    room_frame: Arc<Mutex<Option<DecodedVideoFrame>>>,
+    room_texture: Option<egui::TextureHandle>,
     room_active: Arc<AtomicBool>,
     room_stop: Arc<AtomicBool>,
 }
@@ -152,6 +159,7 @@ impl StreamTogetherNativeApp {
         let capture_test = Arc::new(Mutex::new(CaptureTestState::Idle));
         let audio_test = Arc::new(Mutex::new(AudioTestState::Idle));
         let room_status = Arc::new(Mutex::new("Not connected to a room.".to_owned()));
+        let room_frame = Arc::new(Mutex::new(None));
         let room_active = Arc::new(AtomicBool::new(false));
         let room_stop = Arc::new(AtomicBool::new(false));
         let probe_result = Arc::clone(&probe);
@@ -177,6 +185,8 @@ impl StreamTogetherNativeApp {
             display_name: "Viewer".to_owned(),
             room_role: signaling::PeerRole::Viewer,
             room_status,
+            room_frame,
+            room_texture: None,
             room_active,
             room_stop,
         }
@@ -247,12 +257,17 @@ impl eframe::App for StreamTogetherNativeApp {
                         Ok(()) => {
                             self.room_stop.store(false, Ordering::SeqCst);
                             self.room_active.store(true, Ordering::SeqCst);
+                            self.room_texture = None;
+                            if let Ok(mut frame) = self.room_frame.lock() {
+                                *frame = None;
+                            }
                             set_room_status(&self.room_status, "Connecting to Firebase…");
                             start_room_presence(
                                 room_id,
                                 display_name,
                                 role,
                                 Arc::clone(&self.room_status),
+                                Arc::clone(&self.room_frame),
                                 Arc::clone(&self.room_active),
                                 Arc::clone(&self.room_stop),
                                 ui.ctx().clone(),
@@ -268,7 +283,34 @@ impl eframe::App for StreamTogetherNativeApp {
                     .map(|status| status.clone())
                     .unwrap_or_else(|error| format!("Could not read room status: {error}"));
                 ui.label(status);
-                ui.small("The viewer receives HEVC RTP packets; video decoding and rendering are not implemented yet.");
+                let frame = self
+                    .room_frame
+                    .lock()
+                    .ok()
+                    .and_then(|mut frame| frame.take());
+                if let Some(frame) = frame {
+                    let image =
+                        egui::ColorImage::from_rgba_unmultiplied(frame.size, &frame.rgba);
+                    if let Some(texture) = self.room_texture.as_mut() {
+                        texture.set(image, egui::TextureOptions::LINEAR);
+                    } else {
+                        self.room_texture = Some(ui.ctx().load_texture(
+                            "native-room-video",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                if self.room_active.load(Ordering::SeqCst) {
+                    if let Some(texture) = self.room_texture.as_ref() {
+                        let source_size = texture.resolution_vec2();
+                        let scale = (ui.available_width() / source_size.x)
+                            .min(360.0 / source_size.y)
+                            .min(1.0);
+                        ui.image((texture.id(), source_size * scale));
+                    }
+                }
+                ui.small("The viewer decodes H.265 with FFmpeg hardware auto-selection and renders a 720p preview.");
             });
 
             ui.add_space(20.0);
@@ -437,6 +479,7 @@ fn start_room_presence(
     display_name: String,
     role: signaling::PeerRole,
     status: Arc<Mutex<String>>,
+    room_frame: Arc<Mutex<Option<DecodedVideoFrame>>>,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     repaint: egui::Context,
@@ -487,6 +530,7 @@ fn start_room_presence(
                             ice_servers,
                             &ice_mode,
                             Arc::clone(&status),
+                            Arc::clone(&room_frame),
                             Arc::clone(&stop),
                             repaint.clone(),
                         )
@@ -532,6 +576,7 @@ async fn run_native_room_peer(
     ice_servers: Vec<rtc::peer_connection::transport::RTCIceServer>,
     ice_mode: &str,
     status: Arc<Mutex<String>>,
+    room_frame: Arc<Mutex<Option<DecodedVideoFrame>>>,
     stop: Arc<AtomicBool>,
     repaint: egui::Context,
 ) -> Result<(), String> {
@@ -661,7 +706,7 @@ async fn run_native_room_peer(
             run_screen_stream(track, sender, stop, Arc::clone(&status), repaint).await
         }
         signaling::PeerRole::Viewer => {
-            receive_video_packets(&mut incoming_receiver, stop, status, repaint).await
+            receive_video_packets(&mut incoming_receiver, stop, status, room_frame, repaint).await
         }
     };
 
@@ -808,10 +853,13 @@ async fn run_screen_stream(
     let stderr_copy = Arc::clone(&stderr_text);
     let stderr_thread = std::thread::spawn(move || {
         let mut stderr = stderr;
-        if let Err(error) =
-            std::io::Read::read_to_string(&mut stderr, &mut *stderr_copy.lock().unwrap())
-        {
-            eprintln!("Could not read FFmpeg capture diagnostics: {error}");
+        match stderr_copy.lock() {
+            Ok(mut text) => {
+                if let Err(error) = std::io::Read::read_to_string(&mut stderr, &mut text) {
+                    eprintln!("Could not read FFmpeg capture diagnostics: {error}");
+                }
+            }
+            Err(error) => eprintln!("Could not lock FFmpeg capture diagnostics: {error}"),
         }
     });
 
@@ -885,42 +933,296 @@ async fn receive_video_packets(
     >,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<String>>,
+    room_frame: Arc<Mutex<Option<DecodedVideoFrame>>>,
     repaint: egui::Context,
 ) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
     use webrtc::media_stream::track_remote::TrackRemoteEvent;
 
     let track = tokio::time::timeout(Duration::from_secs(30), incoming_receiver.recv())
         .await
         .map_err(|_| "Timed out waiting for the incoming screen track.".to_owned())?
         .ok_or_else(|| "The incoming screen track channel closed.".to_owned())?;
+    let mut decoder = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-hwaccel",
+            "auto",
+            "-f",
+            "hevc",
+            "-i",
+            "pipe:0",
+            "-vf",
+            "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=rgba",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not start the FFmpeg HEVC decoder: {error}"))?;
+    let decoder_stdin = decoder
+        .stdin
+        .take()
+        .ok_or_else(|| "FFmpeg did not provide a decoder input stream.".to_owned())?;
+    let decoder_stdout = decoder
+        .stdout
+        .take()
+        .ok_or_else(|| "FFmpeg did not provide a decoded-video stream.".to_owned())?;
+    let mut decoder_stderr = decoder
+        .stderr
+        .take()
+        .ok_or_else(|| "FFmpeg did not provide a decoder diagnostics stream.".to_owned())?;
+    let (decoder_input_sender, decoder_input_receiver) =
+        std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    let (decoder_error_sender, decoder_error_receiver) = std::sync::mpsc::channel::<String>();
+    let writer_thread = std::thread::spawn(move || {
+        let mut decoder_stdin = decoder_stdin;
+        while let Ok(frame) = decoder_input_receiver.recv() {
+            if let Err(error) = decoder_stdin.write_all(&frame) {
+                let _ =
+                    decoder_error_sender.send(format!("Could not feed HEVC to FFmpeg: {error}"));
+                break;
+            }
+        }
+    });
+    let frame_state = Arc::clone(&room_frame);
+    let frame_repaint = repaint.clone();
+    let frame_thread = std::thread::spawn(move || {
+        const FRAME_WIDTH: usize = 1280;
+        const FRAME_HEIGHT: usize = 720;
+        let mut stdout = decoder_stdout;
+        loop {
+            let mut rgba = vec![0; FRAME_WIDTH * FRAME_HEIGHT * 4];
+            match stdout.read_exact(&mut rgba) {
+                Ok(()) => {
+                    if let Ok(mut frame) = frame_state.lock() {
+                        *frame = Some(DecodedVideoFrame {
+                            rgba,
+                            size: [FRAME_WIDTH, FRAME_HEIGHT],
+                        });
+                    }
+                    frame_repaint.request_repaint();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => {
+                    eprintln!("Could not read decoded video frame: {error}");
+                    break;
+                }
+            }
+        }
+    });
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    let stderr_copy = Arc::clone(&stderr_text);
+    let stderr_thread = std::thread::spawn(move || match stderr_copy.lock() {
+        Ok(mut text) => {
+            if let Err(error) = decoder_stderr.read_to_string(&mut text) {
+                eprintln!("Could not read FFmpeg decoder diagnostics: {error}");
+            }
+        }
+        Err(error) => eprintln!("Could not lock FFmpeg decoder diagnostics: {error}"),
+    });
+
+    set_room_status(
+        &status,
+        "Receiving H.265; initializing the FFmpeg viewer decoder.",
+    );
+    repaint.request_repaint();
+    let mut assembler = H265RtpAssembler::default();
     let mut total_bytes = 0u64;
     let mut packet_count = 0u64;
     let mut last_report = Instant::now();
 
-    while !stop.load(Ordering::SeqCst) {
+    let receive_result = loop {
+        if stop.load(Ordering::SeqCst) {
+            break Ok(());
+        }
+        if let Ok(error) = decoder_error_receiver.try_recv() {
+            break Err(error);
+        }
+        match decoder.try_wait() {
+            Ok(Some(exit)) => {
+                break Err(format!(
+                    "The FFmpeg viewer decoder exited unexpectedly: {exit}"
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => break Err(format!("Could not inspect the FFmpeg decoder: {error}")),
+        }
         match tokio::time::timeout(Duration::from_secs(1), track.poll()).await {
             Ok(Some(TrackRemoteEvent::OnRtpPacket(packet))) => {
                 total_bytes += packet.payload.len() as u64;
                 packet_count += 1;
+                match assembler.push(&packet) {
+                    Ok(Some(frame)) => {
+                        if decoder_input_sender.send(frame).is_err() {
+                            break Err(
+                                "The FFmpeg viewer decoder stopped accepting video.".to_owned()
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => break Err(error),
+                }
             }
             Ok(Some(TrackRemoteEvent::OnError)) => {
-                return Err("The remote screen track reported an RTP error.".to_owned());
+                break Err("The remote screen track reported an RTP error.".to_owned());
             }
-            Ok(None) => return Err("The remote screen track ended.".to_owned()),
+            Ok(None) => break Err("The remote screen track ended.".to_owned()),
             Ok(Some(_)) | Err(_) => {}
         }
         if last_report.elapsed() >= Duration::from_secs(2) {
             set_room_status(
                 &status,
                 &format!(
-                    "Receiving HEVC RTP packets ({packet_count} packets, {total_bytes} bytes). Video preview decoding is not implemented yet."
+                    "Receiving and decoding H.265 ({packet_count} RTP packets, {total_bytes} bytes)."
                 ),
             );
             repaint.request_repaint();
             last_report = Instant::now();
         }
+    };
+
+    drop(decoder_input_sender);
+    let process_result = match decoder.try_wait() {
+        Ok(Some(exit)) => Ok(exit),
+        Ok(None) => decoder
+            .kill()
+            .and_then(|_| decoder.wait())
+            .map_err(|error| format!("Could not stop the FFmpeg viewer decoder: {error}")),
+        Err(error) => Err(format!(
+            "Could not inspect the FFmpeg viewer decoder: {error}"
+        )),
+    };
+    writer_thread
+        .join()
+        .map_err(|_| "The FFmpeg decoder input thread failed.".to_owned())?;
+    frame_thread
+        .join()
+        .map_err(|_| "The decoded-video frame thread failed.".to_owned())?;
+    stderr_thread
+        .join()
+        .map_err(|_| "The FFmpeg decoder diagnostics thread failed.".to_owned())?;
+    if let Ok(mut frame) = room_frame.lock() {
+        *frame = None;
     }
-    Ok(())
+
+    let stderr_output = stderr_text
+        .lock()
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_else(|error| format!("Could not read FFmpeg decoder diagnostics: {error}"));
+    let exit = process_result?;
+    if !exit.success() && !stop.load(Ordering::SeqCst) {
+        return Err(format!("FFmpeg HEVC decoding failed: {stderr_output}"));
+    }
+    receive_result
+}
+
+#[derive(Default)]
+struct H265RtpAssembler {
+    timestamp: Option<u32>,
+    last_sequence: Option<u16>,
+    frame: Vec<u8>,
+    fragment: Option<Vec<u8>>,
+}
+
+impl H265RtpAssembler {
+    fn push(&mut self, packet: &rtc::rtp::Packet) -> Result<Option<Vec<u8>>, String> {
+        const ANNEX_B_START_CODE: [u8; 4] = [0, 0, 0, 1];
+        let payload = packet.payload.as_ref();
+        if payload.len() < 2 {
+            return Err("Received a truncated HEVC RTP payload.".to_owned());
+        }
+
+        if self
+            .last_sequence
+            .is_some_and(|last| packet.header.sequence_number != last.wrapping_add(1))
+        {
+            self.frame.clear();
+            self.fragment = None;
+        }
+        self.last_sequence = Some(packet.header.sequence_number);
+
+        if self.timestamp != Some(packet.header.timestamp) {
+            self.timestamp = Some(packet.header.timestamp);
+            self.frame.clear();
+            self.fragment = None;
+        }
+        let nal_type = (payload[0] >> 1) & 0x3f;
+        match nal_type {
+            49 => {
+                if payload.len() < 4 {
+                    return Err("Received a truncated HEVC fragmentation unit.".to_owned());
+                }
+                let fragment_header = payload[2];
+                let is_start = fragment_header & 0x80 != 0;
+                let is_end = fragment_header & 0x40 != 0;
+                if is_start {
+                    if self.fragment.is_some() {
+                        return Err("Received a nested HEVC fragmentation unit.".to_owned());
+                    }
+                    let mut fragment = Vec::with_capacity(payload.len() + 4);
+                    fragment.extend_from_slice(&ANNEX_B_START_CODE);
+                    fragment.push((payload[0] & 0x81) | ((fragment_header & 0x3f) << 1));
+                    fragment.push(payload[1]);
+                    fragment.extend_from_slice(&payload[3..]);
+                    self.fragment = Some(fragment);
+                } else {
+                    let Some(fragment) = self.fragment.as_mut() else {
+                        return Ok(None);
+                    };
+                    fragment.extend_from_slice(&payload[3..]);
+                }
+                if is_end {
+                    if let Some(fragment) = self.fragment.take() {
+                        self.frame.extend_from_slice(&fragment);
+                    }
+                }
+            }
+            48 => {
+                let mut index = 2;
+                while index + 2 <= payload.len() {
+                    let nal_length =
+                        u16::from_be_bytes([payload[index], payload[index + 1]]) as usize;
+                    index += 2;
+                    if nal_length == 0 || index + nal_length > payload.len() {
+                        return Err("Received a malformed HEVC aggregation packet.".to_owned());
+                    }
+                    self.frame.extend_from_slice(&ANNEX_B_START_CODE);
+                    self.frame
+                        .extend_from_slice(&payload[index..index + nal_length]);
+                    index += nal_length;
+                }
+                if index != payload.len() {
+                    return Err("Received a truncated HEVC aggregation packet.".to_owned());
+                }
+            }
+            50 => return Err("HEVC PACI packets are not supported.".to_owned()),
+            _ => {
+                self.frame.extend_from_slice(&ANNEX_B_START_CODE);
+                self.frame.extend_from_slice(payload);
+            }
+        }
+
+        if packet.header.marker {
+            if self.fragment.is_some() {
+                return Err(
+                    "An HEVC frame ended before its fragmentation unit completed.".to_owned(),
+                );
+            }
+            let frame = std::mem::take(&mut self.frame);
+            self.timestamp = None;
+            if !frame.is_empty() {
+                return Ok(Some(frame));
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn set_room_status(status: &Arc<Mutex<String>>, message: &str) {
@@ -1486,7 +1788,7 @@ fn configure_style(context: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_ddagrab, has_hevc_nvenc};
+    use super::{H265RtpAssembler, has_ddagrab, has_hevc_nvenc};
 
     #[test]
     fn detects_the_explicit_hardware_encoder() {
@@ -1513,5 +1815,38 @@ mod tests {
     #[test]
     fn does_not_accept_an_unrelated_filter_name() {
         assert!(!has_ddagrab(" .. ddagrab_fake ->V other filter"));
+    }
+
+    #[test]
+    fn assembles_single_hevc_nal_into_annex_b() {
+        let mut packet = rtc::rtp::Packet::default();
+        packet.header.timestamp = 1;
+        packet.header.marker = true;
+        packet.payload = vec![0x26, 0x01, 0xaa].into();
+
+        assert_eq!(
+            H265RtpAssembler::default().push(&packet).unwrap(),
+            Some(vec![0, 0, 0, 1, 0x26, 0x01, 0xaa])
+        );
+    }
+
+    #[test]
+    fn reassembles_fragmented_hevc_nal() {
+        let mut assembler = H265RtpAssembler::default();
+        let mut start = rtc::rtp::Packet::default();
+        start.header.timestamp = 1;
+        start.header.sequence_number = 7;
+        start.payload = vec![0x62, 0x01, 0x93, 0xaa].into();
+        let mut end = rtc::rtp::Packet::default();
+        end.header.timestamp = 1;
+        end.header.sequence_number = 8;
+        end.header.marker = true;
+        end.payload = vec![0x62, 0x01, 0x53, 0xbb].into();
+
+        assert!(assembler.push(&start).unwrap().is_none());
+        assert_eq!(
+            assembler.push(&end).unwrap(),
+            Some(vec![0, 0, 0, 1, 0x26, 0x01, 0xaa, 0xbb])
+        );
     }
 }
