@@ -5,4 +5,13 @@ edition = "2024"
 publish = false
 
 [dependencies]
+async-trait = "0.1.92"
 eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rtc = "0.21.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1", features = ["sync"] }
+uuid = { version = "1", features = ["v4"] }
+wasapi = "0.28.0"
+webrtc = "0.21.3"

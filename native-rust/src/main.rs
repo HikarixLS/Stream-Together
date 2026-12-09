@@ -1,7 +1,73 @@
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
+
+mod signaling;
+
+#[derive(Clone)]
+struct ProbePeerConnectionHandler {
+    gathering_complete: Arc<AtomicBool>,
+    gathering_notify: Arc<tokio::sync::Notify>,
+    connected: Arc<AtomicBool>,
+    connected_notify: Arc<tokio::sync::Notify>,
+    incoming_track: Option<
+        tokio::sync::mpsc::UnboundedSender<
+            Arc<dyn webrtc::media_stream::track_remote::TrackRemote>,
+        >,
+    >,
+}
+
+impl ProbePeerConnectionHandler {
+    fn new(
+        incoming_track: Option<
+            tokio::sync::mpsc::UnboundedSender<
+                Arc<dyn webrtc::media_stream::track_remote::TrackRemote>,
+            >,
+        >,
+    ) -> Self {
+        Self {
+            gathering_complete: Arc::new(AtomicBool::new(false)),
+            gathering_notify: Arc::new(tokio::sync::Notify::new()),
+            connected: Arc::new(AtomicBool::new(false)),
+            connected_notify: Arc::new(tokio::sync::Notify::new()),
+            incoming_track,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl webrtc::peer_connection::PeerConnectionEventHandler for ProbePeerConnectionHandler {
+    async fn on_ice_gathering_state_change(
+        &self,
+        state: webrtc::peer_connection::RTCIceGatheringState,
+    ) {
+        if state == webrtc::peer_connection::RTCIceGatheringState::Complete {
+            self.gathering_complete.store(true, Ordering::SeqCst);
+            self.gathering_notify.notify_one();
+        }
+    }
+
+    async fn on_connection_state_change(
+        &self,
+        state: webrtc::peer_connection::RTCPeerConnectionState,
+    ) {
+        if state == webrtc::peer_connection::RTCPeerConnectionState::Connected {
+            self.connected.store(true, Ordering::SeqCst);
+            self.connected_notify.notify_one();
+        }
+    }
+
+    async fn on_track(&self, track: Arc<dyn webrtc::media_stream::track_remote::TrackRemote>) {
+        if let Some(incoming_track) = &self.incoming_track {
+            if incoming_track.send(track).is_err() {
+                eprintln!("WebRTC loopback probe could not pass the incoming track to the test.");
+            }
+        }
+    }
+}
 
 fn main() -> eframe::Result<()> {
     if std::env::args().any(|argument| argument == "--probe-nvenc") {
@@ -12,6 +78,18 @@ fn main() -> eframe::Result<()> {
             }
             Err(error) => {
                 eprintln!("HEVC / H.265 NVENC unavailable: {error}");
+                std::process::exit(1);
+            }
+        };
+    }
+    if std::env::args().any(|argument| argument == "--probe-webrtc-hevc") {
+        return match verify_webrtc_hevc_offer() {
+            Ok(details) => {
+                println!("Native WebRTC HEVC offer verified: {details}");
+                Ok(())
+            }
+            Err(error) => {
+                eprintln!("Native WebRTC HEVC unavailable: {error}");
                 std::process::exit(1);
             }
         };
@@ -46,9 +124,24 @@ enum CaptureTestState {
     Failed(String),
 }
 
+#[derive(Clone, Debug)]
+enum AudioTestState {
+    Idle,
+    Running,
+    Passed(String),
+    Failed(String),
+}
+
 struct StreamTogetherNativeApp {
     probe: Arc<Mutex<ProbeState>>,
     capture_test: Arc<Mutex<CaptureTestState>>,
+    audio_test: Arc<Mutex<AudioTestState>>,
+    room_id: String,
+    display_name: String,
+    room_role: signaling::PeerRole,
+    room_status: Arc<Mutex<String>>,
+    room_active: Arc<AtomicBool>,
+    room_stop: Arc<AtomicBool>,
 }
 
 impl StreamTogetherNativeApp {
@@ -57,6 +150,10 @@ impl StreamTogetherNativeApp {
 
         let probe = Arc::new(Mutex::new(ProbeState::Checking));
         let capture_test = Arc::new(Mutex::new(CaptureTestState::Idle));
+        let audio_test = Arc::new(Mutex::new(AudioTestState::Idle));
+        let room_status = Arc::new(Mutex::new("Not connected to a room.".to_owned()));
+        let room_active = Arc::new(AtomicBool::new(false));
+        let room_stop = Arc::new(AtomicBool::new(false));
         let probe_result = Arc::clone(&probe);
         let repaint = context.egui_ctx.clone();
 
@@ -75,6 +172,13 @@ impl StreamTogetherNativeApp {
         Self {
             probe,
             capture_test,
+            audio_test,
+            room_id: "native-room".to_owned(),
+            display_name: "Viewer".to_owned(),
+            room_role: signaling::PeerRole::Viewer,
+            room_status,
+            room_active,
+            room_stop,
         }
     }
 }
@@ -89,6 +193,85 @@ impl eframe::App for StreamTogetherNativeApp {
                 ui.add_space(28.0);
             });
 
+            ui.group(|ui| {
+                ui.heading("Native room");
+                ui.label("Use a native-only room ID. Choose the same room on two app instances, then use opposite roles.");
+                ui.horizontal(|ui| {
+                    ui.label("Room ID");
+                    ui.text_edit_singleline(&mut self.room_id);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Display name");
+                    ui.text_edit_singleline(&mut self.display_name);
+                });
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut self.room_role,
+                        signaling::PeerRole::Streamer,
+                        "Streamer",
+                    );
+                    ui.radio_value(
+                        &mut self.room_role,
+                        signaling::PeerRole::Viewer,
+                        "Viewer",
+                    );
+                });
+                if self.room_role == signaling::PeerRole::Streamer {
+                    ui.label("Joining as streamer starts primary-display capture with NVIDIA NVENC after a viewer connects.");
+                }
+
+                if self.room_active.load(Ordering::SeqCst) {
+                    if ui.button("Leave room").clicked() {
+                        self.room_stop.store(true, Ordering::SeqCst);
+                        set_room_status(&self.room_status, "Leaving room…");
+                    }
+                } else if ui
+                    .button(if self.room_role == signaling::PeerRole::Streamer {
+                        "Join and share screen"
+                    } else {
+                        "Join room"
+                    })
+                    .clicked()
+                {
+                    let room_id = self.room_id.trim().to_owned();
+                    let display_name = self.display_name.trim().to_owned();
+                    let role = self.room_role;
+                    let validation = signaling::validate_room_id(&room_id).and_then(|_| {
+                        if display_name.is_empty() || display_name.chars().count() > 30 {
+                            Err("Display name must contain 1–30 characters.".to_owned())
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    match validation {
+                        Ok(()) => {
+                            self.room_stop.store(false, Ordering::SeqCst);
+                            self.room_active.store(true, Ordering::SeqCst);
+                            set_room_status(&self.room_status, "Connecting to Firebase…");
+                            start_room_presence(
+                                room_id,
+                                display_name,
+                                role,
+                                Arc::clone(&self.room_status),
+                                Arc::clone(&self.room_active),
+                                Arc::clone(&self.room_stop),
+                                ui.ctx().clone(),
+                            );
+                        }
+                        Err(error) => set_room_status(&self.room_status, &error),
+                    }
+                }
+
+                let status = self
+                    .room_status
+                    .lock()
+                    .map(|status| status.clone())
+                    .unwrap_or_else(|error| format!("Could not read room status: {error}"));
+                ui.label(status);
+                ui.small("The viewer receives HEVC RTP packets; video decoding and rendering are not implemented yet.");
+            });
+
+            ui.add_space(20.0);
             ui.group(|ui| {
                 ui.heading("Hardware encoder");
                 ui.add_space(8.0);
@@ -182,11 +365,567 @@ impl eframe::App for StreamTogetherNativeApp {
 
             ui.add_space(20.0);
             ui.group(|ui| {
+                ui.heading("System audio loopback test");
+                ui.label("Captures audio playing through the default Windows output device for three seconds. Samples are counted and discarded; they are not saved or sent.");
+
+                let audio_state = match self.audio_test.lock() {
+                    Ok(state) => state.clone(),
+                    Err(error) => AudioTestState::Failed(format!(
+                        "Could not read the audio test status: {error}"
+                    )),
+                };
+                let is_running = matches!(audio_state, AudioTestState::Running);
+
+                if ui
+                    .add_enabled(
+                        !is_running,
+                        egui::Button::new("Run 3-second system audio test"),
+                    )
+                    .clicked()
+                {
+                    if let Ok(mut state) = self.audio_test.lock() {
+                        *state = AudioTestState::Running;
+                    }
+
+                    let audio_result = Arc::clone(&self.audio_test);
+                    let repaint = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let state = match run_audio_loopback_test() {
+                            Ok(details) => AudioTestState::Passed(details),
+                            Err(error) => AudioTestState::Failed(error),
+                        };
+                        if let Ok(mut current) = audio_result.lock() {
+                            *current = state;
+                        }
+                        repaint.request_repaint();
+                    });
+                }
+
+                match audio_state {
+                    AudioTestState::Idle => {}
+                    AudioTestState::Running => {
+                        ui.spinner();
+                        ui.label("Capturing system audio through WASAPI loopback…");
+                    }
+                    AudioTestState::Passed(details) => {
+                        ui.colored_label(egui::Color32::from_rgb(74, 222, 128), details);
+                    }
+                    AudioTestState::Failed(error) => {
+                        ui.colored_label(egui::Color32::from_rgb(248, 113, 113), error);
+                    }
+                }
+            });
+
+            ui.add_space(20.0);
+            ui.group(|ui| {
                 ui.heading("Migration status");
-                ui.label("This native foundation can verify HEVC NVENC and screen capture. System audio, rooms, and native-to-native WebRTC are not connected yet.");
+                ui.label("Native rooms negotiate H.265 WebRTC and stream primary-display video through NVIDIA NVENC. Viewer-side decode/rendering and streamed system audio are still pending.");
                 ui.label("The existing website remains unchanged and is not compatible with native app rooms.");
             });
         });
+    }
+}
+
+impl Drop for StreamTogetherNativeApp {
+    fn drop(&mut self) {
+        self.room_stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn start_room_presence(
+    room_id: String,
+    display_name: String,
+    role: signaling::PeerRole,
+    status: Arc<Mutex<String>>,
+    active: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    repaint: egui::Context,
+) {
+    std::thread::spawn(move || {
+        let Some(runtime) = webrtc::runtime::default_runtime() else {
+            set_room_status(&status, "No async runtime is available for room signaling.");
+            active.store(false, Ordering::SeqCst);
+            repaint.request_repaint();
+            return;
+        };
+        let worker_runtime = Arc::clone(&runtime);
+        runtime.block_on(Box::pin(async move {
+            let uid = uuid::Uuid::new_v4().simple().to_string();
+            let signaling = match signaling::FirebaseSignaling::new(room_id.clone(), uid.clone()) {
+                Ok(signaling) => signaling,
+                Err(error) => {
+                    set_room_status(&status, &error);
+                    active.store(false, Ordering::SeqCst);
+                    repaint.request_repaint();
+                    return;
+                }
+            };
+
+            let result = async {
+                signaling.update_presence(&display_name, role).await?;
+                let mut last_heartbeat = Instant::now();
+
+                while !stop.load(Ordering::SeqCst) {
+                    let peers = signaling.peers().await?;
+                    let others = peers
+                        .into_iter()
+                        .filter(|peer| peer.uid != uid && peer.role == role.opposite())
+                        .collect::<Vec<_>>();
+                    if let Some(remote) = others.first() {
+                        let pair = signaling::pair_id(&uid, &remote.uid);
+                        let (ice_servers, ice_mode) = signaling.ice_servers().await;
+                        set_room_status(
+                            &status,
+                            &format!("Connecting to {}; {ice_mode}", remote.name),
+                        );
+                        repaint.request_repaint();
+                        run_native_room_peer(
+                            &signaling,
+                            &pair,
+                            role,
+                            Arc::clone(&worker_runtime),
+                            ice_servers,
+                            &ice_mode,
+                            Arc::clone(&status),
+                            Arc::clone(&stop),
+                            repaint.clone(),
+                        )
+                        .await?;
+                        signaling.delete_pair(&pair).await?;
+                        break;
+                    }
+
+                    let message = format!(
+                        "Joined {room_id} as {}; waiting for a {}.",
+                        role.as_str(),
+                        role.opposite().as_str()
+                    );
+                    set_room_status(&status, &message);
+                    repaint.request_repaint();
+
+                    if last_heartbeat.elapsed() >= Duration::from_secs(10) {
+                        signaling.update_presence(&display_name, role).await?;
+                        last_heartbeat = Instant::now();
+                    }
+                    worker_runtime.sleep(Duration::from_secs(2)).await;
+                }
+
+                signaling.leave().await
+            }
+            .await;
+
+            match result {
+                Ok(()) => set_room_status(&status, "Left room."),
+                Err(error) => set_room_status(&status, &error),
+            }
+            active.store(false, Ordering::SeqCst);
+            repaint.request_repaint();
+        }));
+    });
+}
+
+async fn run_native_room_peer(
+    signaling: &signaling::FirebaseSignaling,
+    pair_id: &str,
+    role: signaling::PeerRole,
+    runtime: Arc<dyn webrtc::runtime::Runtime>,
+    ice_servers: Vec<rtc::peer_connection::transport::RTCIceServer>,
+    ice_mode: &str,
+    status: Arc<Mutex<String>>,
+    stop: Arc<AtomicBool>,
+    repaint: egui::Context,
+) -> Result<(), String> {
+    let (incoming_sender, mut incoming_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let handler = Arc::new(ProbePeerConnectionHandler::new(Some(incoming_sender)));
+    let connection =
+        build_hevc_peer(Arc::clone(&runtime), Arc::clone(&handler), ice_servers).await?;
+    let mut local_track = None;
+
+    match role {
+        signaling::PeerRole::Streamer => {
+            let track = create_hevc_track()?;
+            let sender = connection
+                .add_track(
+                    Arc::clone(&track) as Arc<dyn webrtc::media_stream::track_local::TrackLocal>
+                )
+                .await
+                .map_err(|error| format!("Could not add the HEVC screen track: {error}"))?;
+            local_track = Some((track, sender));
+
+            let offer = connection
+                .create_offer(None)
+                .await
+                .map_err(|error| format!("Could not create a room offer: {error}"))?;
+            connection
+                .set_local_description(offer)
+                .await
+                .map_err(|error| format!("Could not set the room offer: {error}"))?;
+            wait_for_probe_event(
+                &runtime,
+                &handler.gathering_complete,
+                &handler.gathering_notify,
+                "room ICE gathering",
+            )
+            .await?;
+            let offer = connection.local_description().await.ok_or_else(|| {
+                "The room offer was not available after ICE gathering.".to_owned()
+            })?;
+            signaling
+                .write_description(pair_id, "offer", &offer)
+                .await?;
+            set_room_status(
+                &status,
+                &format!("Offer sent; waiting for answer ({ice_mode})."),
+            );
+            repaint.request_repaint();
+
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    connection
+                        .close()
+                        .await
+                        .map_err(|error| format!("Could not close the room connection: {error}"))?;
+                    return Ok(());
+                }
+                if let Some(answer) = signaling.read_description(pair_id, "answer").await? {
+                    connection
+                        .set_remote_description(answer)
+                        .await
+                        .map_err(|error| format!("Could not apply the room answer: {error}"))?;
+                    break;
+                }
+                runtime.sleep(Duration::from_secs(1)).await;
+            }
+        }
+        signaling::PeerRole::Viewer => {
+            set_room_status(
+                &status,
+                &format!("Waiting for the streamer offer ({ice_mode})."),
+            );
+            repaint.request_repaint();
+            let offer = loop {
+                if stop.load(Ordering::SeqCst) {
+                    connection
+                        .close()
+                        .await
+                        .map_err(|error| format!("Could not close the room connection: {error}"))?;
+                    return Ok(());
+                }
+                if let Some(offer) = signaling.read_description(pair_id, "offer").await? {
+                    break offer;
+                }
+                runtime.sleep(Duration::from_secs(1)).await;
+            };
+            connection
+                .set_remote_description(offer)
+                .await
+                .map_err(|error| format!("Could not apply the room offer: {error}"))?;
+            let answer = connection
+                .create_answer(None)
+                .await
+                .map_err(|error| format!("Could not create a room answer: {error}"))?;
+            connection
+                .set_local_description(answer)
+                .await
+                .map_err(|error| format!("Could not set the room answer: {error}"))?;
+            wait_for_probe_event(
+                &runtime,
+                &handler.gathering_complete,
+                &handler.gathering_notify,
+                "room ICE gathering",
+            )
+            .await?;
+            let answer = connection.local_description().await.ok_or_else(|| {
+                "The room answer was not available after ICE gathering.".to_owned()
+            })?;
+            signaling
+                .write_description(pair_id, "answer", &answer)
+                .await?;
+        }
+    }
+
+    wait_for_probe_event(
+        &runtime,
+        &handler.connected,
+        &handler.connected_notify,
+        "native peer connection",
+    )
+    .await?;
+    set_room_status(&status, &format!("Native WebRTC connected ({ice_mode})."));
+    repaint.request_repaint();
+
+    let result = match role {
+        signaling::PeerRole::Streamer => {
+            let (track, sender) =
+                local_track.ok_or_else(|| "The streamer has no local screen track.".to_owned())?;
+            run_screen_stream(track, sender, stop, Arc::clone(&status), repaint).await
+        }
+        signaling::PeerRole::Viewer => {
+            receive_video_packets(&mut incoming_receiver, stop, status, repaint).await
+        }
+    };
+
+    connection
+        .close()
+        .await
+        .map_err(|error| format!("Could not close the room connection: {error}"))?;
+    result
+}
+
+fn create_hevc_track()
+-> Result<Arc<webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample>, String> {
+    use rtc::peer_connection::configuration::media_engine::MIME_TYPE_HEVC;
+    use rtc::rtp_transceiver::rtp_sender::{
+        RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+    };
+    use webrtc::media_stream::MediaStreamTrack;
+    let track = webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample::new(
+        Instant::now(),
+        MediaStreamTrack::new(
+            "stream-together".to_owned(),
+            "hevc-video".to_owned(),
+            "HEVC screen stream".to_owned(),
+            RtpCodecKind::Video,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(uuid::Uuid::new_v4().as_u128() as u32),
+                    ..Default::default()
+                },
+                codec: RTCRtpCodec {
+                    mime_type: MIME_TYPE_HEVC.to_owned(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: vec![],
+                },
+                ..Default::default()
+            }],
+        ),
+    )
+    .map_err(|error| format!("Could not create the HEVC screen track: {error}"))?;
+    Ok(Arc::new(track))
+}
+
+async fn run_screen_stream(
+    track: Arc<webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample>,
+    sender: Arc<dyn webrtc::rtp_transceiver::RtpSender>,
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<String>>,
+    repaint: egui::Context,
+) -> Result<(), String> {
+    use std::io::BufReader;
+    use std::process::Stdio;
+    use webrtc::media_stream::Track;
+
+    let payload_type = sender
+        .get_parameters()
+        .await
+        .map_err(|error| format!("Could not inspect the HEVC sender codec: {error}"))?
+        .rtp_parameters
+        .codecs
+        .first()
+        .map(|codec| codec.payload_type)
+        .ok_or_else(|| "No negotiated HEVC payload type is available.".to_owned())?;
+    let ssrc = track
+        .ssrcs()
+        .await
+        .first()
+        .copied()
+        .ok_or_else(|| "The HEVC screen track has no SSRC.".to_owned())?;
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "ddagrab=framerate=30:draw_mouse=1",
+            "-an",
+            "-c:v",
+            "hevc_nvenc",
+            "-preset",
+            "p1",
+            "-tune",
+            "ll",
+            "-b:v",
+            "6M",
+            "-maxrate",
+            "6M",
+            "-bufsize",
+            "2M",
+            "-g",
+            "60",
+            "-bf",
+            "0",
+            "-f",
+            "hevc",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not start screen capture with hevc_nvenc: {error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "FFmpeg did not provide an encoded-video stream.".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "FFmpeg did not provide an error stream.".to_owned())?;
+    let (sample_sender, mut sample_receiver) =
+        tokio::sync::mpsc::channel::<Result<rtc::media::Sample, String>>(2);
+    let reader_thread = std::thread::spawn(move || {
+        let mut reader = rtc::media::io::h26x_reader::H26xSampleReader::new(
+            BufReader::new(stdout),
+            4_194_304,
+            true,
+        );
+        loop {
+            let result = reader
+                .next_sample()
+                .map(|hevc_sample| rtc::media::Sample {
+                    data: hevc_sample.data,
+                    timestamp: Instant::now(),
+                    duration: if hevc_sample.timed {
+                        Duration::from_millis(33)
+                    } else {
+                        Duration::ZERO
+                    },
+                    packet_timestamp: 0,
+                    prev_dropped_packets: 0,
+                    prev_padding_packets: 0,
+                })
+                .map_err(|error| format!("Could not parse an encoded HEVC frame: {error}"));
+            let is_error = result.is_err();
+            if sample_sender.blocking_send(result).is_err() || is_error {
+                break;
+            }
+        }
+    });
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    let stderr_copy = Arc::clone(&stderr_text);
+    let stderr_thread = std::thread::spawn(move || {
+        let mut stderr = stderr;
+        if let Err(error) =
+            std::io::Read::read_to_string(&mut stderr, &mut *stderr_copy.lock().unwrap())
+        {
+            eprintln!("Could not read FFmpeg capture diagnostics: {error}");
+        }
+    });
+
+    set_room_status(
+        &status,
+        "Capturing the primary display and streaming H.265 with NVENC.",
+    );
+    repaint.request_repaint();
+    let mut frame_count = 0u64;
+    let stream_result = loop {
+        if stop.load(Ordering::SeqCst) {
+            break Ok(());
+        }
+        match tokio::time::timeout(Duration::from_secs(1), sample_receiver.recv()).await {
+            Ok(Some(Ok(sample))) => {
+                if let Err(error) = track
+                    .sample_writer(ssrc, payload_type)
+                    .write_sample(&sample)
+                    .await
+                {
+                    break Err(format!("Could not send an encoded HEVC frame: {error}"));
+                }
+                frame_count += 1;
+                if frame_count % 30 == 0 {
+                    set_room_status(
+                        &status,
+                        &format!("Streaming H.265/NVENC; sent {frame_count} frames."),
+                    );
+                    repaint.request_repaint();
+                }
+            }
+            Ok(Some(Err(error))) => break Err(error),
+            Ok(None) => {
+                break Err("The FFmpeg screen-capture stream ended unexpectedly.".to_owned());
+            }
+            Err(_) => {}
+        }
+    };
+
+    let process_result = match child.try_wait() {
+        Ok(Some(exit)) => Ok(exit),
+        Ok(None) => child
+            .kill()
+            .and_then(|_| child.wait())
+            .map_err(|error| format!("Could not stop the FFmpeg capture process: {error}")),
+        Err(error) => Err(format!(
+            "Could not inspect the FFmpeg capture process: {error}"
+        )),
+    };
+    reader_thread
+        .join()
+        .map_err(|_| "The HEVC frame reader thread failed.".to_owned())?;
+    stderr_thread
+        .join()
+        .map_err(|_| "The FFmpeg diagnostics reader thread failed.".to_owned())?;
+
+    let stderr_output = stderr_text
+        .lock()
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_else(|error| format!("Could not read FFmpeg diagnostics: {error}"));
+    let exit = process_result?;
+    if !exit.success() && !stop.load(Ordering::SeqCst) {
+        return Err(format!("FFmpeg capture failed: {stderr_output}"));
+    }
+    stream_result
+}
+
+async fn receive_video_packets(
+    incoming_receiver: &mut tokio::sync::mpsc::UnboundedReceiver<
+        Arc<dyn webrtc::media_stream::track_remote::TrackRemote>,
+    >,
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<String>>,
+    repaint: egui::Context,
+) -> Result<(), String> {
+    use webrtc::media_stream::track_remote::TrackRemoteEvent;
+
+    let track = tokio::time::timeout(Duration::from_secs(30), incoming_receiver.recv())
+        .await
+        .map_err(|_| "Timed out waiting for the incoming screen track.".to_owned())?
+        .ok_or_else(|| "The incoming screen track channel closed.".to_owned())?;
+    let mut total_bytes = 0u64;
+    let mut packet_count = 0u64;
+    let mut last_report = Instant::now();
+
+    while !stop.load(Ordering::SeqCst) {
+        match tokio::time::timeout(Duration::from_secs(1), track.poll()).await {
+            Ok(Some(TrackRemoteEvent::OnRtpPacket(packet))) => {
+                total_bytes += packet.payload.len() as u64;
+                packet_count += 1;
+            }
+            Ok(Some(TrackRemoteEvent::OnError)) => {
+                return Err("The remote screen track reported an RTP error.".to_owned());
+            }
+            Ok(None) => return Err("The remote screen track ended.".to_owned()),
+            Ok(Some(_)) | Err(_) => {}
+        }
+        if last_report.elapsed() >= Duration::from_secs(2) {
+            set_room_status(
+                &status,
+                &format!(
+                    "Receiving HEVC RTP packets ({packet_count} packets, {total_bytes} bytes). Video preview decoding is not implemented yet."
+                ),
+            );
+            repaint.request_repaint();
+            last_report = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+fn set_room_status(status: &Arc<Mutex<String>>, message: &str) {
+    if let Ok(mut current) = status.lock() {
+        *current = message.to_owned();
     }
 }
 
@@ -299,6 +1038,267 @@ fn verify_hevc_nvenc() -> Result<String, String> {
     ))
 }
 
+fn verify_webrtc_hevc_offer() -> Result<String, String> {
+    let runtime = webrtc::runtime::default_runtime()
+        .ok_or_else(|| "No WebRTC runtime feature is enabled.".to_owned())?;
+    let peer_runtime = Arc::clone(&runtime);
+    let (result_sender, result_receiver) = std::sync::mpsc::channel();
+    runtime.block_on(Box::pin(async move {
+        let result = create_hevc_offer(peer_runtime).await;
+        let _ = result_sender.send(result);
+    }));
+
+    result_receiver
+        .recv()
+        .map_err(|error| format!("WebRTC offer probe did not return a result: {error}"))?
+}
+
+async fn create_hevc_offer(runtime: Arc<dyn webrtc::runtime::Runtime>) -> Result<String, String> {
+    use rtc::peer_connection::configuration::media_engine::MIME_TYPE_HEVC;
+    use rtc::rtp_transceiver::rtp_sender::{
+        RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+    };
+    use webrtc::media_stream::track_local::TrackLocal;
+    use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+    use webrtc::media_stream::track_remote::TrackRemoteEvent;
+    use webrtc::media_stream::{MediaStreamTrack, Track};
+
+    let codec = RTCRtpCodec {
+        mime_type: MIME_TYPE_HEVC.to_owned(),
+        clock_rate: 90_000,
+        channels: 0,
+        sdp_fmtp_line: String::new(),
+        rtcp_feedback: vec![],
+    };
+    let (incoming_track_sender, mut incoming_track_receiver) =
+        tokio::sync::mpsc::unbounded_channel();
+    let offer_handler = Arc::new(ProbePeerConnectionHandler::new(None));
+    let answer_handler = Arc::new(ProbePeerConnectionHandler::new(Some(incoming_track_sender)));
+    let offerer =
+        build_hevc_peer(Arc::clone(&runtime), Arc::clone(&offer_handler), Vec::new()).await?;
+    let answerer = build_hevc_peer(
+        Arc::clone(&runtime),
+        Arc::clone(&answer_handler),
+        Vec::new(),
+    )
+    .await?;
+    let track = Arc::new(
+        TrackLocalStaticSample::new(
+            Instant::now(),
+            MediaStreamTrack::new(
+                "stream-together".to_owned(),
+                "hevc-video".to_owned(),
+                "HEVC screen stream".to_owned(),
+                RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(1_234_567),
+                        ..Default::default()
+                    },
+                    codec,
+                    ..Default::default()
+                }],
+            ),
+        )
+        .map_err(|error| format!("Could not create the static sample track: {error}"))?,
+    );
+    let sender = offerer
+        .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+        .await
+        .map_err(|error| format!("Could not add the HEVC media track: {error}"))?;
+
+    let offer = offerer
+        .create_offer(None)
+        .await
+        .map_err(|error| format!("Could not create the HEVC SDP offer: {error}"))?;
+    offerer
+        .set_local_description(offer)
+        .await
+        .map_err(|error| format!("Could not set the HEVC offer as local description: {error}"))?;
+    wait_for_probe_event(
+        &runtime,
+        &offer_handler.gathering_complete,
+        &offer_handler.gathering_notify,
+        "offer ICE gathering",
+    )
+    .await?;
+    let offer = offerer
+        .local_description()
+        .await
+        .ok_or_else(|| "The WebRTC offer was not available after ICE gathering.".to_owned())?;
+    if !offer.sdp.contains("H265/90000") {
+        return Err("The generated SDP did not advertise H.265/HEVC.".to_owned());
+    }
+
+    answerer
+        .set_remote_description(offer)
+        .await
+        .map_err(|error| format!("Could not apply the HEVC offer: {error}"))?;
+    let answer = answerer
+        .create_answer(None)
+        .await
+        .map_err(|error| format!("Could not create the HEVC SDP answer: {error}"))?;
+    answerer
+        .set_local_description(answer)
+        .await
+        .map_err(|error| format!("Could not set the HEVC answer as local description: {error}"))?;
+    wait_for_probe_event(
+        &runtime,
+        &answer_handler.gathering_complete,
+        &answer_handler.gathering_notify,
+        "answer ICE gathering",
+    )
+    .await?;
+    let answer = answerer
+        .local_description()
+        .await
+        .ok_or_else(|| "The WebRTC answer was not available after ICE gathering.".to_owned())?;
+    offerer
+        .set_remote_description(answer)
+        .await
+        .map_err(|error| format!("Could not apply the HEVC answer: {error}"))?;
+
+    wait_for_probe_event(
+        &runtime,
+        &offer_handler.connected,
+        &offer_handler.connected_notify,
+        "offerer peer connection",
+    )
+    .await?;
+    wait_for_probe_event(
+        &runtime,
+        &answer_handler.connected,
+        &answer_handler.connected_notify,
+        "answerer peer connection",
+    )
+    .await?;
+    let payload_type = sender
+        .get_parameters()
+        .await
+        .map_err(|error| format!("Could not inspect the negotiated sender codec: {error}"))?
+        .rtp_parameters
+        .codecs
+        .first()
+        .map(|codec| codec.payload_type)
+        .ok_or_else(|| "No negotiated HEVC payload type was available.".to_owned())?;
+    let ssrc = track
+        .ssrcs()
+        .await
+        .first()
+        .copied()
+        .ok_or_else(|| "The local HEVC track has no SSRC.".to_owned())?;
+    track
+        .sample_writer(ssrc, payload_type)
+        .write_sample(&rtc::media::Sample {
+            data: vec![0, 0, 0, 1, 0x26, 0x01, 0x80].into(),
+            duration: Duration::from_millis(33),
+            ..rtc::media::Sample::new(Instant::now())
+        })
+        .await
+        .map_err(|error| format!("Could not send an HEVC RTP sample: {error}"))?;
+    let remote_track = tokio::time::timeout(Duration::from_secs(5), incoming_track_receiver.recv())
+        .await
+        .map_err(|_| "Timed out waiting for the remote HEVC track.".to_owned())?
+        .ok_or_else(|| "The remote HEVC track event channel closed.".to_owned())?;
+    let packet_wait = async {
+        loop {
+            match remote_track.poll().await {
+                Some(TrackRemoteEvent::OnRtpPacket(packet)) => return Ok(packet),
+                Some(TrackRemoteEvent::OnError) => {
+                    return Err("The remote HEVC track reported an RTP error.".to_owned());
+                }
+                Some(_) => {}
+                None => return Err("The remote HEVC track ended before receiving RTP.".to_owned()),
+            }
+        }
+    };
+    let packet = tokio::time::timeout(Duration::from_secs(5), packet_wait)
+        .await
+        .map_err(|_| "Timed out waiting for an HEVC RTP packet.".to_owned())?
+        .map_err(|error| format!("Could not receive an HEVC RTP packet: {error}"))?;
+
+    offerer
+        .close()
+        .await
+        .map_err(|error| format!("Could not close the offerer WebRTC peer: {error}"))?;
+    answerer
+        .close()
+        .await
+        .map_err(|error| format!("Could not close the answerer WebRTC peer: {error}"))?;
+
+    if packet.payload.is_empty() {
+        return Err("The received HEVC RTP packet had an empty payload.".to_owned());
+    }
+    Ok(format!(
+        "negotiated {MIME_TYPE_HEVC} and received an {}-byte RTP payload",
+        packet.payload.len()
+    ))
+}
+
+async fn build_hevc_peer(
+    runtime: Arc<dyn webrtc::runtime::Runtime>,
+    handler: Arc<ProbePeerConnectionHandler>,
+    ice_servers: Vec<rtc::peer_connection::transport::RTCIceServer>,
+) -> Result<Arc<dyn webrtc::peer_connection::PeerConnection>, String> {
+    use rtc::interceptor::Registry;
+    use rtc::peer_connection::configuration::RTCConfigurationBuilder;
+    use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+    use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_HEVC, MediaEngine};
+    use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
+    use webrtc::peer_connection::PeerConnectionBuilder;
+
+    let mut media_engine = MediaEngine::default();
+    media_engine
+        .register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: MIME_TYPE_HEVC.to_owned(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: vec![],
+                },
+                payload_type: 98,
+                ..Default::default()
+            },
+            RtpCodecKind::Video,
+        )
+        .map_err(|error| format!("Could not register the HEVC RTP codec: {error}"))?;
+    let registry = register_default_interceptors(Registry::new(), &mut media_engine)
+        .map_err(|error| format!("Could not register WebRTC interceptors: {error}"))?;
+    let connection = PeerConnectionBuilder::new()
+        .with_configuration(
+            RTCConfigurationBuilder::new()
+                .with_ice_servers(ice_servers)
+                .build(),
+        )
+        .with_media_engine(media_engine)
+        .with_interceptor_registry(registry)
+        .with_handler(handler)
+        .with_runtime(runtime)
+        .with_udp_addrs(vec!["0.0.0.0:0".to_owned()])
+        .build()
+        .await
+        .map_err(|error| format!("Could not create a native WebRTC peer: {error}"))?;
+    Ok(Arc::new(connection))
+}
+
+async fn wait_for_probe_event(
+    runtime: &Arc<dyn webrtc::runtime::Runtime>,
+    flag: &AtomicBool,
+    notify: &tokio::sync::Notify,
+    event_name: &str,
+) -> Result<(), String> {
+    let wait = async {
+        while !flag.load(Ordering::SeqCst) {
+            notify.notified().await;
+        }
+    };
+    webrtc::runtime::timeout(&**runtime, Duration::from_secs(30), wait)
+        .await
+        .map_err(|_| format!("Timed out waiting for {event_name}."))
+}
+
 fn run_capture_test() -> Result<String, String> {
     let filters = Command::new("ffmpeg")
         .args(["-hide_banner", "-filters"])
@@ -387,6 +1387,72 @@ fn run_capture_test() -> Result<String, String> {
 
     Ok(format!(
         "Captured desktop and encoded {output_size} bytes of H.265 with NVENC."
+    ))
+}
+
+fn run_audio_loopback_test() -> Result<String, String> {
+    wasapi::initialize_mta()
+        .ok()
+        .map_err(|error| format!("Could not initialize Windows audio: {error}"))?;
+    let enumerator = wasapi::DeviceEnumerator::new()
+        .map_err(|error| format!("Could not enumerate Windows audio devices: {error}"))?;
+    let device = enumerator
+        .get_default_device(wasapi::Direction::Render)
+        .map_err(|error| format!("Could not find the default audio output device: {error}"))?;
+    let mut audio_client = device
+        .get_iaudioclient()
+        .map_err(|error| format!("Could not create the WASAPI audio client: {error}"))?;
+
+    let desired_format =
+        wasapi::WaveFormat::new(32, 32, wasapi::SampleType::Float, 48_000, 2, None);
+    let (_, minimum_period) = audio_client
+        .get_device_period()
+        .map_err(|error| format!("Could not query the audio device period: {error}"))?;
+    let mode = wasapi::StreamMode::EventsShared {
+        autoconvert: true,
+        buffer_duration_hns: minimum_period,
+    };
+    audio_client
+        .initialize_client(&desired_format, wasapi::Direction::Capture, mode, None)
+        .map_err(|error| format!("Could not initialize WASAPI loopback capture: {error}"))?;
+    let event = audio_client
+        .set_get_eventhandle()
+        .map_err(|error| format!("Could not create the audio capture event: {error}"))?;
+    let capture_client = audio_client
+        .get_audiocaptureclient()
+        .map_err(|error| format!("Could not create the audio capture stream: {error}"))?;
+
+    audio_client
+        .start_stream()
+        .map_err(|error| format!("Could not start WASAPI loopback capture: {error}"))?;
+    let capture_result = (|| {
+        let started_at = Instant::now();
+        let mut sample_queue = std::collections::VecDeque::new();
+        let mut captured_bytes = 0usize;
+
+        while started_at.elapsed() < Duration::from_secs(3) {
+            capture_client
+                .read_from_device_to_deque(&mut sample_queue)
+                .map_err(|error| format!("Could not read system audio samples: {error}"))?;
+            captured_bytes += sample_queue.len();
+            sample_queue.clear();
+
+            event
+                .wait_for_event(50)
+                .map_err(|error| format!("Timed out waiting for system audio: {error}"))?;
+        }
+
+        if captured_bytes == 0 {
+            return Err("WASAPI returned no system audio samples.".to_owned());
+        }
+        Ok(captured_bytes)
+    })();
+    let stop_result = audio_client.stop_stream();
+
+    let captured_bytes = capture_result?;
+    stop_result.map_err(|error| format!("Could not stop WASAPI loopback capture: {error}"))?;
+    Ok(format!(
+        "Captured and discarded {captured_bytes} bytes of system audio."
     ))
 }
 
