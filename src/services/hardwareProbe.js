@@ -162,12 +162,14 @@ export async function probeCodecHardware(targetMime) {
     await new Promise((resolve) => setTimeout(resolve, 400));
 
     const stats = await pc1.getStats();
+    let sawEncodedFrames = false;
     for (const report of stats.values()) {
       if (
         report.type === 'outbound-rtp' &&
         (report.kind === 'video' || report.mediaType === 'video') &&
         (report.framesEncoded > 0 || report.bytesSent > 0)
       ) {
+        sawEncodedFrames = true;
         const impl = report.encoderImplementation || '';
         const implementation = impl.toLowerCase();
         const isSoftwareEncoder =
@@ -183,6 +185,32 @@ export async function probeCodecHardware(targetMime) {
         }
       }
     }
+
+    // Some Chromium builds omit encoderImplementation and powerEfficientEncoder from getStats().
+    // Keep the real loopback result, but use the browser's power-efficiency signal when stats are incomplete.
+    if (sawEncodedFrames && typeof navigator !== 'undefined' && navigator.mediaCapabilities?.encodingInfo) {
+      for (const codec of matching) {
+        const contentType = codec.sdpFmtpLine
+          ? `${codec.mimeType};${codec.sdpFmtpLine}`
+          : codec.mimeType;
+        try {
+          const info = await navigator.mediaCapabilities.encodingInfo({
+            type: 'webrtc',
+            video: {
+              contentType,
+              width: 1280,
+              height: 720,
+              bitrate: 2000000,
+              framerate: 30
+            }
+          });
+          if (info.supported && info.powerEfficient) return true;
+        } catch (err) {
+          console.debug(`[HardwareProbe] encodingInfo(${contentType}) error:`, err);
+        }
+      }
+    }
+
     return false;
   } catch (err) {
     console.debug(`[HardwareProbe] probeCodecHardware(${targetMime}) error:`, err);
