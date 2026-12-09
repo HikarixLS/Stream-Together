@@ -554,9 +554,38 @@ fn start_room_presence(
                 }
             };
 
-            let result = async {
+            let heartbeat_error = Arc::new(Mutex::new(None));
+            let heartbeat_signaling = signaling.clone();
+            let heartbeat_display_name = display_name.clone();
+            let heartbeat_stop = Arc::clone(&stop);
+            let heartbeat_error_state = Arc::clone(&heartbeat_error);
+            let heartbeat_status = Arc::clone(&status);
+            let heartbeat_repaint = repaint.clone();
+            let heartbeat_task = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    if heartbeat_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Err(error) = heartbeat_signaling
+                        .update_presence(&heartbeat_display_name, role)
+                        .await
+                    {
+                        if let Ok(mut stored_error) = heartbeat_error_state.lock() {
+                            *stored_error = Some(error.clone());
+                        } else {
+                            eprintln!("Could not store the room heartbeat error: {error}");
+                        }
+                        set_room_status(&heartbeat_status, &error);
+                        heartbeat_repaint.request_repaint();
+                        heartbeat_stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            });
+
+            let mut result = async {
                 signaling.update_presence(&display_name, role).await?;
-                let mut last_heartbeat = Instant::now();
 
                 while !stop.load(Ordering::SeqCst) {
                     let peers = signaling.peers().await?;
@@ -597,16 +626,20 @@ fn start_room_presence(
                     set_room_status(&status, &message);
                     repaint.request_repaint();
 
-                    if last_heartbeat.elapsed() >= Duration::from_secs(10) {
-                        signaling.update_presence(&display_name, role).await?;
-                        last_heartbeat = Instant::now();
-                    }
                     worker_runtime.sleep(Duration::from_secs(2)).await;
                 }
 
                 signaling.leave().await
             }
             .await;
+
+            stop.store(true, Ordering::SeqCst);
+            heartbeat_task.abort();
+            if let Ok(mut stored_error) = heartbeat_error.lock() {
+                if let Some(error) = stored_error.take() {
+                    result = Err(error);
+                }
+            }
 
             match result {
                 Ok(()) => set_room_status(&status, "Left room."),

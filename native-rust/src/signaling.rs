@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 const DATABASE_URL: &str =
     "https://stream-togethers-default-rtdb.asia-southeast1.firebasedatabase.app";
 const TURN_WORKER_URL: &str = "https://stream-together.shadowvnn123.workers.dev";
+const PEER_PRESENCE_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,7 +36,14 @@ pub struct PeerPresence {
     pub name: String,
     pub role: PeerRole,
     #[serde(rename = "lastSeen")]
+    #[serde(default)]
     pub last_seen: u64,
+}
+
+impl PeerPresence {
+    fn is_active_at(&self, now_ms: u64) -> bool {
+        self.last_seen > 0 && now_ms.saturating_sub(self.last_seen) <= PEER_PRESENCE_TIMEOUT_MS
+    }
 }
 
 #[derive(Clone)]
@@ -89,7 +97,12 @@ impl FirebaseSignaling {
             .json()
             .await
             .map_err(|error| format!("Could not parse room member data: {error}"))?;
-        Ok(peers.unwrap_or_default().into_values().collect())
+        let now_ms = unix_timestamp_ms();
+        Ok(peers
+            .unwrap_or_default()
+            .into_values()
+            .filter(|peer| peer.is_active_at(now_ms))
+            .collect())
     }
 
     pub async fn ice_servers(
@@ -317,7 +330,7 @@ fn ice_server(
 
 #[cfg(test)]
 mod tests {
-    use super::{PeerRole, pair_id, validate_room_id};
+    use super::{PeerPresence, PeerRole, pair_id, validate_room_id};
 
     #[test]
     fn validates_room_ids_for_database_paths() {
@@ -337,5 +350,23 @@ mod tests {
     fn peer_roles_have_an_opposite() {
         assert_eq!(PeerRole::Streamer.opposite(), PeerRole::Viewer);
         assert_eq!(PeerRole::Viewer.opposite(), PeerRole::Streamer);
+    }
+
+    #[test]
+    fn ignores_expired_or_missing_peer_heartbeats() {
+        let peer = PeerPresence {
+            uid: "peer".to_owned(),
+            name: "Viewer".to_owned(),
+            role: PeerRole::Viewer,
+            last_seen: 70_000,
+        };
+        assert!(peer.is_active_at(100_000));
+        assert!(!peer.is_active_at(100_001));
+
+        let stale_peer = PeerPresence {
+            last_seen: 0,
+            ..peer
+        };
+        assert!(!stale_peer.is_active_at(100_000));
     }
 }
