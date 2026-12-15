@@ -7,6 +7,7 @@ import {
   onChildRemoved,
   onDisconnect,
   onValue,
+  push,
   ref as dbRef,
   remove,
   set,
@@ -18,7 +19,7 @@ import {
   calculateBalancedBitrateMbps,
   calculateOptimalBitrateMbps,
   createZeroTierPeerConnection,
-  gatherCompleteSdp,
+  isValidCustomRoomId,
   lockSelectedVideoCodec,
   unlockSdpVideoBitrate,
   type StreamFps,
@@ -42,6 +43,7 @@ export interface BroadcastConfig {
   codec: VideoCodec;
   fps: StreamFps;
   captureAudio: boolean;
+  customRoomId?: string;
 }
 
 interface IsolatedAudioTrackConstraints extends MediaTrackConstraints {
@@ -84,6 +86,7 @@ export function extractRoomId(raw: string): string {
 export const useStreamStore = defineStore('stream', () => {
   const role = ref<StreamRole>('idle');
   const status = ref<SessionStatus>('idle');
+  const iceState = ref<string>('new');
   const roomId = ref<string>('');
   const meta = ref<RoomMeta | null>(null);
   const viewerCount = ref<number>(0);
@@ -161,6 +164,66 @@ export const useStreamStore = defineStore('stream', () => {
     }, 2000);
   }
 
+  function bindTrickleIce(
+    pc: RTCPeerConnection,
+    localCandidatesRef: ReturnType<typeof dbRef>,
+    remoteCandidatesRef: ReturnType<typeof dbRef>,
+  ): { flushRemoteCandidates: () => Promise<void>; unsubCandidates: Unsubscribe } {
+    const pendingCandidates: RTCIceCandidateInit[] = [];
+    let remoteReady = false;
+
+    pc.onicecandidate = (event) => {
+      if (!event.candidate || isPeerClosed(pc)) return;
+      void push(localCandidatesRef, JSON.stringify(event.candidate.toJSON())).catch(() => {
+        // Ignore transient candidate write errors during teardown
+      });
+    };
+
+    const addCandidateSafe = async (candidateInit: RTCIceCandidateInit): Promise<void> => {
+      if (isPeerClosed(pc)) return;
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidateInit));
+      } catch {
+        // Ignore stale or incompatible ICE candidates
+      }
+    };
+
+    const unsubCandidates = onChildAdded(remoteCandidatesRef, (snap) => {
+      const raw = snap.val();
+      if (typeof raw !== 'string' || !raw || isPeerClosed(pc)) return;
+      try {
+        const parsed = JSON.parse(raw) as RTCIceCandidateInit;
+        if (!remoteReady || !pc.remoteDescription) {
+          pendingCandidates.push(parsed);
+          return;
+        }
+        void addCandidateSafe(parsed);
+      } catch {
+        // Ignore malformed ICE candidate payloads
+      }
+    });
+
+    const flushRemoteCandidates = async (): Promise<void> => {
+      remoteReady = true;
+      while (pendingCandidates.length > 0 && !isPeerClosed(pc)) {
+        const next = pendingCandidates.shift();
+        if (next) {
+          await addCandidateSafe(next);
+        }
+      }
+    };
+
+    return { flushRemoteCandidates, unsubCandidates };
+  }
+
+  function closePeer(pc: RTCPeerConnection): void {
+    pc.onicecandidate = null;
+    pc.oniceconnectionstatechange = null;
+    pc.onconnectionstatechange = null;
+    pc.ontrack = null;
+    pc.close();
+  }
+
   function clearListenersAndPeers(): void {
     stopStatsPolling();
 
@@ -170,15 +233,16 @@ export const useStreamStore = defineStore('stream', () => {
     unsubscribers = [];
 
     for (const pc of viewerPeers.values()) {
-      pc.close();
+      closePeer(pc);
     }
     viewerPeers.clear();
     viewerCount.value = 0;
 
     if (viewerPc) {
-      viewerPc.close();
+      closePeer(viewerPc);
       viewerPc = null;
     }
+    iceState.value = 'new';
 
     if (localStream.value) {
       for (const track of localStream.value.getTracks()) {
@@ -224,6 +288,19 @@ export const useStreamStore = defineStore('stream', () => {
   }
 
   async function startBroadcast(config: BroadcastConfig): Promise<string> {
+    const rawCustomId = config.customRoomId?.trim() ?? '';
+    if (rawCustomId) {
+      if (!isValidCustomRoomId(rawCustomId)) {
+        throw new Error(
+          'Mã phòng tùy chỉnh phải dài 4–20 ký tự, chỉ gồm chữ thường a-z, số 0-9 và dấu gạch ngang (-).',
+        );
+      }
+      const existingSnap = await get(dbRef(db, `rooms/${rawCustomId}/meta`));
+      if (existingSnap.exists()) {
+        throw new Error('Mã phòng này đang được sử dụng, vui lòng chọn mã khác.');
+      }
+    }
+
     await stopStream();
     errorMessage.value = null;
 
@@ -261,7 +338,13 @@ export const useStreamStore = defineStore('stream', () => {
       codecMime,
     );
 
-    const newRoomId = randomId(6);
+    const newRoomId = rawCustomId || randomId(6);
+    const roomRef = dbRef(db, `rooms/${newRoomId}`);
+    if (rawCustomId && (await get(child(roomRef, 'meta'))).exists()) {
+      for (const track of stream.getTracks()) track.stop();
+      throw new Error('Mã phòng này đang được sử dụng, vui lòng chọn mã khác.');
+    }
+
     const roomMeta: RoomMeta = {
       roomId: newRoomId,
       codec: config.codec,
@@ -284,7 +367,6 @@ export const useStreamStore = defineStore('stream', () => {
       };
     }
 
-    const roomRef = dbRef(db, `rooms/${newRoomId}`);
     activeDisconnectRef = roomRef;
     await onDisconnect(roomRef).remove();
     await set(roomRef, {
@@ -293,7 +375,17 @@ export const useStreamStore = defineStore('stream', () => {
     });
 
     const viewersRef = child(roomRef, 'viewers');
-    const answerUnsubs = new Map<string, Unsubscribe>();
+    const viewerCleanups = new Map<string, () => void>();
+
+    const syncBroadcasterIceState = (): void => {
+      if (role.value !== 'broadcaster') return;
+      const states = [...viewerPeers.values()].map((peer) => peer.iceConnectionState);
+      if (states.some((s) => s === 'completed')) iceState.value = 'completed';
+      else if (states.some((s) => s === 'connected')) iceState.value = 'connected';
+      else if (states.some((s) => s === 'checking')) iceState.value = 'checking';
+      else if (states.length > 0) iceState.value = states[0];
+      else iceState.value = 'new';
+    };
 
     const rebalancePeers = async (): Promise<void> => {
       const effectiveBitrate = calculateBalancedBitrateMbps(baseMaxBitrateMbps, viewerPeers.size);
@@ -319,7 +411,23 @@ export const useStreamStore = defineStore('stream', () => {
       const pc = createZeroTierPeerConnection();
       viewerPeers.set(viewerId, pc);
       viewerCount.value = viewerPeers.size;
+      pc.oniceconnectionstatechange = syncBroadcasterIceState;
+      syncBroadcasterIceState();
       void rebalancePeers();
+
+      const viewerNodeRef = child(viewersRef, viewerId);
+      const { flushRemoteCandidates, unsubCandidates } = bindTrickleIce(
+        pc,
+        child(viewerNodeRef, 'broadcasterCandidates'),
+        child(viewerNodeRef, 'viewerCandidates'),
+      );
+      let unsubAnswer: Unsubscribe | null = null;
+      const cleanupViewer = () => {
+        unsubCandidates();
+        unsubAnswer?.();
+      };
+      viewerCleanups.set(viewerId, cleanupViewer);
+      unsubscribers.push(cleanupViewer);
 
       for (const track of stream.getTracks()) {
         pc.addTrack(track, stream);
@@ -333,7 +441,6 @@ export const useStreamStore = defineStore('stream', () => {
           offer.sdp = unlockSdpVideoBitrate(offer.sdp, baseMaxBitrateMbps);
         }
         await pc.setLocalDescription(offer);
-        const gathered = await gatherCompleteSdp(pc);
 
         if (
           role.value !== 'broadcaster' ||
@@ -344,14 +451,18 @@ export const useStreamStore = defineStore('stream', () => {
           return;
         }
 
-        const offerSdp = unlockSdpVideoBitrate(gathered.sdp ?? '', baseMaxBitrateMbps);
-        const viewerNodeRef = child(viewersRef, viewerId);
+        const offerSdp = unlockSdpVideoBitrate(
+          pc.localDescription?.sdp ?? offer.sdp ?? '',
+          baseMaxBitrateMbps,
+        );
         await set(child(viewerNodeRef, 'offer'), offerSdp);
 
         const answerRef = child(viewerNodeRef, 'answer');
-        const unsubAnswer = onValue(answerRef, async (answerSnap) => {
+        let answerHandled = false;
+        unsubAnswer = onValue(answerRef, async (answerSnap) => {
           const rawAnswer = answerSnap.val();
           if (
+            answerHandled ||
             typeof rawAnswer !== 'string' ||
             !rawAnswer ||
             pc.currentRemoteDescription ||
@@ -360,12 +471,13 @@ export const useStreamStore = defineStore('stream', () => {
             return;
           }
 
-          unsubAnswer();
-          answerUnsubs.delete(viewerId);
+          answerHandled = true;
+          unsubAnswer?.();
 
           try {
             const answerSdp = unlockSdpVideoBitrate(rawAnswer, baseMaxBitrateMbps);
             await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+            await flushRemoteCandidates();
             const effectiveBitrate = calculateBalancedBitrateMbps(
               baseMaxBitrateMbps,
               viewerPeers.size,
@@ -376,13 +488,13 @@ export const useStreamStore = defineStore('stream', () => {
               err instanceof Error ? err.message : 'Lỗi thiết lập kết nối P2P với người xem.';
           }
         });
-
-        answerUnsubs.set(viewerId, unsubAnswer);
-        unsubscribers.push(unsubAnswer);
       } catch (err) {
+        cleanupViewer();
+        viewerCleanups.delete(viewerId);
         viewerPeers.delete(viewerId);
         viewerCount.value = viewerPeers.size;
-        pc.close();
+        closePeer(pc);
+        syncBroadcasterIceState();
         void rebalancePeers();
         errorMessage.value = err instanceof Error ? err.message : 'Không thể tạo SDP Offer.';
       }
@@ -391,14 +503,15 @@ export const useStreamStore = defineStore('stream', () => {
     const unsubRemoved = onChildRemoved(viewersRef, (viewerSnap) => {
       const viewerId = viewerSnap.key;
       if (!viewerId) return;
-      answerUnsubs.get(viewerId)?.();
-      answerUnsubs.delete(viewerId);
+      viewerCleanups.get(viewerId)?.();
+      viewerCleanups.delete(viewerId);
       const pc = viewerPeers.get(viewerId);
       if (pc) {
-        pc.close();
+        closePeer(pc);
         viewerPeers.delete(viewerId);
       }
       viewerCount.value = viewerPeers.size;
+      syncBroadcasterIceState();
       void rebalancePeers();
     });
 
@@ -449,21 +562,28 @@ export const useStreamStore = defineStore('stream', () => {
 
     const pc = createZeroTierPeerConnection();
     viewerPc = pc;
-    const inboundStream = new MediaStream();
+    iceState.value = pc.iceConnectionState;
+
+    const { flushRemoteCandidates, unsubCandidates } = bindTrickleIce(
+      pc,
+      child(myViewerRef, 'viewerCandidates'),
+      child(myViewerRef, 'broadcasterCandidates'),
+    );
 
     pc.ontrack = (event) => {
-      const incoming = event.streams[0];
-      if (incoming) {
-        for (const track of incoming.getTracks()) {
-          if (!inboundStream.getTracks().some((t) => t.id === track.id)) {
-            inboundStream.addTrack(track);
-          }
+      const nextStream = new MediaStream(remoteStream.value ? remoteStream.value.getTracks() : []);
+      const incomingTracks = event.streams[0]?.getTracks() ?? [event.track];
+      for (const track of incomingTracks) {
+        if (!nextStream.getTracks().some((t) => t.id === track.id)) {
+          nextStream.addTrack(track);
         }
-      } else if (!inboundStream.getTracks().some((t) => t.id === event.track.id)) {
-        inboundStream.addTrack(event.track);
       }
-      remoteStream.value = inboundStream;
+      remoteStream.value = nextStream;
       status.value = 'live';
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      iceState.value = pc.iceConnectionState;
     };
 
     pc.onconnectionstatechange = () => {
@@ -473,7 +593,7 @@ export const useStreamStore = defineStore('stream', () => {
       } else if (pc.connectionState === 'failed') {
         status.value = 'error';
         errorMessage.value =
-          'Kết nối P2P thất bại. Hãy chắc chắn cả hai máy đã bật và tham gia mạng ZeroTier 633e31d8a212be8f.';
+          'Kết nối P2P thất bại. Hãy chắc chắn cả hai máy đã tham gia mạng ZeroTier 633e31d8a212be8f hoặc kiểm tra tường lửa/NAT.';
       } else if (pc.connectionState === 'disconnected') {
         errorMessage.value = 'Tín hiệu P2P tạm gián đoạn...';
       }
@@ -504,9 +624,11 @@ export const useStreamStore = defineStore('stream', () => {
     });
 
     const offerRef = child(myViewerRef, 'offer');
+    let offerHandled = false;
     const unsubOffer = onValue(offerRef, async (offerSnap) => {
       const rawOffer = offerSnap.val();
       if (
+        offerHandled ||
         typeof rawOffer !== 'string' ||
         !rawOffer ||
         pc.currentRemoteDescription ||
@@ -515,18 +637,19 @@ export const useStreamStore = defineStore('stream', () => {
         return;
       }
 
+      offerHandled = true;
       unsubOffer();
 
       try {
         const offerSdp = unlockSdpVideoBitrate(rawOffer, roomMeta.maxBitrateMbps);
         await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
+        await flushRemoteCandidates();
 
         const answer = await pc.createAnswer();
         if (answer.sdp) {
           answer.sdp = unlockSdpVideoBitrate(answer.sdp, roomMeta.maxBitrateMbps);
         }
         await pc.setLocalDescription(answer);
-        const gathered = await gatherCompleteSdp(pc);
 
         if (
           role.value !== 'viewer' ||
@@ -537,7 +660,10 @@ export const useStreamStore = defineStore('stream', () => {
           return;
         }
 
-        const answerSdp = unlockSdpVideoBitrate(gathered.sdp ?? '', roomMeta.maxBitrateMbps);
+        const answerSdp = unlockSdpVideoBitrate(
+          pc.localDescription?.sdp ?? answer.sdp ?? '',
+          roomMeta.maxBitrateMbps,
+        );
         await set(child(myViewerRef, 'answer'), answerSdp);
       } catch (err) {
         status.value = 'error';
@@ -546,13 +672,14 @@ export const useStreamStore = defineStore('stream', () => {
       }
     });
 
-    unsubscribers.push(unsubMeta, unsubViewerAdded, unsubViewerRemoved, unsubOffer);
+    unsubscribers.push(unsubMeta, unsubViewerAdded, unsubViewerRemoved, unsubCandidates, unsubOffer);
     startStatsPolling();
   }
 
   return {
     role,
     status,
+    iceState,
     roomId,
     meta,
     viewerCount,

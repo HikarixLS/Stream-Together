@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router';
 import { extractRoomId, useStreamStore } from '../stores/useStreamStore';
 import {
   getAvailableVideoCodecs,
+  sanitizeCustomRoomId,
   supportsScreenCapture,
   ZEROTIER_NETWORK,
   type StreamFps,
@@ -21,6 +22,7 @@ const selectedCodec = ref<VideoCodec>(
   availableCodecs.find((c) => c.codec === 'VP9')?.codec ?? availableCodecs[0].codec,
 );
 const captureAudio = ref<boolean>(true);
+const customRoomId = ref<string>('');
 
 const joinInput = ref<string>('');
 const copiedZeroTier = ref<boolean>(false);
@@ -43,6 +45,16 @@ async function copyZeroTierId(): Promise<void> {
   }
 }
 
+function handleCustomRoomInput(event: Event): void {
+  const input = event.target as HTMLInputElement;
+  if ('isComposing' in event && (event as InputEvent).isComposing) return;
+  const normalized = sanitizeCustomRoomId(input.value);
+  customRoomId.value = normalized;
+  if (input.value !== normalized) {
+    input.value = normalized;
+  }
+}
+
 async function handleStartBroadcast(): Promise<void> {
   if (starting.value) return;
   uiError.value = null;
@@ -52,6 +64,7 @@ async function handleStartBroadcast(): Promise<void> {
       codec: selectedCodec.value,
       fps: fps.value,
       captureAudio: captureAudio.value,
+      customRoomId: customRoomId.value || undefined,
     });
     await router.push(`/room/${newRoomId}`);
   } catch (err) {
@@ -150,6 +163,26 @@ async function handleJoinRoom(): Promise<void> {
           </div>
 
           <div class="space-y-1.5">
+            <label for="custom-room-input" class="block text-xs font-medium text-zinc-300">
+              Mã phòng tùy chỉnh (để trống sẽ tạo ngẫu nhiên)
+            </label>
+            <input
+              id="custom-room-input"
+              :value="customRoomId"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="vd: phong-game, hikari123"
+              class="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-indigo-500"
+              @input="handleCustomRoomInput"
+              @compositionend="handleCustomRoomInput"
+            />
+            <p class="px-1 text-[11px] text-zinc-500">
+              Chỉ giữ a-z, 0-9 và dấu gạch ngang (-), độ dài 4–20 ký tự.
+            </p>
+          </div>
+
+          <div class="space-y-1.5">
             <span class="block text-xs font-medium text-zinc-300">Tốc độ khung hình</span>
             <div class="grid grid-cols-2 gap-1.5 rounded-xl bg-zinc-950 p-1">
               <button
@@ -240,7 +273,7 @@ async function handleJoinRoom(): Promise<void> {
           <div>
             <h2 class="text-lg font-semibold text-zinc-50">Tham gia phòng xem</h2>
             <p class="mt-0.5 text-xs text-zinc-400">
-              Dán mã phòng 6 ký tự hoặc toàn bộ link phòng được gửi từ người phát.
+              Dán mã phòng hoặc toàn bộ link phòng được gửi từ người phát.
             </p>
           </div>
 

@@ -4,6 +4,8 @@ import {
   calculateBalancedBitrateMbps,
   calculateOptimalBitrateMbps,
   filterCodecCapabilities,
+  isValidCustomRoomId,
+  sanitizeCustomRoomId,
   unlockSdpVideoBitrate,
 } from '../src/utils/webrtc.ts';
 import { classifyAcceleration, extractStatsFromReport } from '../src/utils/stats.ts';
@@ -108,4 +110,17 @@ test('classifyAcceleration and extractStatsFromReport compute hardware mode, act
   assert.equal(snapshot.actualResolution, '2560x1440');
   assert.equal(snapshot.rttMs, 8);
   assert.deepEqual(nextSample, { bytes: 3_500_000, timestamp: 3000 });
+});
+
+test('sanitizeCustomRoomId and isValidCustomRoomId normalize Vietnamese text and enforce 4-20 chars', () => {
+  assert.equal(sanitizeCustomRoomId('Phòng-Game 123!@#'), 'phong-game123');
+  assert.equal(sanitizeCustomRoomId('Đấu_Trường-Việt'), 'dautruong-viet');
+  assert.equal(sanitizeCustomRoomId('a'.repeat(25)), 'a'.repeat(20));
+
+  assert.equal(isValidCustomRoomId('phong-game'), true);
+  assert.equal(isValidCustomRoomId('abcd'), true);
+  assert.equal(isValidCustomRoomId('a'.repeat(20)), true);
+  assert.equal(isValidCustomRoomId('abc'), false);
+  assert.equal(isValidCustomRoomId('a'.repeat(21)), false);
+  assert.equal(isValidCustomRoomId('phong_game'), false);
 });

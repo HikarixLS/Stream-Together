@@ -42,9 +42,29 @@ export function supportsScreenCapture(): boolean {
 
 export function createZeroTierPeerConnection(): RTCPeerConnection {
   return new RTCPeerConnection({
-    iceServers: [],
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+    ],
+    iceCandidatePoolSize: 4,
     bundlePolicy: 'max-bundle',
   });
+}
+
+const CUSTOM_ROOM_ID_PATTERN = /^[a-z0-9-]{4,20}$/;
+
+export function sanitizeCustomRoomId(raw: string): string {
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '')
+    .slice(0, 20);
+}
+
+export function isValidCustomRoomId(roomId: string): boolean {
+  return CUSTOM_ROOM_ID_PATTERN.test(roomId);
 }
 
 export function getAvailableVideoCodecs(): VideoCodecOption[] {

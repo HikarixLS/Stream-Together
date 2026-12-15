@@ -26,6 +26,29 @@ const shareUrl = computed(() => {
   return `${basePath}#/room/${routeRoomId.value}`;
 });
 
+const showIceBadge = computed(
+  () =>
+    !activeStream.value ||
+    streamStore.status !== 'live' ||
+    (streamStore.isViewer &&
+      streamStore.iceState !== 'connected' &&
+      streamStore.iceState !== 'completed'),
+);
+
+const waitingMessage = computed(() => {
+  if (streamStore.errorMessage) return streamStore.errorMessage;
+  if (streamStore.status === 'connecting' || !activeStream.value) {
+    if (streamStore.iceState === 'checking') {
+      return 'Đang đục lỗ mạng & bắt tay P2P (ICE: checking)...';
+    }
+    if (streamStore.iceState === 'connected' || streamStore.iceState === 'completed') {
+      return `Đã thông luồng mạng (ICE: ${streamStore.iceState}), đang chờ khung hình...`;
+    }
+    return `Đang bắt tay tín hiệu WebRTC (ICE: ${streamStore.iceState})...`;
+  }
+  return 'Chưa có tín hiệu hình ảnh.';
+});
+
 async function attachStreamToVideo(stream: MediaStream | null): Promise<void> {
   const el = videoRef.value;
   if (!el) return;
@@ -56,15 +79,20 @@ async function attachStreamToVideo(stream: MediaStream | null): Promise<void> {
 
   try {
     await el.play();
-    needsAudioUnlock.value = false;
-  } catch {
+    if (!el.muted) {
+      needsAudioUnlock.value = false;
+    }
+  } catch (err) {
+    if ((err instanceof DOMException && err.name === 'AbortError') || el.srcObject !== stream) {
+      return;
+    }
     isMuted.value = true;
     el.muted = true;
     needsAudioUnlock.value = true;
     try {
       await el.play();
     } catch {
-      // Full autoplay blocked; overlay remains visible for user tap
+      // Full autoplay blocked; overlay button remains visible for user tap
     }
   }
 }
@@ -149,7 +177,7 @@ watch(
   ([stream]) => {
     void attachStreamToVideo(stream);
   },
-  { immediate: true },
+  { immediate: true, flush: 'post' },
 );
 
 watch(
@@ -197,6 +225,22 @@ onBeforeUnmount(() => {
             ]"
           ></span>
           {{ streamStore.status === 'live' ? 'LIVE' : 'ĐANG KẾT NỐI' }}
+        </span>
+
+        <span
+          v-if="showIceBadge"
+          :class="[
+            'inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-xs',
+            streamStore.iceState === 'connected' || streamStore.iceState === 'completed'
+              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+              : streamStore.iceState === 'failed' || streamStore.iceState === 'disconnected'
+                ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                : streamStore.iceState === 'checking'
+                  ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+                  : 'border-zinc-700 bg-zinc-900 text-zinc-300',
+          ]"
+        >
+          ICE: {{ streamStore.iceState }}
         </span>
 
         <span class="font-mono text-xs text-zinc-400">
@@ -367,12 +411,7 @@ onBeforeUnmount(() => {
         class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-4 bg-zinc-950/90 px-4 text-center"
       >
         <p class="max-w-md text-sm text-zinc-300">
-          {{
-            streamStore.errorMessage ||
-              (streamStore.status === 'connecting'
-                ? 'Đang bắt tay tín hiệu WebRTC qua ZeroTier Virtual LAN...'
-                : 'Chưa có tín hiệu hình ảnh.')
-          }}
+          {{ waitingMessage }}
         </p>
         <button
           v-if="streamStore.status === 'ended' || streamStore.status === 'error'"
