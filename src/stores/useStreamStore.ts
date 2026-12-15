@@ -15,14 +15,15 @@ import {
 import { db } from '../config/firebase';
 import {
   applySenderQuality,
-  captureDisplayStream,
+  calculateBalancedBitrateMbps,
+  calculateOptimalBitrateMbps,
   createZeroTierPeerConnection,
   gatherCompleteSdp,
   lockSelectedVideoCodec,
   unlockSdpVideoBitrate,
-  type ResolutionPreset,
   type StreamFps,
   type VideoCodec,
+  type VideoCodecMime,
 } from '../utils/webrtc';
 import {
   collectPeerStats,
@@ -33,17 +34,25 @@ import {
 export interface RoomMeta {
   roomId: string;
   codec: VideoCodec;
-  resolution: ResolutionPreset;
   fps: StreamFps;
   maxBitrateMbps: number;
 }
 
-export interface BroadcastOptions {
+export interface BroadcastConfig {
   codec: VideoCodec;
-  resolution: ResolutionPreset;
   fps: StreamFps;
-  maxBitrateMbps: number;
   captureAudio: boolean;
+}
+
+interface IsolatedAudioTrackConstraints extends MediaTrackConstraints {
+  restrictOwnAudio?: boolean;
+  suppressLocalAudioPlayback?: boolean;
+}
+
+interface IsolatedDisplayMediaOptions extends DisplayMediaStreamOptions {
+  audio: boolean | IsolatedAudioTrackConstraints;
+  windowAudio?: 'window' | 'system' | 'exclude';
+  systemAudio?: 'include' | 'exclude';
 }
 
 export type StreamRole = 'idle' | 'broadcaster' | 'viewer';
@@ -214,23 +223,50 @@ export const useStreamStore = defineStore('stream', () => {
     errorMessage.value = null;
   }
 
-  async function startBroadcast(options: BroadcastOptions): Promise<string> {
+  async function startBroadcast(config: BroadcastConfig): Promise<string> {
     await stopStream();
     errorMessage.value = null;
 
-    const stream = await captureDisplayStream({
-      resolution: options.resolution,
-      fps: options.fps,
-      captureAudio: options.captureAudio,
-    });
+    const displayOptions: IsolatedDisplayMediaOptions = {
+      video: {
+        frameRate: { ideal: config.fps, max: config.fps },
+      },
+      audio: config.captureAudio
+        ? {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            restrictOwnAudio: true,
+            suppressLocalAudioPlayback: false,
+          }
+        : false,
+      windowAudio: config.captureAudio ? 'window' : 'exclude',
+      systemAudio: config.captureAudio ? 'include' : 'exclude',
+    };
+
+    const stream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack && 'contentHint' in videoTrack) {
+      videoTrack.contentHint = 'motion';
+    }
+
+    const settings = videoTrack?.getSettings();
+    const nativeWidth = settings?.width || 1920;
+    const nativeHeight = settings?.height || 1080;
+    const codecMime: VideoCodecMime = `video/${config.codec}`;
+    const baseMaxBitrateMbps = calculateOptimalBitrateMbps(
+      nativeWidth,
+      nativeHeight,
+      config.fps,
+      codecMime,
+    );
 
     const newRoomId = randomId(6);
     const roomMeta: RoomMeta = {
       roomId: newRoomId,
-      codec: options.codec,
-      resolution: options.resolution,
-      fps: options.fps,
-      maxBitrateMbps: options.maxBitrateMbps,
+      codec: config.codec,
+      fps: config.fps,
+      maxBitrateMbps: baseMaxBitrateMbps,
     };
 
     role.value = 'broadcaster';
@@ -239,7 +275,6 @@ export const useStreamStore = defineStore('stream', () => {
     meta.value = roomMeta;
     localStream.value = stream;
 
-    const videoTrack = stream.getVideoTracks()[0];
     if (videoTrack) {
       videoTrack.onended = () => {
         void stopStream().then(() => {
@@ -260,6 +295,23 @@ export const useStreamStore = defineStore('stream', () => {
     const viewersRef = child(roomRef, 'viewers');
     const answerUnsubs = new Map<string, Unsubscribe>();
 
+    const rebalancePeers = async (): Promise<void> => {
+      const effectiveBitrate = calculateBalancedBitrateMbps(baseMaxBitrateMbps, viewerPeers.size);
+      if (meta.value && role.value === 'broadcaster' && roomId.value === newRoomId) {
+        meta.value = { ...meta.value, maxBitrateMbps: effectiveBitrate };
+      }
+      await Promise.all(
+        [...viewerPeers.values()].map(async (peer) => {
+          if (isPeerClosed(peer) || !peer.currentRemoteDescription) return;
+          try {
+            await applySenderQuality(peer, effectiveBitrate, config.fps);
+          } catch {
+            // Ignore transient sender parameter errors during peer churn
+          }
+        }),
+      );
+    };
+
     const unsubAdded = onChildAdded(viewersRef, async (viewerSnap) => {
       const viewerId = viewerSnap.key;
       if (!viewerId || viewerPeers.has(viewerId) || role.value !== 'broadcaster') return;
@@ -267,6 +319,7 @@ export const useStreamStore = defineStore('stream', () => {
       const pc = createZeroTierPeerConnection();
       viewerPeers.set(viewerId, pc);
       viewerCount.value = viewerPeers.size;
+      void rebalancePeers();
 
       for (const track of stream.getTracks()) {
         pc.addTrack(track, stream);
@@ -277,7 +330,7 @@ export const useStreamStore = defineStore('stream', () => {
       try {
         const offer = await pc.createOffer();
         if (offer.sdp) {
-          offer.sdp = unlockSdpVideoBitrate(offer.sdp, roomMeta.maxBitrateMbps);
+          offer.sdp = unlockSdpVideoBitrate(offer.sdp, baseMaxBitrateMbps);
         }
         await pc.setLocalDescription(offer);
         const gathered = await gatherCompleteSdp(pc);
@@ -291,7 +344,7 @@ export const useStreamStore = defineStore('stream', () => {
           return;
         }
 
-        const offerSdp = unlockSdpVideoBitrate(gathered.sdp ?? '', roomMeta.maxBitrateMbps);
+        const offerSdp = unlockSdpVideoBitrate(gathered.sdp ?? '', baseMaxBitrateMbps);
         const viewerNodeRef = child(viewersRef, viewerId);
         await set(child(viewerNodeRef, 'offer'), offerSdp);
 
@@ -311,9 +364,13 @@ export const useStreamStore = defineStore('stream', () => {
           answerUnsubs.delete(viewerId);
 
           try {
-            const answerSdp = unlockSdpVideoBitrate(rawAnswer, roomMeta.maxBitrateMbps);
+            const answerSdp = unlockSdpVideoBitrate(rawAnswer, baseMaxBitrateMbps);
             await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
-            await applySenderQuality(pc, roomMeta.maxBitrateMbps, roomMeta.fps);
+            const effectiveBitrate = calculateBalancedBitrateMbps(
+              baseMaxBitrateMbps,
+              viewerPeers.size,
+            );
+            await applySenderQuality(pc, effectiveBitrate, roomMeta.fps);
           } catch (err) {
             errorMessage.value =
               err instanceof Error ? err.message : 'Lỗi thiết lập kết nối P2P với người xem.';
@@ -326,6 +383,7 @@ export const useStreamStore = defineStore('stream', () => {
         viewerPeers.delete(viewerId);
         viewerCount.value = viewerPeers.size;
         pc.close();
+        void rebalancePeers();
         errorMessage.value = err instanceof Error ? err.message : 'Không thể tạo SDP Offer.';
       }
     });
@@ -341,6 +399,7 @@ export const useStreamStore = defineStore('stream', () => {
         viewerPeers.delete(viewerId);
       }
       viewerCount.value = viewerPeers.size;
+      void rebalancePeers();
     });
 
     unsubscribers.push(unsubAdded, unsubRemoved);

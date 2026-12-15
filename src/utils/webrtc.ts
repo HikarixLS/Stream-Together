@@ -1,10 +1,10 @@
 export type VideoCodec = 'AV1' | 'VP9' | 'H264';
-export type ResolutionPreset = '1080p' | '2K' | '4K';
+export type VideoCodecMime = 'video/AV1' | 'video/VP9' | 'video/H264';
 export type StreamFps = 30 | 60;
 
 export interface VideoCodecOption {
   codec: VideoCodec;
-  mimeType: string;
+  mimeType: VideoCodecMime;
   label: string;
   note: string;
 }
@@ -35,12 +35,6 @@ const CODEC_CATALOG: readonly VideoCodecOption[] = [
     note: 'Tương thích 100% thiết bị (bắt buộc nếu có người xem dùng iPhone/iPad Safari hoặc Mac M1/M2).',
   },
 ];
-
-const RESOLUTION_DIMENSIONS: Record<ResolutionPreset, { width: number; height: number }> = {
-  '1080p': { width: 1920, height: 1080 },
-  '2K': { width: 2560, height: 1440 },
-  '4K': { width: 3840, height: 2160 },
-};
 
 export function supportsScreenCapture(): boolean {
   return typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getDisplayMedia);
@@ -183,33 +177,29 @@ export async function applySenderQuality(
   await videoSender.setParameters(params);
 }
 
-export async function captureDisplayStream(options: {
-  resolution: ResolutionPreset;
-  fps: StreamFps;
-  captureAudio: boolean;
-}): Promise<MediaStream> {
-  const dims = RESOLUTION_DIMENSIONS[options.resolution];
-  const stream = await navigator.mediaDevices.getDisplayMedia({
-    video: {
-      width: { ideal: dims.width, max: dims.width },
-      height: { ideal: dims.height, max: dims.height },
-      frameRate: { ideal: options.fps, max: options.fps },
-    },
-    audio: options.captureAudio
-      ? {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        }
-      : false,
-  });
-
-  const videoTrack = stream.getVideoTracks()[0];
-  if (videoTrack && 'contentHint' in videoTrack) {
-    videoTrack.contentHint = 'motion';
+export function calculateOptimalBitrateMbps(
+  width: number,
+  height: number,
+  fps: 30 | 60,
+  codec: VideoCodecMime,
+): number {
+  const totalPixels = width * height;
+  let bitrate = 30;
+  if (totalPixels <= 1920 * 1080) {
+    bitrate = 12;
+  } else if (totalPixels <= 2560 * 1440) {
+    bitrate = 20;
   }
 
-  return stream;
+  if (codec === 'video/H264') bitrate *= 1.3;
+  if (fps === 30) bitrate *= 0.65;
+
+  return Math.min(50, Math.max(6, Math.round(bitrate)));
+}
+
+export function calculateBalancedBitrateMbps(baseMbps: number, peerCount: number): number {
+  if (peerCount <= 1) return baseMbps;
+  return Math.max(6, Math.min(baseMbps, Math.floor(45 / peerCount)));
 }
 
 export async function gatherCompleteSdp(

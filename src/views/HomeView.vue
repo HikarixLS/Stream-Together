@@ -6,7 +6,6 @@ import {
   getAvailableVideoCodecs,
   supportsScreenCapture,
   ZEROTIER_NETWORK,
-  type ResolutionPreset,
   type StreamFps,
   type VideoCodec,
 } from '../utils/webrtc';
@@ -17,12 +16,10 @@ const streamStore = useStreamStore();
 const canBroadcast = supportsScreenCapture();
 const availableCodecs = getAvailableVideoCodecs();
 
-const resolution = ref<ResolutionPreset>('2K');
 const fps = ref<StreamFps>(60);
 const selectedCodec = ref<VideoCodec>(
   availableCodecs.find((c) => c.codec === 'VP9')?.codec ?? availableCodecs[0].codec,
 );
-const maxBitrateMbps = ref<number>(20);
 const captureAudio = ref<boolean>(true);
 
 const joinInput = ref<string>('');
@@ -53,9 +50,7 @@ async function handleStartBroadcast(): Promise<void> {
   try {
     const newRoomId = await streamStore.startBroadcast({
       codec: selectedCodec.value,
-      resolution: resolution.value,
       fps: fps.value,
-      maxBitrateMbps: maxBitrateMbps.value,
       captureAudio: captureAudio.value,
     });
     await router.push(`/room/${newRoomId}`);
@@ -154,45 +149,23 @@ async function handleJoinRoom(): Promise<void> {
             </p>
           </div>
 
-          <div class="grid grid-cols-2 gap-4">
-            <div class="space-y-1.5">
-              <span class="block text-xs font-medium text-zinc-300">Độ phân giải</span>
-              <div class="grid grid-cols-3 gap-1.5 rounded-xl bg-zinc-950 p-1">
-                <button
-                  v-for="preset in (['1080p', '2K', '4K'] as const)"
-                  :key="preset"
-                  type="button"
-                  :class="[
-                    'cursor-pointer rounded-lg py-1.5 text-xs font-semibold transition',
-                    resolution === preset
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-zinc-400 hover:text-zinc-200',
-                  ]"
-                  @click="resolution = preset"
-                >
-                  {{ preset }}
-                </button>
-              </div>
-            </div>
-
-            <div class="space-y-1.5">
-              <span class="block text-xs font-medium text-zinc-300">Tốc độ khung hình</span>
-              <div class="grid grid-cols-2 gap-1.5 rounded-xl bg-zinc-950 p-1">
-                <button
-                  v-for="rate in ([30, 60] as const)"
-                  :key="rate"
-                  type="button"
-                  :class="[
-                    'cursor-pointer rounded-lg py-1.5 text-xs font-semibold transition',
-                    fps === rate
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-zinc-400 hover:text-zinc-200',
-                  ]"
-                  @click="fps = rate"
-                >
-                  {{ rate }} FPS
-                </button>
-              </div>
+          <div class="space-y-1.5">
+            <span class="block text-xs font-medium text-zinc-300">Tốc độ khung hình</span>
+            <div class="grid grid-cols-2 gap-1.5 rounded-xl bg-zinc-950 p-1">
+              <button
+                v-for="rate in ([30, 60] as const)"
+                :key="rate"
+                type="button"
+                :class="[
+                  'cursor-pointer rounded-lg py-1.5 text-xs font-semibold transition',
+                  fps === rate
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200',
+                ]"
+                @click="fps = rate"
+              >
+                {{ rate }} FPS
+              </button>
             </div>
           </div>
 
@@ -220,37 +193,25 @@ async function handleJoinRoom(): Promise<void> {
           </div>
 
           <div class="space-y-2">
-            <div class="flex items-center justify-between text-xs">
-              <label for="bitrate-slider" class="font-medium text-zinc-300">Trần Bitrate tối đa</label>
-              <span class="font-mono font-semibold text-indigo-400">{{ maxBitrateMbps }} Mbps</span>
-            </div>
-            <input
-              id="bitrate-slider"
-              v-model.number="maxBitrateMbps"
-              type="range"
-              min="4"
-              max="50"
-              step="1"
-              class="h-2 w-full cursor-pointer accent-indigo-600"
-            />
-            <div class="flex justify-between text-[11px] text-zinc-500">
-              <span>4 Mbps</span>
-              <span>20 Mbps</span>
-              <span>50 Mbps</span>
-            </div>
+            <label class="flex cursor-pointer items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5">
+              <div>
+                <span class="block text-sm font-medium text-zinc-200">Chia sẻ âm thanh hệ thống / cửa sổ</span>
+                <span class="block text-xs text-zinc-500">Tắt bộ lọc thoại &amp; cô lập âm thanh ứng dụng</span>
+              </div>
+              <input
+                v-model="captureAudio"
+                type="checkbox"
+                class="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-indigo-600"
+              />
+            </label>
+            <p class="px-1 text-xs leading-relaxed text-zinc-400">
+              Mẹo: Chọn chia sẻ theo Cửa sổ (Window) hoặc Thẻ (Tab) thay vì Toàn màn hình để tự động lọc bỏ tiếng Discord/YouTube bên ngoài.
+            </p>
           </div>
 
-          <label class="flex cursor-pointer items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5">
-            <div>
-              <span class="block text-sm font-medium text-zinc-200">Chia sẻ âm thanh hệ thống</span>
-              <span class="block text-xs text-zinc-500">Tắt bộ lọc thoại để giữ âm thanh gốc</span>
-            </div>
-            <input
-              v-model="captureAudio"
-              type="checkbox"
-              class="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-indigo-600"
-            />
-          </label>
+          <p class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-xs leading-relaxed text-zinc-400">
+            Độ phân giải gốc và Bitrate tối ưu (6–50 Mbps) tự động điều chỉnh theo màn hình &amp; số người xem.
+          </p>
         </div>
 
         <button

@@ -207,7 +207,13 @@ onBeforeUnmount(() => {
           v-if="streamStore.meta"
           class="hidden items-center gap-1.5 text-xs text-zinc-300 sm:flex"
         >
-          <span class="rounded bg-zinc-800 px-2 py-0.5">{{ streamStore.meta.resolution }}</span>
+          <span class="rounded bg-zinc-800 px-2 py-0.5">
+            {{
+              streamStore.stats?.actualResolution && streamStore.stats.actualResolution !== '—'
+                ? streamStore.stats.actualResolution
+                : 'Auto'
+            }}
+          </span>
           <span class="rounded bg-zinc-800 px-2 py-0.5">{{ streamStore.meta.fps }} FPS</span>
           <span class="rounded bg-zinc-800 px-2 py-0.5">{{ streamStore.meta.codec }}</span>
           <span class="rounded bg-zinc-800 px-2 py-0.5">Max {{ streamStore.meta.maxBitrateMbps }} Mbps</span>
@@ -309,6 +315,9 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="streamStore.stats" class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-zinc-300">
+          <span class="text-zinc-500">Codec thực tế:</span>
+          <span class="text-right font-mono text-zinc-100">{{ streamStore.stats.actualCodec }}</span>
+
           <span class="text-zinc-500">Độ phân giải:</span>
           <span class="text-right font-mono">{{ streamStore.stats.actualResolution }}</span>
 

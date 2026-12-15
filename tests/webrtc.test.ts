@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { filterCodecCapabilities, unlockSdpVideoBitrate } from '../src/utils/webrtc.ts';
+import {
+  calculateBalancedBitrateMbps,
+  calculateOptimalBitrateMbps,
+  filterCodecCapabilities,
+  unlockSdpVideoBitrate,
+} from '../src/utils/webrtc.ts';
 import { classifyAcceleration, extractStatsFromReport } from '../src/utils/stats.ts';
 
 test('filterCodecCapabilities keeps only selected codec plus video/rtx', () => {
@@ -17,6 +22,21 @@ test('filterCodecCapabilities keeps only selected codec plus video/rtx', () => {
     ['video/VP9', 'video/rtx'],
   );
   assert.deepEqual(filterCodecCapabilities([{ mimeType: 'video/H264' }], 'AV1'), []);
+});
+
+test('calculateOptimalBitrateMbps and calculateBalancedBitrateMbps scale by pixels, fps, codec, and peers', () => {
+  assert.equal(calculateOptimalBitrateMbps(1920, 1080, 60, 'video/VP9'), 12);
+  assert.equal(calculateOptimalBitrateMbps(2560, 1440, 60, 'video/AV1'), 20);
+  assert.equal(calculateOptimalBitrateMbps(3840, 2160, 60, 'video/VP9'), 30);
+  assert.equal(calculateOptimalBitrateMbps(2560, 1440, 60, 'video/H264'), 26);
+  assert.equal(calculateOptimalBitrateMbps(1920, 1080, 30, 'video/VP9'), 8);
+  assert.equal(calculateOptimalBitrateMbps(800, 600, 30, 'video/AV1'), 8);
+
+  assert.equal(calculateBalancedBitrateMbps(30, 1), 30);
+  assert.equal(calculateBalancedBitrateMbps(30, 2), 22);
+  assert.equal(calculateBalancedBitrateMbps(30, 4), 11);
+  assert.equal(calculateBalancedBitrateMbps(30, 10), 6);
+  assert.equal(calculateBalancedBitrateMbps(12, 2), 12);
 });
 
 test('unlockSdpVideoBitrate updates only m=video codec fmtp and skips rtx and audio opus', () => {
@@ -40,17 +60,24 @@ test('unlockSdpVideoBitrate updates only m=video codec fmtp and skips rtx and au
   assert.match(out, /a=fmtp:111 minptime=10;useinbandfec=1$/);
 });
 
-test('classifyAcceleration and extractStatsFromReport compute hardware mode, bitrate, fps, and rtt', () => {
+test('classifyAcceleration and extractStatsFromReport compute hardware mode, actualCodec, bitrate, fps, and rtt', () => {
   assert.equal(classifyAcceleration('MediaFoundationVideoEncodeAccelerator', true), 'GPU (Hardware)');
   assert.equal(classifyAcceleration('libvpx', false), 'CPU (Software)');
   assert.equal(classifyAcceleration('SimulcastEncoderAdapter (libaom)', true), 'CPU (Software)');
 
   const fakeReport = [
     {
+      id: 'codec-vp9',
+      type: 'codec',
+      timestamp: 3000,
+      mimeType: 'video/VP9',
+    },
+    {
       id: 'out-1',
       type: 'outbound-rtp',
       timestamp: 3000,
       kind: 'video',
+      codecId: 'codec-vp9',
       bytesSent: 3_500_000,
       framesPerSecond: 60,
       frameWidth: 2560,
@@ -75,6 +102,7 @@ test('classifyAcceleration and extractStatsFromReport compute hardware mode, bit
   });
 
   assert.equal(snapshot.acceleration, 'GPU (Hardware)');
+  assert.equal(snapshot.actualCodec, 'VP9');
   assert.equal(snapshot.actualFps, 60);
   assert.equal(snapshot.actualBitrateMbps, 10);
   assert.equal(snapshot.actualResolution, '2560x1440');

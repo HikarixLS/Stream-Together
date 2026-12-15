@@ -5,6 +5,7 @@ export interface StreamStatsSnapshot {
   acceleration: AccelerationMode;
   implementation: string;
   qualityLimitationReason: QualityLimitationReason;
+  actualCodec: string;
   actualFps: number;
   actualBitrateMbps: number;
   actualResolution: string;
@@ -19,6 +20,7 @@ export interface StatsByteSample {
 interface ExtendedRtpStats extends RTCStats {
   kind?: string;
   mediaType?: string;
+  codecId?: string;
   bytesSent?: number;
   bytesReceived?: number;
   framesPerSecond?: number;
@@ -29,6 +31,10 @@ interface ExtendedRtpStats extends RTCStats {
   powerEfficient?: boolean;
   qualityLimitationReason?: string;
   roundTripTime?: number;
+}
+
+interface ExtendedCodecStats extends RTCStats {
+  mimeType?: string;
 }
 
 interface ExtendedCandidatePairStats extends RTCStats {
@@ -68,11 +74,14 @@ export function extractStatsFromReport(
   let videoRtp: ExtendedRtpStats | null = null;
   let remoteInboundRtt: number | null = null;
   let pairRtt: number | null = null;
+  const codecById = new Map<string, ExtendedCodecStats>();
 
   for (const raw of report) {
     const stat = raw as ExtendedRtpStats;
     const mediaKind = stat.kind ?? stat.mediaType;
-    if (stat.type === targetType && mediaKind === 'video') {
+    if (stat.type === 'codec') {
+      codecById.set(stat.id, raw as ExtendedCodecStats);
+    } else if (stat.type === targetType && mediaKind === 'video') {
       // Pick the active video stream with bytes flowing if multiple exist
       const bytes = role === 'broadcaster' ? (stat.bytesSent ?? 0) : (stat.bytesReceived ?? 0);
       const prevBest = role === 'broadcaster' ? (videoRtp?.bytesSent ?? -1) : (videoRtp?.bytesReceived ?? -1);
@@ -96,6 +105,7 @@ export function extractStatsFromReport(
         acceleration: 'Unknown',
         implementation: '',
         qualityLimitationReason: 'none',
+        actualCodec: 'N/A',
         actualFps: 0,
         actualBitrateMbps: 0,
         actualResolution: '—',
@@ -104,6 +114,9 @@ export function extractStatsFromReport(
       nextSample: prevSample ?? null,
     };
   }
+
+  const codecMime = videoRtp.codecId ? codecById.get(videoRtp.codecId)?.mimeType?.trim() ?? '' : '';
+  const actualCodec = codecMime ? codecMime.replace(/^video\//i, '').toUpperCase() : 'N/A';
 
   const implementation =
     (role === 'broadcaster' ? videoRtp.encoderImplementation : videoRtp.decoderImplementation) ?? '';
@@ -128,6 +141,7 @@ export function extractStatsFromReport(
       implementation,
       qualityLimitationReason:
         role === 'broadcaster' ? normalizeLimitation(videoRtp.qualityLimitationReason) : 'none',
+      actualCodec,
       actualFps: Math.round(videoRtp.framesPerSecond ?? 0),
       actualBitrateMbps,
       actualResolution: width > 0 && height > 0 ? `${width}x${height}` : '—',
