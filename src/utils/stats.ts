@@ -1,0 +1,147 @@
+export type AccelerationMode = 'GPU (Hardware)' | 'CPU (Software)' | 'Unknown';
+export type QualityLimitationReason = 'none' | 'cpu' | 'bandwidth' | 'other';
+
+export interface StreamStatsSnapshot {
+  acceleration: AccelerationMode;
+  implementation: string;
+  qualityLimitationReason: QualityLimitationReason;
+  actualFps: number;
+  actualBitrateMbps: number;
+  actualResolution: string;
+  rttMs: number | null;
+}
+
+export interface StatsByteSample {
+  bytes: number;
+  timestamp: number;
+}
+
+interface ExtendedRtpStats extends RTCStats {
+  kind?: string;
+  mediaType?: string;
+  bytesSent?: number;
+  bytesReceived?: number;
+  framesPerSecond?: number;
+  frameWidth?: number;
+  frameHeight?: number;
+  encoderImplementation?: string;
+  decoderImplementation?: string;
+  powerEfficient?: boolean;
+  qualityLimitationReason?: string;
+  roundTripTime?: number;
+}
+
+interface ExtendedCandidatePairStats extends RTCStats {
+  state?: string;
+  nominated?: boolean;
+  currentRoundTripTime?: number;
+}
+
+const SOFTWARE_IMPL_PATTERN = /(libaom|libvpx|openh264|dav1d|software)/i;
+const HARDWARE_IMPL_PATTERN =
+  /(mediafoundation|videotoolbox|mediacodec|externalencoder|externaldecoder|vaapi|nvenc|amf|qsv)/i;
+
+export function classifyAcceleration(
+  implementation: string | undefined,
+  powerEfficient: boolean | undefined,
+): AccelerationMode {
+  const impl = implementation?.trim() ?? '';
+  if (impl && SOFTWARE_IMPL_PATTERN.test(impl)) return 'CPU (Software)';
+  if (powerEfficient === true || (impl && HARDWARE_IMPL_PATTERN.test(impl))) {
+    return 'GPU (Hardware)';
+  }
+  if (powerEfficient === false) return 'CPU (Software)';
+  return 'Unknown';
+}
+
+function normalizeLimitation(reason: string | undefined): QualityLimitationReason {
+  if (reason === 'cpu' || reason === 'bandwidth' || reason === 'other') return reason;
+  return 'none';
+}
+
+export function extractStatsFromReport(
+  report: Iterable<RTCStats>,
+  role: 'broadcaster' | 'viewer',
+  prevSample?: StatsByteSample | null,
+): { snapshot: StreamStatsSnapshot; nextSample: StatsByteSample | null } {
+  const targetType = role === 'broadcaster' ? 'outbound-rtp' : 'inbound-rtp';
+  let videoRtp: ExtendedRtpStats | null = null;
+  let remoteInboundRtt: number | null = null;
+  let pairRtt: number | null = null;
+
+  for (const raw of report) {
+    const stat = raw as ExtendedRtpStats;
+    const mediaKind = stat.kind ?? stat.mediaType;
+    if (stat.type === targetType && mediaKind === 'video') {
+      // Pick the active video stream with bytes flowing if multiple exist
+      const bytes = role === 'broadcaster' ? (stat.bytesSent ?? 0) : (stat.bytesReceived ?? 0);
+      const prevBest = role === 'broadcaster' ? (videoRtp?.bytesSent ?? -1) : (videoRtp?.bytesReceived ?? -1);
+      if (!videoRtp || bytes > prevBest) {
+        videoRtp = stat;
+      }
+    } else if (stat.type === 'remote-inbound-rtp' && mediaKind === 'video' && typeof stat.roundTripTime === 'number') {
+      remoteInboundRtt = Math.round(stat.roundTripTime * 1000);
+    } else if (stat.type === 'candidate-pair') {
+      const pair = raw as ExtendedCandidatePairStats;
+      if (pair.state === 'succeeded' && typeof pair.currentRoundTripTime === 'number') {
+        const rtt = Math.round(pair.currentRoundTripTime * 1000);
+        if (pair.nominated || pairRtt === null) pairRtt = rtt;
+      }
+    }
+  }
+
+  if (!videoRtp) {
+    return {
+      snapshot: {
+        acceleration: 'Unknown',
+        implementation: '',
+        qualityLimitationReason: 'none',
+        actualFps: 0,
+        actualBitrateMbps: 0,
+        actualResolution: '—',
+        rttMs: pairRtt ?? remoteInboundRtt,
+      },
+      nextSample: prevSample ?? null,
+    };
+  }
+
+  const implementation =
+    (role === 'broadcaster' ? videoRtp.encoderImplementation : videoRtp.decoderImplementation) ?? '';
+  const acceleration = classifyAcceleration(implementation, videoRtp.powerEfficient);
+
+  const bytes = role === 'broadcaster' ? (videoRtp.bytesSent ?? 0) : (videoRtp.bytesReceived ?? 0);
+  const timestamp = videoRtp.timestamp;
+  let actualBitrateMbps = 0;
+
+  if (prevSample && timestamp > prevSample.timestamp && bytes >= prevSample.bytes) {
+    const deltaSec = (timestamp - prevSample.timestamp) / 1000;
+    const deltaBits = (bytes - prevSample.bytes) * 8;
+    actualBitrateMbps = Number((deltaBits / deltaSec / 1_000_000).toFixed(2));
+  }
+
+  const width = videoRtp.frameWidth ?? 0;
+  const height = videoRtp.frameHeight ?? 0;
+
+  return {
+    snapshot: {
+      acceleration,
+      implementation,
+      qualityLimitationReason:
+        role === 'broadcaster' ? normalizeLimitation(videoRtp.qualityLimitationReason) : 'none',
+      actualFps: Math.round(videoRtp.framesPerSecond ?? 0),
+      actualBitrateMbps,
+      actualResolution: width > 0 && height > 0 ? `${width}x${height}` : '—',
+      rttMs: pairRtt ?? remoteInboundRtt,
+    },
+    nextSample: { bytes, timestamp },
+  };
+}
+
+export async function collectPeerStats(
+  pc: RTCPeerConnection,
+  role: 'broadcaster' | 'viewer',
+  prevSample?: StatsByteSample | null,
+): Promise<{ snapshot: StreamStatsSnapshot; nextSample: StatsByteSample | null }> {
+  const report = await pc.getStats();
+  return extractStatsFromReport(report.values(), role, prevSample);
+}

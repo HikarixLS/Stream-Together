@@ -1,8 +1,0 @@
-App ID
-
-d8d7a3de212a2bb7e0f4d97472aed59b
-API Token
-
-c5995e63e53f14fdd89bb3bc2359adfd6d9390035ae0c66c5f33756893c97337
-
-stream-together.shadowvnn123.workers.dev

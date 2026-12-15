@@ -1,0 +1,83 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { filterCodecCapabilities, unlockSdpVideoBitrate } from '../src/utils/webrtc.ts';
+import { classifyAcceleration, extractStatsFromReport } from '../src/utils/stats.ts';
+
+test('filterCodecCapabilities keeps only selected codec plus video/rtx', () => {
+  const caps = [
+    { mimeType: 'video/VP8' },
+    { mimeType: 'video/VP9' },
+    { mimeType: 'video/H264' },
+    { mimeType: 'video/AV1' },
+    { mimeType: 'video/rtx' },
+  ];
+  const filtered = filterCodecCapabilities(caps, 'VP9');
+  assert.deepEqual(
+    filtered.map((c) => c.mimeType),
+    ['video/VP9', 'video/rtx'],
+  );
+  assert.deepEqual(filterCodecCapabilities([{ mimeType: 'video/H264' }], 'AV1'), []);
+});
+
+test('unlockSdpVideoBitrate updates only m=video codec fmtp and skips rtx and audio opus', () => {
+  const sampleSdp = [
+    'v=0',
+    'm=video 9 UDP/TLS/RTP/SAVPF 96 97 98',
+    'a=rtpmap:96 VP9/90000',
+    'a=fmtp:96 profile-id=0',
+    'a=rtpmap:97 rtx/90000',
+    'a=fmtp:97 apt=96',
+    'a=rtpmap:98 AV1/90000',
+    'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+    'a=rtpmap:111 opus/48000/2',
+    'a=fmtp:111 minptime=10;useinbandfec=1',
+  ].join('\r\n');
+
+  const out = unlockSdpVideoBitrate(sampleSdp, 50);
+  assert.match(out, /a=fmtp:96 profile-id=0;x-google-max-bitrate=50000;x-google-start-bitrate=15000\r\n/);
+  assert.match(out, /a=fmtp:97 apt=96\r\n/);
+  assert.match(out, /a=rtpmap:98 AV1\/90000\r\na=fmtp:98 x-google-max-bitrate=50000;x-google-start-bitrate=15000\r\n/);
+  assert.match(out, /a=fmtp:111 minptime=10;useinbandfec=1$/);
+});
+
+test('classifyAcceleration and extractStatsFromReport compute hardware mode, bitrate, fps, and rtt', () => {
+  assert.equal(classifyAcceleration('MediaFoundationVideoEncodeAccelerator', true), 'GPU (Hardware)');
+  assert.equal(classifyAcceleration('libvpx', false), 'CPU (Software)');
+  assert.equal(classifyAcceleration('SimulcastEncoderAdapter (libaom)', true), 'CPU (Software)');
+
+  const fakeReport = [
+    {
+      id: 'out-1',
+      type: 'outbound-rtp',
+      timestamp: 3000,
+      kind: 'video',
+      bytesSent: 3_500_000,
+      framesPerSecond: 60,
+      frameWidth: 2560,
+      frameHeight: 1440,
+      encoderImplementation: 'VideoToolbox',
+      powerEfficient: true,
+      qualityLimitationReason: 'none',
+    },
+    {
+      id: 'pair-1',
+      type: 'candidate-pair',
+      timestamp: 3000,
+      state: 'succeeded',
+      nominated: true,
+      currentRoundTripTime: 0.008,
+    },
+  ];
+
+  const { snapshot, nextSample } = extractStatsFromReport(fakeReport, 'broadcaster', {
+    bytes: 1_000_000,
+    timestamp: 1000,
+  });
+
+  assert.equal(snapshot.acceleration, 'GPU (Hardware)');
+  assert.equal(snapshot.actualFps, 60);
+  assert.equal(snapshot.actualBitrateMbps, 10);
+  assert.equal(snapshot.actualResolution, '2560x1440');
+  assert.equal(snapshot.rttMs, 8);
+  assert.deepEqual(nextSample, { bytes: 3_500_000, timestamp: 3000 });
+});

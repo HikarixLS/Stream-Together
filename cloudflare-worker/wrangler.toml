@@ -1,8 +1,0 @@
-name = "stream-together-turn-worker"
-main = "worker.js"
-compatibility_date = "2024-03-01"
-
-# Đặt biến môi trường hoặc dùng: wrangler secret put TURN_TOKEN_ID và TURN_API_TOKEN
-[vars]
-TURN_TOKEN_ID = "d8d7a3de212a2bb7e0f4d97472aed59b"
-TURN_API_TOKEN = "c5995e63e53f14fdd89bb3bc2359adfd6d9390035ae0c66c5f33756893c97337"
