@@ -403,7 +403,7 @@ export const useStreamStore = defineStore('stream', () => {
         [...viewerPeers.values()].map(async (peer) => {
           if (isPeerClosed(peer) || !peer.currentRemoteDescription) return;
           try {
-            await applySenderQuality(peer, effectiveBitrate, config.fps);
+            await applySenderQuality(peer, effectiveBitrate, config.fps, config.codec);
           } catch {
             // Ignore transient sender parameter errors during peer churn
           }
@@ -489,7 +489,7 @@ export const useStreamStore = defineStore('stream', () => {
               baseMaxBitrateMbps,
               viewerPeers.size,
             );
-            await applySenderQuality(pc, effectiveBitrate, roomMeta.fps);
+            await applySenderQuality(pc, effectiveBitrate, roomMeta.fps, roomMeta.codec);
           } catch (err) {
             errorMessage.value =
               err instanceof Error ? err.message : 'Lỗi thiết lập kết nối P2P với người xem.';

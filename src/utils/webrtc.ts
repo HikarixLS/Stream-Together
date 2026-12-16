@@ -209,6 +209,7 @@ export async function applySenderQuality(
   pc: RTCPeerConnection,
   maxBitrateMbps: number,
   maxFramerate: StreamFps,
+  codec?: VideoCodec,
 ): Promise<void> {
   const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
   if (!videoSender) return;
@@ -219,13 +220,27 @@ export async function applySenderQuality(
   }
 
   const maxBitrateBps = Math.round(maxBitrateMbps * 1_000_000);
+  const forceL1T1 = codec === 'AV1' || codec === 'VP9';
   for (const encoding of params.encodings) {
     encoding.maxBitrate = maxBitrateBps;
     encoding.maxFramerate = maxFramerate;
+    if (forceL1T1) {
+      // Force single-layer L1T1 so Windows MediaFoundation NVENC accepts hardware AV1/VP9
+      (encoding as RTCRtpEncodingParameters & { scalabilityMode?: string }).scalabilityMode =
+        'L1T1';
+    }
   }
   params.degradationPreference = 'maintain-framerate';
 
-  await videoSender.setParameters(params);
+  try {
+    await videoSender.setParameters(params);
+  } catch {
+    if (!forceL1T1) throw new Error('Failed to set video sender parameters');
+    for (const encoding of params.encodings) {
+      delete (encoding as RTCRtpEncodingParameters & { scalabilityMode?: string }).scalabilityMode;
+    }
+    await videoSender.setParameters(params);
+  }
 }
 
 export function calculateOptimalBitrateMbps(
