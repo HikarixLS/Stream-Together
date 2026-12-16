@@ -1,3 +1,5 @@
+import { CLOUDFLARE_TURN_WORKER_URL } from '../config/turn.ts';
+
 export type VideoCodec = 'AV1' | 'VP9' | 'H264';
 export type VideoCodecMime = 'video/AV1' | 'video/VP9' | 'video/H264';
 export type StreamFps = 30 | 60;
@@ -9,11 +11,10 @@ export interface VideoCodecOption {
   note: string;
 }
 
-export const ZEROTIER_NETWORK = {
-  name: 'Stream Together',
-  id: '633e31d8a212be8f',
-  subnet: '10.147.19.0/24',
-} as const;
+const DEFAULT_STUN_SERVERS: readonly RTCIceServer[] = [
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.l.google.com:19302' },
+];
 
 const CODEC_CATALOG: readonly VideoCodecOption[] = [
   {
@@ -40,12 +41,42 @@ export function supportsScreenCapture(): boolean {
   return typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getDisplayMedia);
 }
 
-export function createZeroTierPeerConnection(): RTCPeerConnection {
+export async function fetchIceServers(
+  workerUrl: string = CLOUDFLARE_TURN_WORKER_URL,
+): Promise<RTCIceServer[]> {
+  const iceServers: RTCIceServer[] = DEFAULT_STUN_SERVERS.map((s) => ({ ...s }));
+  const url = workerUrl.trim();
+  if (!url) return iceServers;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return iceServers;
+
+    const data = (await res.json()) as { iceServers?: unknown };
+    const extra = Array.isArray(data?.iceServers)
+      ? data.iceServers
+      : data?.iceServers && typeof data.iceServers === 'object'
+        ? [data.iceServers]
+        : [];
+    for (const server of extra) {
+      if (server && typeof server === 'object' && 'urls' in server) {
+        iceServers.push(server as RTCIceServer);
+      }
+    }
+  } catch {
+    // Fallback to STUN-only list if Cloudflare TURN Worker fails or times out
+  } finally {
+    clearTimeout(timer);
+  }
+
+  return iceServers;
+}
+
+export function createPeerConnection(iceServers: RTCIceServer[]): RTCPeerConnection {
   return new RTCPeerConnection({
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-    ],
+    iceServers,
     iceCandidatePoolSize: 4,
     bundlePolicy: 'max-bundle',
   });

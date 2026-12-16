@@ -1,5 +1,6 @@
 export type AccelerationMode = 'GPU (Hardware)' | 'CPU (Software)' | 'Unknown';
 export type QualityLimitationReason = 'none' | 'cpu' | 'bandwidth' | 'other';
+export type NetworkRoute = 'Cloudflare TURN' | 'P2P Direct' | '—';
 
 export interface StreamStatsSnapshot {
   acceleration: AccelerationMode;
@@ -10,6 +11,7 @@ export interface StreamStatsSnapshot {
   actualBitrateMbps: number;
   actualResolution: string;
   rttMs: number | null;
+  networkRoute: NetworkRoute;
 }
 
 export interface StatsByteSample {
@@ -41,6 +43,12 @@ interface ExtendedCandidatePairStats extends RTCStats {
   state?: string;
   nominated?: boolean;
   currentRoundTripTime?: number;
+  localCandidateId?: string;
+  remoteCandidateId?: string;
+}
+
+interface ExtendedCandidateStats extends RTCStats {
+  candidateType?: string;
 }
 
 const SOFTWARE_IMPL_PATTERN = /(libaom|libvpx|openh264|dav1d|software)/i;
@@ -74,13 +82,17 @@ export function extractStatsFromReport(
   let videoRtp: ExtendedRtpStats | null = null;
   let remoteInboundRtt: number | null = null;
   let pairRtt: number | null = null;
+  let activePair: ExtendedCandidatePairStats | null = null;
   const codecById = new Map<string, ExtendedCodecStats>();
+  const candidateById = new Map<string, ExtendedCandidateStats>();
 
   for (const raw of report) {
     const stat = raw as ExtendedRtpStats;
     const mediaKind = stat.kind ?? stat.mediaType;
     if (stat.type === 'codec') {
       codecById.set(stat.id, raw as ExtendedCodecStats);
+    } else if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
+      candidateById.set(stat.id, raw as ExtendedCandidateStats);
     } else if (stat.type === targetType && mediaKind === 'video') {
       // Pick the active video stream with bytes flowing if multiple exist
       const bytes = role === 'broadcaster' ? (stat.bytesSent ?? 0) : (stat.bytesReceived ?? 0);
@@ -92,11 +104,28 @@ export function extractStatsFromReport(
       remoteInboundRtt = Math.round(stat.roundTripTime * 1000);
     } else if (stat.type === 'candidate-pair') {
       const pair = raw as ExtendedCandidatePairStats;
-      if (pair.state === 'succeeded' && typeof pair.currentRoundTripTime === 'number') {
-        const rtt = Math.round(pair.currentRoundTripTime * 1000);
-        if (pair.nominated || pairRtt === null) pairRtt = rtt;
+      if (pair.state === 'succeeded') {
+        if (pair.nominated || activePair === null) {
+          activePair = pair;
+        }
+        if (typeof pair.currentRoundTripTime === 'number') {
+          const rtt = Math.round(pair.currentRoundTripTime * 1000);
+          if (pair.nominated || pairRtt === null) pairRtt = rtt;
+        }
       }
     }
+  }
+
+  let networkRoute: NetworkRoute = '—';
+  if (activePair) {
+    const localType = activePair.localCandidateId
+      ? candidateById.get(activePair.localCandidateId)?.candidateType
+      : undefined;
+    const remoteType = activePair.remoteCandidateId
+      ? candidateById.get(activePair.remoteCandidateId)?.candidateType
+      : undefined;
+    networkRoute =
+      localType === 'relay' || remoteType === 'relay' ? 'Cloudflare TURN' : 'P2P Direct';
   }
 
   if (!videoRtp) {
@@ -110,6 +139,7 @@ export function extractStatsFromReport(
         actualBitrateMbps: 0,
         actualResolution: '—',
         rttMs: pairRtt ?? remoteInboundRtt,
+        networkRoute,
       },
       nextSample: prevSample ?? null,
     };
@@ -146,6 +176,7 @@ export function extractStatsFromReport(
       actualBitrateMbps,
       actualResolution: width > 0 && height > 0 ? `${width}x${height}` : '—',
       rttMs: pairRtt ?? remoteInboundRtt,
+      networkRoute,
     },
     nextSample: { bytes, timestamp },
   };

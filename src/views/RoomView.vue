@@ -38,8 +38,11 @@ const showIceBadge = computed(
 const waitingMessage = computed(() => {
   if (streamStore.errorMessage) return streamStore.errorMessage;
   if (streamStore.status === 'connecting' || !activeStream.value) {
+    if (streamStore.iceState === 'failed' || streamStore.iceState === 'disconnected') {
+      return 'Kết nối bị gián đoạn hoặc không thể vượt NAT. Vui lòng kiểm tra kết nối mạng hoặc cấu hình Cloudflare TURN Worker.';
+    }
     if (streamStore.iceState === 'checking') {
-      return 'Đang đục lỗ mạng & bắt tay P2P (ICE: checking)...';
+      return 'Đang đục lỗ mạng & bắt tay kết nối (ICE: checking)...';
     }
     if (streamStore.iceState === 'connected' || streamStore.iceState === 'completed') {
       return `Đã thông luồng mạng (ICE: ${streamStore.iceState}), đang chờ khung hình...`;
@@ -359,6 +362,20 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="streamStore.stats" class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-zinc-300">
+          <span class="text-zinc-500">Tuyến mạng:</span>
+          <span
+            :class="[
+              'text-right font-mono',
+              streamStore.stats.networkRoute === 'Cloudflare TURN'
+                ? 'text-sky-300'
+                : streamStore.stats.networkRoute === 'P2P Direct'
+                  ? 'text-emerald-300'
+                  : 'text-zinc-400',
+            ]"
+          >
+            {{ streamStore.stats.networkRoute }}
+          </span>
+
           <span class="text-zinc-500">Codec thực tế:</span>
           <span class="text-right font-mono text-zinc-100">{{ streamStore.stats.actualCodec }}</span>
 
@@ -392,7 +409,7 @@ onBeforeUnmount(() => {
           {{
             streamStore.isBroadcaster
               ? 'Chờ người xem kết nối để đo phần cứng...'
-              : 'Đang chờ luồng P2P ZeroTier...'
+              : 'Đang chờ luồng truyền tải WebRTC...'
           }}
         </p>
       </div>

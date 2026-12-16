@@ -6,7 +6,6 @@ import {
   getAvailableVideoCodecs,
   sanitizeCustomRoomId,
   supportsScreenCapture,
-  ZEROTIER_NETWORK,
   type StreamFps,
   type VideoCodec,
 } from '../utils/webrtc';
@@ -25,25 +24,12 @@ const captureAudio = ref<boolean>(true);
 const customRoomId = ref<string>('');
 
 const joinInput = ref<string>('');
-const copiedZeroTier = ref<boolean>(false);
 const starting = ref<boolean>(false);
 const uiError = ref<string | null>(null);
 
 const selectedCodecOption = computed(
   () => availableCodecs.find((c) => c.codec === selectedCodec.value) ?? availableCodecs[0],
 );
-
-async function copyZeroTierId(): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(ZEROTIER_NETWORK.id);
-    copiedZeroTier.value = true;
-    setTimeout(() => {
-      copiedZeroTier.value = false;
-    }, 1800);
-  } catch {
-    uiError.value = 'Không thể tự động sao chép Network ID.';
-  }
-}
 
 function handleCustomRoomInput(event: Event): void {
   const input = event.target as HTMLInputElement;
@@ -101,45 +87,11 @@ async function handleJoinRoom(): Promise<void> {
         <div>
           <h1 class="text-2xl font-bold tracking-tight text-zinc-50">Stream Together</h1>
           <p class="text-sm text-zinc-400">
-            Chia sẻ màn hình &amp; âm thanh hệ thống P2P trực tiếp qua mạng ảo ZeroTier LAN
+            Chia sẻ màn hình &amp; âm thanh hệ thống qua WebRTC (P2P / Cloudflare TURN)
           </p>
         </div>
       </div>
     </header>
-
-    <section class="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 sm:p-5">
-      <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div class="space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="inline-block h-2 w-2 rounded-full bg-emerald-400"></span>
-            <span class="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              ZeroTier Virtual LAN
-            </span>
-          </div>
-          <p class="text-sm text-zinc-200">
-            Mạng <strong class="font-semibold text-white">{{ ZEROTIER_NETWORK.name }}</strong>
-            <span class="mx-1.5 text-zinc-600">•</span>
-            Subnet <code class="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-300">{{ ZEROTIER_NETWORK.subnet }}</code>
-          </p>
-          <p class="text-xs text-zinc-400">
-            Cài đặt và kết nối ZeroTier One trên cả người phát &amp; người xem trước khi vào phòng.
-          </p>
-        </div>
-
-        <div class="flex items-center gap-2 self-start sm:self-center">
-          <code class="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm text-indigo-300">
-            {{ ZEROTIER_NETWORK.id }}
-          </code>
-          <button
-            type="button"
-            class="cursor-pointer rounded-lg bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 active:scale-[0.98]"
-            @click="copyZeroTierId"
-          >
-            {{ copiedZeroTier ? 'Đã chép' : 'Sao chép ID' }}
-          </button>
-        </div>
-      </div>
-    </section>
 
     <div
       v-if="uiError"
@@ -158,7 +110,7 @@ async function handleJoinRoom(): Promise<void> {
           <div>
             <h2 class="text-lg font-semibold text-zinc-50">Tạo phòng phát màn hình</h2>
             <p class="mt-0.5 text-xs text-zinc-400">
-              Truyền trực tiếp tới từng người xem (P2P Mesh), không qua máy chủ trung gian.
+              Ưu tiên truyền P2P trực tiếp tới người xem, tự động qua Cloudflare TURN khi bị chặn NAT.
             </p>
           </div>
 

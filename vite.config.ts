@@ -14,7 +14,7 @@ export default defineConfig({
       manifest: {
         name: 'Stream Together',
         short_name: 'StreamTogether',
-        description: 'Zero-cost P2P 2K/4K 60fps screen sharing over ZeroTier LAN',
+        description: 'P2P 2K/4K 60fps screen sharing via WebRTC & Cloudflare TURN',
         theme_color: '#09090b',
         background_color: '#09090b',
         display: 'standalone',

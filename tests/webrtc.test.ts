@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   calculateBalancedBitrateMbps,
   calculateOptimalBitrateMbps,
+  fetchIceServers,
   filterCodecCapabilities,
   isValidCustomRoomId,
   sanitizeCustomRoomId,
@@ -109,7 +110,55 @@ test('classifyAcceleration and extractStatsFromReport compute hardware mode, act
   assert.equal(snapshot.actualBitrateMbps, 10);
   assert.equal(snapshot.actualResolution, '2560x1440');
   assert.equal(snapshot.rttMs, 8);
+  assert.equal(snapshot.networkRoute, 'P2P Direct');
   assert.deepEqual(nextSample, { bytes: 3_500_000, timestamp: 3000 });
+});
+
+test('extractStatsFromReport classifies relay candidate-pair as Cloudflare TURN and missing pair as —', () => {
+  const turnReport = [
+    { id: 'loc-1', type: 'local-candidate', timestamp: 1000, candidateType: 'host' },
+    { id: 'rem-1', type: 'remote-candidate', timestamp: 1000, candidateType: 'relay' },
+    {
+      id: 'pair-turn',
+      type: 'candidate-pair',
+      timestamp: 1000,
+      state: 'succeeded',
+      nominated: true,
+      localCandidateId: 'loc-1',
+      remoteCandidateId: 'rem-1',
+    },
+  ];
+  assert.equal(extractStatsFromReport(turnReport, 'viewer').snapshot.networkRoute, 'Cloudflare TURN');
+  assert.equal(extractStatsFromReport([], 'viewer').snapshot.networkRoute, '—');
+});
+
+test('fetchIceServers returns STUN defaults and merges Worker iceServers with fallback on error', async () => {
+  const defaults = await fetchIceServers('');
+  assert.deepEqual(defaults, [
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:stun.l.google.com:19302' },
+  ]);
+
+  const origFetch = globalThis.fetch;
+  try {
+    const turnServer = { urls: 'turn:turn.cloudflare.com:3478', username: 'u', credential: 'p' };
+    globalThis.fetch = (async (_input, init) => {
+      assert.ok(init?.signal instanceof AbortSignal);
+      return new Response(JSON.stringify({ iceServers: [turnServer] }), { status: 200 });
+    }) as typeof fetch;
+
+    const merged = await fetchIceServers('https://turn-worker.example.workers.dev');
+    assert.equal(merged.length, 3);
+    assert.deepEqual(merged[2], turnServer);
+
+    globalThis.fetch = (async () => {
+      throw new Error('network error');
+    }) as typeof fetch;
+    const fallback = await fetchIceServers('https://turn-worker.example.workers.dev');
+    assert.deepEqual(fallback, defaults);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 test('sanitizeCustomRoomId and isValidCustomRoomId normalize Vietnamese text and enforce 4-20 chars', () => {

@@ -18,7 +18,8 @@ import {
   applySenderQuality,
   calculateBalancedBitrateMbps,
   calculateOptimalBitrateMbps,
-  createZeroTierPeerConnection,
+  createPeerConnection,
+  fetchIceServers,
   isValidCustomRoomId,
   lockSelectedVideoCodec,
   unlockSdpVideoBitrate,
@@ -338,6 +339,12 @@ export const useStreamStore = defineStore('stream', () => {
       codecMime,
     );
 
+    const iceServers = await fetchIceServers();
+    if (videoTrack?.readyState === 'ended') {
+      for (const track of stream.getTracks()) track.stop();
+      throw new Error('Bạn đã dừng chia sẻ màn hình.');
+    }
+
     const newRoomId = rawCustomId || randomId(6);
     const roomRef = dbRef(db, `rooms/${newRoomId}`);
     if (rawCustomId && (await get(child(roomRef, 'meta'))).exists()) {
@@ -408,7 +415,7 @@ export const useStreamStore = defineStore('stream', () => {
       const viewerId = viewerSnap.key;
       if (!viewerId || viewerPeers.has(viewerId) || role.value !== 'broadcaster') return;
 
-      const pc = createZeroTierPeerConnection();
+      const pc = createPeerConnection(iceServers);
       viewerPeers.set(viewerId, pc);
       viewerCount.value = viewerPeers.size;
       pc.oniceconnectionstatechange = syncBroadcasterIceState;
@@ -552,6 +559,11 @@ export const useStreamStore = defineStore('stream', () => {
     const roomMeta = metaSnap.val() as RoomMeta;
     meta.value = roomMeta;
 
+    const iceServers = await fetchIceServers();
+    if (role.value !== 'viewer' || roomId.value !== cleanId) {
+      return;
+    }
+
     const viewerId = randomId(8);
     const viewersRef = child(roomRef, 'viewers');
     const myViewerRef = child(viewersRef, viewerId);
@@ -560,7 +572,7 @@ export const useStreamStore = defineStore('stream', () => {
     await onDisconnect(myViewerRef).remove();
     await set(myViewerRef, { joinedAt: Date.now() });
 
-    const pc = createZeroTierPeerConnection();
+    const pc = createPeerConnection(iceServers);
     viewerPc = pc;
     iceState.value = pc.iceConnectionState;
 
@@ -593,9 +605,10 @@ export const useStreamStore = defineStore('stream', () => {
       } else if (pc.connectionState === 'failed') {
         status.value = 'error';
         errorMessage.value =
-          'Kết nối P2P thất bại. Hãy chắc chắn cả hai máy đã tham gia mạng ZeroTier 633e31d8a212be8f hoặc kiểm tra tường lửa/NAT.';
+          'Kết nối thất bại. Vui lòng kiểm tra kết nối mạng hoặc cấu hình Cloudflare TURN Worker.';
       } else if (pc.connectionState === 'disconnected') {
-        errorMessage.value = 'Tín hiệu P2P tạm gián đoạn...';
+        errorMessage.value =
+          'Tín hiệu kết nối tạm gián đoạn. Kiểm tra kết nối mạng hoặc cấu hình Cloudflare TURN Worker...';
       }
     };
 
