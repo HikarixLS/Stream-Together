@@ -195,7 +195,7 @@ async function handleJoinRoom(): Promise<void> {
           </div>
 
           <p class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-xs leading-relaxed text-zinc-400">
-            Độ phân giải gốc và Bitrate tối ưu (6–50 Mbps) tự động điều chỉnh theo màn hình &amp; số người xem.
+            Độ phân giải gốc và Bitrate tối ưu (6–100 Mbps) tự động điều chỉnh theo màn hình &amp; số người xem.
           </p>
         </div>
 

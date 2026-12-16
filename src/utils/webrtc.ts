@@ -250,22 +250,22 @@ export function calculateOptimalBitrateMbps(
   codec: VideoCodecMime,
 ): number {
   const totalPixels = width * height;
-  let bitrate = 30;
+  let bitrate = 80;
   if (totalPixels <= 1920 * 1080) {
-    bitrate = 12;
+    bitrate = 35;
   } else if (totalPixels <= 2560 * 1440) {
-    bitrate = 20;
+    bitrate = 50;
   }
 
   if (codec === 'video/H264') bitrate *= 1.3;
   if (fps === 30) bitrate *= 0.65;
 
-  return Math.min(50, Math.max(6, Math.round(bitrate)));
+  return Math.min(100, Math.max(6, Math.round(bitrate)));
 }
 
 export function calculateBalancedBitrateMbps(baseMbps: number, peerCount: number): number {
   if (peerCount <= 1) return baseMbps;
-  return Math.max(6, Math.min(baseMbps, Math.floor(45 / peerCount)));
+  return Math.max(6, Math.min(baseMbps, Math.floor(100 / peerCount)));
 }
 
 export async function gatherCompleteSdp(
