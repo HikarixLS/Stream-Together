@@ -1,17 +1,29 @@
-export type AccelerationMode = 'GPU (Hardware)' | 'CPU (Software)' | 'Unknown';
+export type AccelerationMode = 'GPU' | 'CPU' | 'Unknown';
 export type QualityLimitationReason = 'none' | 'cpu' | 'bandwidth' | 'other';
 export type NetworkRoute = 'Cloudflare TURN' | 'P2P Direct' | '—';
+
+export interface WebCodecsStatsExtras {
+  encodeQueueSize?: number;
+  lossEvents?: number;
+  kfRequests?: number;
+  epoch?: number;
+  decodedFps?: number;
+  droppedFrames?: number;
+}
 
 export interface StreamStatsSnapshot {
   acceleration: AccelerationMode;
   implementation: string;
   qualityLimitationReason: QualityLimitationReason;
+  qualityLimitationResolutionChanges: number;
   actualCodec: string;
   actualFps: number;
   actualBitrateMbps: number;
   actualResolution: string;
   rttMs: number | null;
   networkRoute: NetworkRoute;
+  isWebCodecs?: boolean;
+  webCodecs?: WebCodecsStatsExtras;
 }
 
 export interface StatsByteSample {
@@ -22,16 +34,22 @@ export interface StatsByteSample {
 interface ExtendedRtpStats extends RTCStats {
   kind?: string;
   mediaType?: string;
+  isRemote?: boolean;
   codecId?: string;
   bytesSent?: number;
   bytesReceived?: number;
+  framesEncoded?: number;
+  framesDecoded?: number;
   framesPerSecond?: number;
   frameWidth?: number;
   frameHeight?: number;
   encoderImplementation?: string;
   decoderImplementation?: string;
+  powerEfficientEncoder?: boolean;
+  powerEfficientDecoder?: boolean;
   powerEfficient?: boolean;
   qualityLimitationReason?: string;
+  qualityLimitationResolutionChanges?: number;
   roundTripTime?: number;
 }
 
@@ -51,20 +69,41 @@ interface ExtendedCandidateStats extends RTCStats {
   candidateType?: string;
 }
 
-const SOFTWARE_IMPL_PATTERN = /(libaom|libvpx|openh264|dav1d|software)/i;
-const HARDWARE_IMPL_PATTERN =
-  /(mediafoundation|videotoolbox|mediacodec|externalencoder|externaldecoder|vaapi|nvenc|amf|qsv)/i;
+const CPU_KEYWORDS = ['libaom', 'libvpx', 'openh264', 'ffmpeg', 'dav1d', 'vpx', 'software'];
+const GPU_KEYWORDS = [
+  'mediafoundation',
+  'd3d11',
+  'dxva',
+  'external',
+  'nvenc',
+  'nvdec',
+  'cuvid',
+  'qsv',
+  'quicksync',
+  'amf',
+  'vaapi',
+  'videotoolbox',
+  'mediacodec',
+  'hw',
+  'hardware',
+  'mojo',
+];
 
-export function classifyAcceleration(
-  implementation: string | undefined,
-  powerEfficient: boolean | undefined,
+export function classifyHwAccel(
+  impl?: string,
+  powerEfficient?: boolean,
 ): AccelerationMode {
-  const impl = implementation?.trim() ?? '';
-  if (impl && SOFTWARE_IMPL_PATTERN.test(impl)) return 'CPU (Software)';
-  if (powerEfficient === true || (impl && HARDWARE_IMPL_PATTERN.test(impl))) {
-    return 'GPU (Hardware)';
+  const lower = impl?.trim().toLowerCase() ?? '';
+  if (lower) {
+    if (CPU_KEYWORDS.some((kw) => lower.includes(kw)) || /\bsw\b/.test(lower)) {
+      return 'CPU';
+    }
+    if (GPU_KEYWORDS.some((kw) => lower.includes(kw))) {
+      return 'GPU';
+    }
   }
-  if (powerEfficient === false) return 'CPU (Software)';
+  if (powerEfficient === true) return 'GPU';
+  if (powerEfficient === false) return 'CPU';
   return 'Unknown';
 }
 
@@ -93,14 +132,32 @@ export function extractStatsFromReport(
       codecById.set(stat.id, raw as ExtendedCodecStats);
     } else if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
       candidateById.set(stat.id, raw as ExtendedCandidateStats);
-    } else if (stat.type === targetType && mediaKind === 'video') {
-      // Pick the active video stream with bytes flowing if multiple exist
+    } else if (stat.type === targetType && mediaKind === 'video' && stat.isRemote !== true) {
+      const frames =
+        role === 'broadcaster' ? (stat.framesEncoded ?? 0) : (stat.framesDecoded ?? 0);
       const bytes = role === 'broadcaster' ? (stat.bytesSent ?? 0) : (stat.bytesReceived ?? 0);
-      const prevBest = role === 'broadcaster' ? (videoRtp?.bytesSent ?? -1) : (videoRtp?.bytesReceived ?? -1);
-      if (!videoRtp || bytes > prevBest) {
+      const prevFrames =
+        role === 'broadcaster'
+          ? (videoRtp?.framesEncoded ?? 0)
+          : (videoRtp?.framesDecoded ?? 0);
+      const prevBytes =
+        role === 'broadcaster' ? (videoRtp?.bytesSent ?? -1) : (videoRtp?.bytesReceived ?? -1);
+
+      const hasFrames = frames > 0;
+      const prevHasFrames = prevFrames > 0;
+
+      if (
+        !videoRtp ||
+        (hasFrames && !prevHasFrames) ||
+        (hasFrames === prevHasFrames && bytes > prevBytes)
+      ) {
         videoRtp = stat;
       }
-    } else if (stat.type === 'remote-inbound-rtp' && mediaKind === 'video' && typeof stat.roundTripTime === 'number') {
+    } else if (
+      stat.type === 'remote-inbound-rtp' &&
+      mediaKind === 'video' &&
+      typeof stat.roundTripTime === 'number'
+    ) {
       remoteInboundRtt = Math.round(stat.roundTripTime * 1000);
     } else if (stat.type === 'candidate-pair') {
       const pair = raw as ExtendedCandidatePairStats;
@@ -134,6 +191,7 @@ export function extractStatsFromReport(
         acceleration: 'Unknown',
         implementation: '',
         qualityLimitationReason: 'none',
+        qualityLimitationResolutionChanges: 0,
         actualCodec: 'N/A',
         actualFps: 0,
         actualBitrateMbps: 0,
@@ -146,11 +204,16 @@ export function extractStatsFromReport(
   }
 
   const codecMime = videoRtp.codecId ? codecById.get(videoRtp.codecId)?.mimeType?.trim() ?? '' : '';
-  const actualCodec = codecMime ? codecMime.replace(/^video\//i, '').toUpperCase() : 'N/A';
+  const rawCodec = codecMime ? codecMime.replace(/^video\//i, '').toUpperCase() : 'N/A';
+  const actualCodec = rawCodec === 'H265' ? 'HEVC (H.265)' : rawCodec;
 
   const implementation =
     (role === 'broadcaster' ? videoRtp.encoderImplementation : videoRtp.decoderImplementation) ?? '';
-  const acceleration = classifyAcceleration(implementation, videoRtp.powerEfficient);
+  const powerEfficient =
+    role === 'broadcaster'
+      ? (videoRtp.powerEfficientEncoder ?? videoRtp.powerEfficient)
+      : (videoRtp.powerEfficientDecoder ?? videoRtp.powerEfficient);
+  const acceleration = classifyHwAccel(implementation, powerEfficient);
 
   const bytes = role === 'broadcaster' ? (videoRtp.bytesSent ?? 0) : (videoRtp.bytesReceived ?? 0);
   const timestamp = videoRtp.timestamp;
@@ -171,6 +234,8 @@ export function extractStatsFromReport(
       implementation,
       qualityLimitationReason:
         role === 'broadcaster' ? normalizeLimitation(videoRtp.qualityLimitationReason) : 'none',
+      qualityLimitationResolutionChanges:
+        role === 'broadcaster' ? (videoRtp.qualityLimitationResolutionChanges ?? 0) : 0,
       actualCodec,
       actualFps: Math.round(videoRtp.framesPerSecond ?? 0),
       actualBitrateMbps,

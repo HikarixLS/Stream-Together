@@ -2,52 +2,62 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   calculateBalancedBitrateMbps,
-  calculateOptimalBitrateMbps,
   fetchIceServers,
-  filterCodecCapabilities,
+  getVideoBitrateSdpParams,
+  injectVideoBitrateSdp,
   isValidCustomRoomId,
   sanitizeCustomRoomId,
-  unlockSdpVideoBitrate,
+  sortCodecPreferences,
 } from '../src/utils/webrtc.ts';
-import { classifyAcceleration, extractStatsFromReport } from '../src/utils/stats.ts';
+import { classifyHwAccel, extractStatsFromReport } from '../src/utils/stats.ts';
+import {
+  chunkEncodedFrame,
+  isNewerFrame,
+  MAX_PAYLOAD_BYTES,
+  parsePacket,
+} from '../src/utils/webcodecs/protocol.ts';
 
-test('filterCodecCapabilities keeps only selected codec plus video/rtx', () => {
+test('sortCodecPreferences prioritizes h265 profile-id=1, other h265, h264 fallback, and keeps all codecs', () => {
   const caps = [
     { mimeType: 'video/VP8' },
     { mimeType: 'video/VP9' },
-    { mimeType: 'video/H264' },
+    { mimeType: 'video/H264', sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1' },
+    { mimeType: 'video/H265', sdpFmtpLine: 'profile-id=2' },
+    { mimeType: 'video/H265', sdpFmtpLine: 'profile-id=1;tier-flag=0' },
     { mimeType: 'video/AV1' },
     { mimeType: 'video/rtx' },
   ];
-  const filtered = filterCodecCapabilities(caps, 'VP9');
-  assert.deepEqual(
-    filtered.map((c) => c.mimeType),
-    ['video/VP9', 'video/rtx'],
-  );
-  assert.deepEqual(filterCodecCapabilities([{ mimeType: 'video/H264' }], 'AV1'), []);
+  const sorted = sortCodecPreferences(caps, 'h265');
+  assert.equal(sorted.length, caps.length);
+  assert.equal(sorted[0].sdpFmtpLine, 'profile-id=1;tier-flag=0');
+  assert.equal(sorted[1].sdpFmtpLine, 'profile-id=2');
+  assert.equal(sorted[2].mimeType, 'video/H264');
 });
 
-test('calculateOptimalBitrateMbps and calculateBalancedBitrateMbps scale by pixels, fps, codec, and peers', () => {
-  assert.equal(calculateOptimalBitrateMbps(1920, 1080, 60, 'video/VP9'), 12);
-  assert.equal(calculateOptimalBitrateMbps(2560, 1440, 60, 'video/AV1'), 20);
-  assert.equal(calculateOptimalBitrateMbps(3840, 2160, 60, 'video/VP9'), 30);
-  assert.equal(calculateOptimalBitrateMbps(2560, 1440, 60, 'video/H264'), 26);
-  assert.equal(calculateOptimalBitrateMbps(1920, 1080, 30, 'video/VP9'), 8);
-  assert.equal(calculateOptimalBitrateMbps(800, 600, 30, 'video/AV1'), 8);
+test('getVideoBitrateSdpParams and calculateBalancedBitrateMbps scale properly', () => {
+  assert.deepEqual(getVideoBitrateSdpParams(120, 100), {
+    minKbps: 2500,
+    startKbps: 10000,
+    maxKbps: 100000,
+  });
+  assert.deepEqual(getVideoBitrateSdpParams(60, 50), {
+    minKbps: 1500,
+    startKbps: 6000,
+    maxKbps: 50000,
+  });
 
-  assert.equal(calculateBalancedBitrateMbps(30, 1), 30);
-  assert.equal(calculateBalancedBitrateMbps(30, 2), 22);
-  assert.equal(calculateBalancedBitrateMbps(30, 4), 11);
-  assert.equal(calculateBalancedBitrateMbps(30, 10), 6);
-  assert.equal(calculateBalancedBitrateMbps(12, 2), 12);
+  assert.equal(calculateBalancedBitrateMbps(100, 1), 100);
+  assert.equal(calculateBalancedBitrateMbps(100, 2), 50);
+  assert.equal(calculateBalancedBitrateMbps(30, 2), 30);
 });
 
-test('unlockSdpVideoBitrate updates only m=video codec fmtp and skips rtx and audio opus', () => {
+test('injectVideoBitrateSdp updates only m=video codec fmtp, raises b=AS, and skips rtx/audio', () => {
   const sampleSdp = [
     'v=0',
     'm=video 9 UDP/TLS/RTP/SAVPF 96 97 98',
-    'a=rtpmap:96 VP9/90000',
-    'a=fmtp:96 profile-id=0',
+    'b=AS:2000',
+    'a=rtpmap:96 H265/90000',
+    'a=fmtp:96 profile-id=1;x-google-max-bitrate=1000',
     'a=rtpmap:97 rtx/90000',
     'a=fmtp:97 apt=96',
     'a=rtpmap:98 AV1/90000',
@@ -56,38 +66,72 @@ test('unlockSdpVideoBitrate updates only m=video codec fmtp and skips rtx and au
     'a=fmtp:111 minptime=10;useinbandfec=1',
   ].join('\r\n');
 
-  const out = unlockSdpVideoBitrate(sampleSdp, 50);
-  assert.match(out, /a=fmtp:96 profile-id=0;x-google-max-bitrate=50000;x-google-start-bitrate=15000\r\n/);
+  const out = injectVideoBitrateSdp(sampleSdp, {
+    minKbps: 2500,
+    startKbps: 10000,
+    maxKbps: 100000,
+  });
+  assert.match(out, /b=AS:100000\r\n/);
+  assert.match(
+    out,
+    /a=fmtp:96 profile-id=1;x-google-min-bitrate=2500;x-google-start-bitrate=10000;x-google-max-bitrate=100000\r\n/,
+  );
   assert.match(out, /a=fmtp:97 apt=96\r\n/);
-  assert.match(out, /a=rtpmap:98 AV1\/90000\r\na=fmtp:98 x-google-max-bitrate=50000;x-google-start-bitrate=15000\r\n/);
+  assert.match(
+    out,
+    /a=rtpmap:98 AV1\/90000\r\na=fmtp:98 x-google-min-bitrate=2500;x-google-start-bitrate=10000;x-google-max-bitrate=100000\r\n/,
+  );
   assert.match(out, /a=fmtp:111 minptime=10;useinbandfec=1$/);
 });
 
-test('classifyAcceleration and extractStatsFromReport compute hardware mode, actualCodec, bitrate, fps, and rtt', () => {
-  assert.equal(classifyAcceleration('MediaFoundationVideoEncodeAccelerator', true), 'GPU (Hardware)');
-  assert.equal(classifyAcceleration('libvpx', false), 'CPU (Software)');
-  assert.equal(classifyAcceleration('SimulcastEncoderAdapter (libaom)', true), 'CPU (Software)');
+test('classifyHwAccel and extractStatsFromReport classify GPU/CPU, filter isRemote, and pick active stream', () => {
+  assert.equal(classifyHwAccel('MediaFoundationVideoEncodeAccelerator', false), 'GPU');
+  assert.equal(classifyHwAccel('D3D11VideoDecoder', undefined), 'GPU');
+  assert.equal(classifyHwAccel('libvpx', true), 'CPU');
+  assert.equal(classifyHwAccel('SimulcastEncoderAdapter (libaom)', true), 'CPU');
+  assert.equal(classifyHwAccel('', true), 'GPU');
+  assert.equal(classifyHwAccel('', false), 'CPU');
+  assert.equal(classifyHwAccel('', undefined), 'Unknown');
 
   const fakeReport = [
     {
-      id: 'codec-vp9',
+      id: 'codec-h265',
       type: 'codec',
       timestamp: 3000,
-      mimeType: 'video/VP9',
+      mimeType: 'video/H265',
     },
     {
-      id: 'out-1',
+      id: 'out-remote',
       type: 'outbound-rtp',
       timestamp: 3000,
       kind: 'video',
-      codecId: 'codec-vp9',
+      isRemote: true,
+      bytesSent: 9_999_999,
+      framesEncoded: 500,
+    },
+    {
+      id: 'out-idle',
+      type: 'outbound-rtp',
+      timestamp: 3000,
+      kind: 'video',
+      bytesSent: 0,
+      framesEncoded: 0,
+    },
+    {
+      id: 'out-active',
+      type: 'outbound-rtp',
+      timestamp: 3000,
+      kind: 'video',
+      codecId: 'codec-h265',
       bytesSent: 3_500_000,
-      framesPerSecond: 60,
-      frameWidth: 2560,
-      frameHeight: 1440,
-      encoderImplementation: 'VideoToolbox',
-      powerEfficient: true,
+      framesEncoded: 120,
+      framesPerSecond: 120,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      encoderImplementation: 'MediaFoundationVideoEncodeAccelerator',
+      powerEfficientEncoder: true,
       qualityLimitationReason: 'none',
+      qualityLimitationResolutionChanges: 0,
     },
     {
       id: 'pair-1',
@@ -104,11 +148,11 @@ test('classifyAcceleration and extractStatsFromReport compute hardware mode, act
     timestamp: 1000,
   });
 
-  assert.equal(snapshot.acceleration, 'GPU (Hardware)');
-  assert.equal(snapshot.actualCodec, 'VP9');
-  assert.equal(snapshot.actualFps, 60);
+  assert.equal(snapshot.acceleration, 'GPU');
+  assert.equal(snapshot.actualCodec, 'HEVC (H.265)');
+  assert.equal(snapshot.actualFps, 120);
   assert.equal(snapshot.actualBitrateMbps, 10);
-  assert.equal(snapshot.actualResolution, '2560x1440');
+  assert.equal(snapshot.actualResolution, '1920x1080');
   assert.equal(snapshot.rttMs, 8);
   assert.equal(snapshot.networkRoute, 'P2P Direct');
   assert.deepEqual(nextSample, { bytes: 3_500_000, timestamp: 3000 });
@@ -130,6 +174,27 @@ test('extractStatsFromReport classifies relay candidate-pair as Cloudflare TURN 
   ];
   assert.equal(extractStatsFromReport(turnReport, 'viewer').snapshot.networkRoute, 'Cloudflare TURN');
   assert.equal(extractStatsFromReport([], 'viewer').snapshot.networkRoute, '—');
+});
+
+test('webcodecs protocol chunks, parses, and handles uint32 wrap-around', () => {
+  const payload = new Uint8Array(MAX_PAYLOAD_BYTES + 123);
+  payload.fill(42);
+  const packets = chunkEncodedFrame(payload, 0xffffffff, 123456, true, 7);
+  assert.equal(packets.length, 2);
+
+  const p0 = parsePacket(packets[0]);
+  const p1 = parsePacket(packets[1]);
+  assert.ok(p0 && p1);
+  assert.equal(p0.frameId, 0xffffffff);
+  assert.equal(p0.chunkIdx, 0);
+  assert.equal(p0.totalChunks, 2);
+  assert.equal(p0.isKeyFrame, true);
+  assert.equal(p0.epoch, 7);
+  assert.equal(p0.payload.byteLength, MAX_PAYLOAD_BYTES);
+  assert.equal(p1.payload.byteLength, 123);
+
+  assert.equal(isNewerFrame(0, 0xffffffff), true);
+  assert.equal(isNewerFrame(0xffffffff, 0), false);
 });
 
 test('fetchIceServers returns STUN defaults and merges Worker iceServers with fallback on error', async () => {

@@ -8,6 +8,8 @@ const router = useRouter();
 const streamStore = useStreamStore();
 
 const videoRef = ref<HTMLVideoElement | null>(null);
+const canvasRef = ref<HTMLCanvasElement | null>(null);
+const audioRef = ref<HTMLAudioElement | null>(null);
 const playerContainerRef = ref<HTMLElement | null>(null);
 
 const showStats = ref<boolean>(true);
@@ -17,9 +19,27 @@ const volume = ref<number>(1);
 const copiedInvite = ref<boolean>(false);
 
 const routeRoomId = computed(() => String(route.params.id ?? '').trim().toLowerCase());
+const showWebCodecsCanvas = computed(
+  () => streamStore.isViewer && streamStore.activeMode === 'webcodecs-av1',
+);
 const activeStream = computed(() =>
   streamStore.isBroadcaster ? streamStore.localStream : streamStore.remoteStream,
 );
+const hasMediaSignal = computed(() => {
+  if (showWebCodecsCanvas.value) {
+    return streamStore.status === 'live';
+  }
+  return Boolean(activeStream.value);
+});
+
+const codecBadgeLabel = computed(() => {
+  const c = streamStore.meta?.codec;
+  if (!c) return 'Auto';
+  if (c === 'h265') return 'HEVC (H.265)';
+  if (c === 'h264') return 'H.264';
+  if (c === 'auto') return 'Auto';
+  return c.toUpperCase();
+});
 
 const shareUrl = computed(() => {
   const basePath = `${window.location.origin}${window.location.pathname}`;
@@ -28,7 +48,7 @@ const shareUrl = computed(() => {
 
 const showIceBadge = computed(
   () =>
-    !activeStream.value ||
+    !hasMediaSignal.value ||
     streamStore.status !== 'live' ||
     (streamStore.isViewer &&
       streamStore.iceState !== 'connected' &&
@@ -37,9 +57,9 @@ const showIceBadge = computed(
 
 const waitingMessage = computed(() => {
   if (streamStore.errorMessage) return streamStore.errorMessage;
-  if (streamStore.status === 'connecting' || !activeStream.value) {
+  if (streamStore.status === 'connecting' || !hasMediaSignal.value) {
     if (streamStore.iceState === 'failed' || streamStore.iceState === 'disconnected') {
-      return 'Kết nối bị gián đoạn hoặc không thể vượt NAT. Vui lòng kiểm tra kết nối mạng hoặc cấu hình Cloudflare TURN Worker.';
+      return 'Kết nối bị gián đoạn hoặc không thể vượt NAT. Hệ thống đang tự kết nối lại qua Cloudflare TURN...';
     }
     if (streamStore.iceState === 'checking') {
       return 'Đang đục lỗ mạng & bắt tay kết nối (ICE: checking)...';
@@ -47,18 +67,20 @@ const waitingMessage = computed(() => {
     if (streamStore.iceState === 'connected' || streamStore.iceState === 'completed') {
       return `Đã thông luồng mạng (ICE: ${streamStore.iceState}), đang chờ khung hình...`;
     }
-    return `Đang bắt tay tín hiệu WebRTC (ICE: ${streamStore.iceState})...`;
+    return 'Đang chờ phòng sẵn sàng hoặc tín hiệu WebRTC...';
   }
   return 'Chưa có tín hiệu hình ảnh.';
 });
 
-async function attachStreamToVideo(stream: MediaStream | null): Promise<void> {
-  const el = videoRef.value;
+async function attachMediaElement(
+  el: HTMLMediaElement | null,
+  stream: MediaStream | null,
+): Promise<void> {
   if (!el) return;
 
   if (!stream) {
     el.srcObject = null;
-    needsAudioUnlock.value = false;
+    if (el === videoRef.value) needsAudioUnlock.value = false;
     return;
   }
 
@@ -95,13 +117,13 @@ async function attachStreamToVideo(stream: MediaStream | null): Promise<void> {
     try {
       await el.play();
     } catch {
-      // Full autoplay blocked; overlay button remains visible for user tap
+      // Full autoplay blocked; overlay button remains visible
     }
   }
 }
 
 async function handleUnlockAudioAndPlay(): Promise<void> {
-  const el = videoRef.value;
+  const el = showWebCodecsCanvas.value ? audioRef.value : videoRef.value;
   if (!el) return;
   isMuted.value = false;
   el.muted = false;
@@ -110,17 +132,18 @@ async function handleUnlockAudioAndPlay(): Promise<void> {
     await el.play();
     needsAudioUnlock.value = false;
   } catch {
-    // Keep overlay if user gesture still required
+    // Keep button if user gesture still required
   }
 }
 
 function toggleMute(): void {
   if (streamStore.isBroadcaster) return;
   isMuted.value = !isMuted.value;
-  if (videoRef.value) {
-    videoRef.value.muted = isMuted.value;
+  const el = showWebCodecsCanvas.value ? audioRef.value : videoRef.value;
+  if (el) {
+    el.muted = isMuted.value;
     if (!isMuted.value) {
-      void videoRef.value.play().catch(() => {});
+      void el.play().catch(() => {});
     }
   }
   if (!isMuted.value) {
@@ -129,11 +152,13 @@ function toggleMute(): void {
 }
 
 function handleVolumeChange(): void {
-  if (!videoRef.value || streamStore.isBroadcaster) return;
-  videoRef.value.volume = volume.value;
+  if (streamStore.isBroadcaster) return;
+  const el = showWebCodecsCanvas.value ? audioRef.value : videoRef.value;
+  if (!el) return;
+  el.volume = volume.value;
   if (volume.value > 0 && isMuted.value) {
     isMuted.value = false;
-    videoRef.value.muted = false;
+    el.muted = false;
   }
 }
 
@@ -176,9 +201,19 @@ async function handleExit(): Promise<void> {
 }
 
 watch(
-  [activeStream, videoRef],
+  [activeStream, videoRef, () => streamStore.activeMode],
   ([stream]) => {
-    void attachStreamToVideo(stream);
+    if (showWebCodecsCanvas.value) return;
+    void attachMediaElement(videoRef.value, stream);
+  },
+  { immediate: true, flush: 'post' },
+);
+
+watch(
+  [() => streamStore.remoteAudioStream, audioRef, () => streamStore.activeMode],
+  ([audioStream]) => {
+    if (!showWebCodecsCanvas.value) return;
+    void attachMediaElement(audioRef.value, audioStream);
   },
   { immediate: true, flush: 'post' },
 );
@@ -199,8 +234,12 @@ watch(
 );
 
 onMounted(() => {
-  if (activeStream.value) {
-    void attachStreamToVideo(activeStream.value);
+  streamStore.setMediaGetters(
+    () => videoRef.value,
+    () => canvasRef.value,
+  );
+  if (activeStream.value && !showWebCodecsCanvas.value) {
+    void attachMediaElement(videoRef.value, activeStream.value);
   }
 });
 
@@ -262,7 +301,7 @@ onBeforeUnmount(() => {
             }}
           </span>
           <span class="rounded bg-zinc-800 px-2 py-0.5">{{ streamStore.meta.fps }} FPS</span>
-          <span class="rounded bg-zinc-800 px-2 py-0.5">{{ streamStore.meta.codec }}</span>
+          <span class="rounded bg-zinc-800 px-2 py-0.5">{{ codecBadgeLabel }}</span>
           <span class="rounded bg-zinc-800 px-2 py-0.5">Max {{ streamStore.meta.maxBitrateMbps }} Mbps</span>
         </div>
 
@@ -332,7 +371,12 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="relative flex flex-1 items-center justify-center overflow-hidden bg-black">
+      <template v-if="showWebCodecsCanvas">
+        <canvas ref="canvasRef" class="h-full w-full object-contain"></canvas>
+        <audio ref="audioRef" autoplay :muted="isMuted" class="hidden"></audio>
+      </template>
       <video
+        v-else
         ref="videoRef"
         autoplay
         playsinline
@@ -342,23 +386,32 @@ onBeforeUnmount(() => {
 
       <div
         v-if="showStats"
-        class="pointer-events-none absolute top-3 left-3 z-20 w-72 rounded-xl border border-zinc-800/90 bg-zinc-950/85 p-3 text-xs shadow-xl backdrop-blur"
+        class="pointer-events-auto absolute top-3 left-3 z-20 w-76 rounded-xl border border-zinc-800/90 bg-zinc-950/85 p-3 text-xs shadow-xl backdrop-blur"
       >
         <div class="mb-2 flex items-center justify-between border-b border-zinc-800 pb-1.5">
           <span class="font-semibold text-zinc-200">Giám sát phần cứng (2s)</span>
-          <span
-            v-if="streamStore.stats"
-            :class="[
-              'rounded px-1.5 py-0.5 text-[11px] font-semibold',
-              streamStore.stats.acceleration === 'GPU (Hardware)'
-                ? 'bg-emerald-500/20 text-emerald-300'
-                : streamStore.stats.acceleration === 'CPU (Software)'
-                  ? 'bg-amber-500/20 text-amber-300'
-                  : 'bg-zinc-800 text-zinc-400',
-            ]"
-          >
-            {{ streamStore.stats.acceleration }}
-          </span>
+          <div class="flex flex-col items-end">
+            <span
+              v-if="streamStore.stats"
+              :title="streamStore.stats.implementation || 'Không rõ implementation'"
+              :class="[
+                'rounded px-1.5 py-0.5 text-[11px] font-semibold',
+                streamStore.stats.acceleration === 'GPU'
+                  ? 'bg-emerald-500/20 text-emerald-300'
+                  : streamStore.stats.acceleration === 'CPU'
+                    ? 'bg-amber-500/20 text-amber-300'
+                    : 'bg-zinc-800 text-zinc-400',
+              ]"
+            >
+              {{ streamStore.stats.acceleration }}
+            </span>
+            <span
+              v-if="streamStore.stats?.acceleration === 'Unknown' && streamStore.stats.implementation"
+              class="max-w-[140px] truncate text-[10px] text-zinc-500"
+            >
+              {{ streamStore.stats.implementation }}
+            </span>
+          </div>
         </div>
 
         <div v-if="streamStore.stats" class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-zinc-300">
@@ -393,9 +446,36 @@ onBeforeUnmount(() => {
             {{ streamStore.stats.rttMs !== null ? `${streamStore.stats.rttMs} ms` : '—' }}
           </span>
 
-          <template v-if="streamStore.isBroadcaster">
+          <template v-if="streamStore.isBroadcaster && !streamStore.stats.isWebCodecs">
             <span class="text-zinc-500">Giới hạn chất lượng:</span>
-            <span class="text-right font-mono">{{ streamStore.stats.qualityLimitationReason }}</span>
+            <span
+              class="text-right font-mono"
+              :title="`Resolution changes: ${streamStore.stats.qualityLimitationResolutionChanges}`"
+            >
+              {{ streamStore.stats.qualityLimitationReason }}
+              <template v-if="streamStore.stats.qualityLimitationResolutionChanges > 0">
+                ({{ streamStore.stats.qualityLimitationResolutionChanges }})
+              </template>
+            </span>
+          </template>
+
+          <template v-if="streamStore.stats.isWebCodecs && streamStore.stats.webCodecs">
+            <template v-if="streamStore.isBroadcaster">
+              <span class="text-zinc-500">Encode Queue:</span>
+              <span class="text-right font-mono">{{ streamStore.stats.webCodecs.encodeQueueSize ?? 0 }}</span>
+              <span class="text-zinc-500">KF Requests:</span>
+              <span class="text-right font-mono">{{ streamStore.stats.webCodecs.kfRequests ?? 0 }}</span>
+            </template>
+            <template v-else>
+              <span class="text-zinc-500">Decoded FPS:</span>
+              <span class="text-right font-mono">{{ streamStore.stats.webCodecs.decodedFps ?? 0 }}</span>
+              <span class="text-zinc-500">Loss / Dropped:</span>
+              <span class="text-right font-mono">
+                {{ streamStore.stats.webCodecs.lossEvents ?? 0 }} / {{ streamStore.stats.webCodecs.droppedFrames ?? 0 }}
+              </span>
+            </template>
+            <span class="text-zinc-500">Epoch:</span>
+            <span class="text-right font-mono">{{ streamStore.stats.webCodecs.epoch ?? 0 }}</span>
           </template>
 
           <template v-if="streamStore.stats.implementation">
@@ -415,16 +495,16 @@ onBeforeUnmount(() => {
       </div>
 
       <button
-        v-if="needsAudioUnlock && !streamStore.isBroadcaster && activeStream"
+        v-if="needsAudioUnlock && !streamStore.isBroadcaster && hasMediaSignal"
         type="button"
-        class="absolute z-30 cursor-pointer rounded-2xl bg-indigo-600 px-6 py-3.5 text-sm font-semibold text-white shadow-2xl shadow-indigo-600/40 transition hover:bg-indigo-500 active:scale-95"
+        class="absolute bottom-6 right-6 z-30 cursor-pointer rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white shadow-xl shadow-indigo-600/40 transition hover:bg-indigo-500 active:scale-95"
         @click="handleUnlockAudioAndPlay"
       >
-        Chạm để xem &amp; bật âm thanh
+        Bấm để bật tiếng
       </button>
 
       <div
-        v-if="!activeStream || streamStore.status === 'ended' || streamStore.status === 'error'"
+        v-if="!hasMediaSignal || streamStore.status === 'ended' || streamStore.status === 'error'"
         class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-4 bg-zinc-950/90 px-4 text-center"
       >
         <p class="max-w-md text-sm text-zinc-300">

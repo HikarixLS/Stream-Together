@@ -3,11 +3,13 @@ import { computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { extractRoomId, useStreamStore } from '../stores/useStreamStore';
 import {
+  DEFAULT_MAX_BITRATE_MBPS,
   getAvailableVideoCodecs,
   sanitizeCustomRoomId,
   supportsScreenCapture,
+  type MaxBitrateMbps,
   type StreamFps,
-  type VideoCodec,
+  type VideoCodecChoice,
 } from '../utils/webrtc';
 
 const router = useRouter();
@@ -17,9 +19,8 @@ const canBroadcast = supportsScreenCapture();
 const availableCodecs = getAvailableVideoCodecs();
 
 const fps = ref<StreamFps>(60);
-const selectedCodec = ref<VideoCodec>(
-  availableCodecs.find((c) => c.codec === 'VP9')?.codec ?? availableCodecs[0].codec,
-);
+const maxBitrateMbps = ref<MaxBitrateMbps>(DEFAULT_MAX_BITRATE_MBPS);
+const selectedCodec = ref<VideoCodecChoice>('auto');
 const captureAudio = ref<boolean>(true);
 const customRoomId = ref<string>('');
 
@@ -49,6 +50,7 @@ async function handleStartBroadcast(): Promise<void> {
     const newRoomId = await streamStore.startBroadcast({
       codec: selectedCodec.value,
       fps: fps.value,
+      maxBitrateMbps: maxBitrateMbps.value,
       captureAudio: captureAudio.value,
       customRoomId: customRoomId.value || undefined,
     });
@@ -134,29 +136,52 @@ async function handleJoinRoom(): Promise<void> {
             </p>
           </div>
 
-          <div class="space-y-1.5">
-            <span class="block text-xs font-medium text-zinc-300">Tốc độ khung hình</span>
-            <div class="grid grid-cols-2 gap-1.5 rounded-xl bg-zinc-950 p-1">
-              <button
-                v-for="rate in ([30, 60] as const)"
-                :key="rate"
-                type="button"
-                :class="[
-                  'cursor-pointer rounded-lg py-1.5 text-xs font-semibold transition',
-                  fps === rate
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-zinc-400 hover:text-zinc-200',
-                ]"
-                @click="fps = rate"
-              >
-                {{ rate }} FPS
-              </button>
+          <div class="grid gap-4 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <span class="block text-xs font-medium text-zinc-300">Tốc độ khung hình</span>
+              <div class="grid grid-cols-2 gap-1.5 rounded-xl bg-zinc-950 p-1">
+                <button
+                  v-for="rate in ([60, 120] as const)"
+                  :key="rate"
+                  type="button"
+                  :class="[
+                    'cursor-pointer rounded-lg py-1.5 text-xs font-semibold transition',
+                    fps === rate
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200',
+                  ]"
+                  @click="fps = rate"
+                >
+                  {{ rate }} FPS
+                </button>
+              </div>
+              <p class="px-1 text-[11px] text-zinc-500">120 FPS khuyến nghị 1080p</p>
+            </div>
+
+            <div class="space-y-1.5">
+              <span class="block text-xs font-medium text-zinc-300">Bitrate tối đa</span>
+              <div class="grid grid-cols-3 gap-1.5 rounded-xl bg-zinc-950 p-1">
+                <button
+                  v-for="cap in ([30, 50, 100] as const)"
+                  :key="cap"
+                  type="button"
+                  :class="[
+                    'cursor-pointer rounded-lg py-1.5 text-xs font-semibold transition',
+                    maxBitrateMbps === cap
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200',
+                  ]"
+                  @click="maxBitrateMbps = cap"
+                >
+                  {{ cap }} Mbps
+                </button>
+              </div>
             </div>
           </div>
 
           <div class="space-y-2">
-            <span class="block text-xs font-medium text-zinc-300">Codec Video (khóa cứng theo phiên)</span>
-            <div class="grid grid-cols-3 gap-2">
+            <span class="block text-xs font-medium text-zinc-300">Codec Video (tự fallback H.264)</span>
+            <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
               <button
                 v-for="item in availableCodecs"
                 :key="item.codec"
@@ -195,7 +220,7 @@ async function handleJoinRoom(): Promise<void> {
           </div>
 
           <p class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-xs leading-relaxed text-zinc-400">
-            Độ phân giải gốc và Bitrate tối ưu (6–100 Mbps) tự động điều chỉnh theo màn hình &amp; số người xem.
+            Độ phân giải gốc được giữ nguyên (chống tụt 320x180) và trần bitrate lên tới 100 Mbps.
           </p>
         </div>
 

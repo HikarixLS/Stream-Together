@@ -1,12 +1,16 @@
 import { CLOUDFLARE_TURN_WORKER_URL } from '../config/turn.ts';
 
-export type VideoCodec = 'AV1' | 'VP9' | 'H264';
-export type VideoCodecMime = 'video/AV1' | 'video/VP9' | 'video/H264';
-export type StreamFps = 30 | 60;
+export type VideoCodecChoice = 'auto' | 'h265' | 'h264' | 'av1' | 'vp9';
+export type StreamFps = 60 | 120;
+export type MaxBitrateMbps = 30 | 50 | 100;
+export type StreamMode = 'webrtc' | 'webcodecs-av1';
+
+export const DEFAULT_MAX_BITRATE_MBPS: MaxBitrateMbps = 100;
+export const ICE_CHECKING_TIMEOUT_MS = 20_000;
 
 export interface VideoCodecOption {
-  codec: VideoCodec;
-  mimeType: VideoCodecMime;
+  codec: VideoCodecChoice;
+  mimeType: string;
   label: string;
   note: string;
 }
@@ -16,24 +20,36 @@ const DEFAULT_STUN_SERVERS: readonly RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
 ];
 
-const CODEC_CATALOG: readonly VideoCodecOption[] = [
+export const VIDEO_CODEC_OPTIONS: readonly VideoCodecOption[] = [
   {
-    codec: 'AV1',
-    mimeType: 'video/AV1',
-    label: 'AV1',
-    note: 'Tối ưu cho GPU đời mới có nhân nén AV1 (RTX 40/50 series, RX 7000/9000, Intel Arc).',
+    codec: 'auto',
+    mimeType: 'auto',
+    label: 'Auto',
+    note: 'Tự động chọn codec tối ưu theo trình duyệt và phần cứng.',
   },
   {
-    codec: 'VP9',
+    codec: 'h265',
+    mimeType: 'video/H265',
+    label: 'HEVC (H.265)',
+    note: 'Nén hiệu quả cao bằng phần cứng (Main 8-bit), tự động fallback về H.264 nếu máy xem không hỗ trợ.',
+  },
+  {
+    codec: 'h264',
+    mimeType: 'video/H264',
+    label: 'H.264',
+    note: 'Tương thích 100% thiết bị (iPhone/iPad Safari, Mac, Windows, Android).',
+  },
+  {
+    codec: 'av1',
+    mimeType: 'video/AV1',
+    label: 'AV1',
+    note: 'Ưu tiên WebCodecs AV1 phần cứng (low-latency) nếu cả 2 máy hỗ trợ; tự chuyển WebRTC nếu thiếu điều kiện.',
+  },
+  {
+    codec: 'vp9',
     mimeType: 'video/VP9',
     label: 'VP9',
     note: 'Cân bằng băng thông và giữ nét chữ/giao diện tốt trên Chrome, Edge, Android.',
-  },
-  {
-    codec: 'H264',
-    mimeType: 'video/H264',
-    label: 'H.264',
-    note: 'Tương thích 100% thiết bị (bắt buộc nếu có người xem dùng iPhone/iPad Safari hoặc Mac M1/M2).',
   },
 ];
 
@@ -99,32 +115,66 @@ export function isValidCustomRoomId(roomId: string): boolean {
 }
 
 export function getAvailableVideoCodecs(): VideoCodecOption[] {
-  const capabilities =
-    typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function'
-      ? RTCRtpSender.getCapabilities('video')?.codecs ?? []
-      : [];
+  return [...VIDEO_CODEC_OPTIONS];
+}
 
-  if (capabilities.length === 0) {
-    return CODEC_CATALOG.filter((c) => c.codec === 'H264');
+export interface CodecCapabilityLike {
+  mimeType: string;
+  sdpFmtpLine?: string;
+}
+
+/**
+ * Sorts all capabilities so the preferred codec is first, H264 follows as fallback,
+ * and no fallback codecs are ever removed.
+ */
+export function sortCodecPreferences<T extends CodecCapabilityLike>(
+  capabilities: readonly T[],
+  selectedCodec: VideoCodecChoice,
+): T[] {
+  if (capabilities.length === 0 || selectedCodec === 'auto') {
+    return [...capabilities];
   }
 
-  const supportedMimes = new Set(capabilities.map((c) => c.mimeType.toLowerCase()));
-  const available = CODEC_CATALOG.filter((item) => supportedMimes.has(item.mimeType.toLowerCase()));
-  return available.length > 0 ? available : CODEC_CATALOG.filter((c) => c.codec === 'H264');
+  const isH265 = (c: T) => c.mimeType.toLowerCase() === 'video/h265';
+  const isH264 = (c: T) => c.mimeType.toLowerCase() === 'video/h264';
+  const targetMime = `video/${selectedCodec}`;
+
+  const primary: T[] = [];
+  const secondary: T[] = [];
+  const h264Fallback: T[] = [];
+  const rest: T[] = [];
+
+  for (const cap of capabilities) {
+    const mime = cap.mimeType.toLowerCase();
+    if (selectedCodec === 'h265') {
+      if (isH265(cap)) {
+        if (/\bprofile-id=1\b/i.test(cap.sdpFmtpLine ?? '')) {
+          primary.push(cap);
+        } else {
+          secondary.push(cap);
+        }
+      } else if (isH264(cap)) {
+        h264Fallback.push(cap);
+      } else {
+        rest.push(cap);
+      }
+    } else if (mime === targetMime) {
+      primary.push(cap);
+    } else if (selectedCodec !== 'h264' && isH264(cap)) {
+      h264Fallback.push(cap);
+    } else {
+      rest.push(cap);
+    }
+  }
+
+  return [...primary, ...secondary, ...h264Fallback, ...rest];
 }
 
-export function filterCodecCapabilities<T extends { mimeType: string }>(
-  capabilities: readonly T[],
-  selectedCodec: VideoCodec,
-): T[] {
-  const targetMime = `video/${selectedCodec.toLowerCase()}`;
-  const matched = capabilities.filter((c) => c.mimeType.toLowerCase() === targetMime);
-  if (matched.length === 0) return [];
-  const rtx = capabilities.filter((c) => c.mimeType.toLowerCase() === 'video/rtx');
-  return [...matched, ...rtx];
-}
-
-export function lockSelectedVideoCodec(pc: RTCPeerConnection, selectedCodec: VideoCodec): boolean {
+export function applyVideoCodecPreferences(
+  pc: RTCPeerConnection,
+  selectedCodec: VideoCodecChoice,
+): boolean {
+  if (selectedCodec === 'auto') return false;
   const videoTransceiver = pc
     .getTransceivers()
     .find((t) => t.sender.track?.kind === 'video' || t.receiver.track?.kind === 'video');
@@ -134,26 +184,57 @@ export function lockSelectedVideoCodec(pc: RTCPeerConnection, selectedCodec: Vid
   }
 
   const capabilities = RTCRtpSender.getCapabilities?.('video')?.codecs ?? [];
-  const filtered = filterCodecCapabilities(capabilities, selectedCodec);
-  if (filtered.length === 0) return false;
+  if (capabilities.length === 0) return false;
 
-  videoTransceiver.setCodecPreferences(filtered);
-  return true;
+  const sorted = sortCodecPreferences(capabilities, selectedCodec);
+  try {
+    videoTransceiver.setCodecPreferences(sorted);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-export function unlockSdpVideoBitrate(sdp: string, maxBitrateMbps: number): string {
-  if (!sdp || maxBitrateMbps <= 0) return sdp;
+export interface VideoBitrateSdpParams {
+  minKbps: number;
+  startKbps: number;
+  maxKbps: number;
+}
+
+export function getVideoBitrateSdpParams(
+  targetFps: number,
+  maxBitrateMbps: number,
+): VideoBitrateSdpParams {
+  const maxKbps = Math.max(300, Math.round(maxBitrateMbps * 1000));
+  const rawStart = targetFps >= 120 ? 10_000 : 6_000;
+  const rawMin = targetFps >= 120 ? 2_500 : 1_500;
+  const startKbps = Math.min(maxKbps, Math.max(300, rawStart));
+  const minKbps = Math.min(startKbps, Math.max(300, rawMin));
+  return { minKbps, startKbps, maxKbps };
+}
+
+const NON_VIDEO_CODEC_NAMES = new Set(['rtx', 'red', 'ulpfec', 'flexfec-03', 'telephone-event']);
+
+export function injectVideoBitrateSdp(sdp: string, params: VideoBitrateSdpParams): string {
+  if (!sdp || params.maxKbps <= 0) return sdp;
+
+  const maxKbps = Math.max(300, Math.round(params.maxKbps));
+  const startKbps = Math.min(maxKbps, Math.max(300, Math.round(params.startKbps)));
+  const minKbps = Math.min(startKbps, Math.max(300, Math.round(params.minKbps)));
 
   const lineEnding = sdp.includes('\r\n') ? '\r\n' : '\n';
   const lines = sdp.split(/\r?\n/);
-  const maxKbps = Math.round(maxBitrateMbps * 1000);
-  const startKbps = Math.min(Math.round(maxKbps * 0.4), 15000);
-  const bitrateSuffix = `x-google-max-bitrate=${maxKbps};x-google-start-bitrate=${startKbps}`;
 
   const videoPts = new Set<string>();
-  const nonCodecVideoPts = new Set<string>();
+  const excludedPts = new Set<string>();
   const fmtpSeen = new Set<string>();
   const rtpmapIndex = new Map<string, number>();
+
+  const bitrateParams = [
+    `x-google-min-bitrate=${minKbps}`,
+    `x-google-start-bitrate=${startKbps}`,
+    `x-google-max-bitrate=${maxKbps}`,
+  ];
 
   let inVideo = false;
   for (let i = 0; i < lines.length; i++) {
@@ -168,12 +249,20 @@ export function unlockSdpVideoBitrate(sdp: string, maxBitrateMbps: number): stri
     }
     if (!inVideo) continue;
 
+    const bAsMatch = /^b=AS:(\d+)/i.exec(line);
+    if (bAsMatch) {
+      if (Number(bAsMatch[1]) < maxKbps) {
+        lines[i] = `b=AS:${maxKbps}`;
+      }
+      continue;
+    }
+
     const rtpmapMatch = /^a=rtpmap:(\d+)\s+([^/\s]+)/i.exec(line);
     if (rtpmapMatch && videoPts.has(rtpmapMatch[1])) {
       const pt = rtpmapMatch[1];
       const codecName = rtpmapMatch[2].toLowerCase();
-      if (codecName === 'rtx' || codecName === 'red' || codecName === 'ulpfec' || codecName === 'flexfec-03') {
-        nonCodecVideoPts.add(pt);
+      if (NON_VIDEO_CODEC_NAMES.has(codecName)) {
+        excludedPts.add(pt);
       } else {
         rtpmapIndex.set(pt, i);
       }
@@ -181,86 +270,73 @@ export function unlockSdpVideoBitrate(sdp: string, maxBitrateMbps: number): stri
     }
 
     const fmtpMatch = /^a=fmtp:(\d+)\s+(.*)$/i.exec(line);
-    if (fmtpMatch && videoPts.has(fmtpMatch[1]) && !nonCodecVideoPts.has(fmtpMatch[1])) {
+    if (fmtpMatch && videoPts.has(fmtpMatch[1]) && !excludedPts.has(fmtpMatch[1])) {
       const pt = fmtpMatch[1];
       fmtpSeen.add(pt);
       const cleaned = fmtpMatch[2]
         .split(';')
         .map((p) => p.trim())
-        .filter((p) => p && !p.startsWith('x-google-max-bitrate=') && !p.startsWith('x-google-start-bitrate='));
-      cleaned.push(bitrateSuffix);
+        .filter(
+          (p) =>
+            p &&
+            !p.startsWith('x-google-min-bitrate=') &&
+            !p.startsWith('x-google-start-bitrate=') &&
+            !p.startsWith('x-google-max-bitrate='),
+        );
+      cleaned.push(...bitrateParams);
       lines[i] = `a=fmtp:${pt} ${cleaned.join(';')}`;
     }
   }
 
-  // Insert a=fmtp for video codecs (e.g. AV1) that omit an initial fmtp line
   const missingEntries = [...rtpmapIndex.entries()]
-    .filter(([pt]) => !fmtpSeen.has(pt) && !nonCodecVideoPts.has(pt))
+    .filter(([pt]) => !fmtpSeen.has(pt) && !excludedPts.has(pt))
     .sort((a, b) => b[1] - a[1]);
 
+  const suffix = bitrateParams.join(';');
   for (const [pt, idx] of missingEntries) {
-    lines.splice(idx + 1, 0, `a=fmtp:${pt} ${bitrateSuffix}`);
+    lines.splice(idx + 1, 0, `a=fmtp:${pt} ${suffix}`);
   }
 
   return lines.join(lineEnding);
 }
 
-export async function applySenderQuality(
-  pc: RTCPeerConnection,
-  maxBitrateMbps: number,
-  maxFramerate: StreamFps,
-  codec?: VideoCodec,
-): Promise<void> {
-  const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
-  if (!videoSender) return;
+export interface VideoSenderTuningOptions {
+  codec: VideoCodecChoice;
+  maxFps: number;
+  maxBitrateBps: number;
+}
 
-  const params = videoSender.getParameters();
+export async function applyVideoSenderTuning(
+  sender: RTCRtpSender,
+  options: VideoSenderTuningOptions,
+): Promise<void> {
+  const params = sender.getParameters();
   if (!params.encodings || params.encodings.length === 0) {
     params.encodings = [{}];
   }
 
-  const maxBitrateBps = Math.round(maxBitrateMbps * 1_000_000);
-  const forceL1T1 = codec === 'AV1' || codec === 'VP9';
-  for (const encoding of params.encodings) {
-    encoding.maxBitrate = maxBitrateBps;
-    encoding.maxFramerate = maxFramerate;
-    if (forceL1T1) {
-      // Force single-layer L1T1 so Windows MediaFoundation NVENC accepts hardware AV1/VP9
-      (encoding as RTCRtpEncodingParameters & { scalabilityMode?: string }).scalabilityMode =
-        'L1T1';
+  const clampedBitrate = Math.min(100_000_000, Math.max(300_000, Math.round(options.maxBitrateBps)));
+  const useL1T1 = options.codec === 'h265' || options.codec === 'av1' || options.codec === 'vp9';
+
+  params.degradationPreference = 'maintain-resolution';
+  for (const enc of params.encodings) {
+    enc.maxFramerate = options.maxFps;
+    enc.maxBitrate = clampedBitrate;
+    enc.scaleResolutionDownBy = 1;
+    if (useL1T1) {
+      (enc as RTCRtpEncodingParameters & { scalabilityMode?: string }).scalabilityMode = 'L1T1';
     }
   }
-  params.degradationPreference = 'maintain-framerate';
 
   try {
-    await videoSender.setParameters(params);
+    await sender.setParameters(params);
   } catch {
-    if (!forceL1T1) throw new Error('Failed to set video sender parameters');
-    for (const encoding of params.encodings) {
-      delete (encoding as RTCRtpEncodingParameters & { scalabilityMode?: string }).scalabilityMode;
+    if (!useL1T1) throw new Error('Failed to apply video sender parameters');
+    for (const enc of params.encodings) {
+      delete (enc as RTCRtpEncodingParameters & { scalabilityMode?: string }).scalabilityMode;
     }
-    await videoSender.setParameters(params);
+    await sender.setParameters(params);
   }
-}
-
-export function calculateOptimalBitrateMbps(
-  width: number,
-  height: number,
-  fps: 30 | 60,
-  codec: VideoCodecMime,
-): number {
-  const totalPixels = width * height;
-  let bitrate = 80;
-  if (totalPixels <= 1920 * 1080) {
-    bitrate = 35;
-  } else if (totalPixels <= 2560 * 1440) {
-    bitrate = 50;
-  }
-
-  if (codec === 'video/H264') bitrate *= 1.3;
-  if (fps === 30) bitrate *= 0.65;
-
-  return Math.min(100, Math.max(6, Math.round(bitrate)));
 }
 
 export function calculateBalancedBitrateMbps(baseMbps: number, peerCount: number): number {
@@ -268,31 +344,52 @@ export function calculateBalancedBitrateMbps(baseMbps: number, peerCount: number
   return Math.max(6, Math.min(baseMbps, Math.floor(100 / peerCount)));
 }
 
-export async function gatherCompleteSdp(
+export function createTurnFallbackIceWatchdog(
   pc: RTCPeerConnection,
-  timeoutMs = 1200,
-): Promise<RTCSessionDescriptionInit> {
-  if (pc.iceGatheringState !== 'complete') {
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        pc.removeEventListener('icegatheringstatechange', onStateChange);
-        resolve();
-      };
-      const onStateChange = () => {
-        if (pc.iceGatheringState === 'complete') finish();
-      };
-      const timer = setTimeout(finish, timeoutMs);
-      pc.addEventListener('icegatheringstatechange', onStateChange);
-    });
-  }
+  onTimeout: () => void,
+  timeoutMs: number = ICE_CHECKING_TIMEOUT_MS,
+): () => void {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let fired = false;
 
-  const desc = pc.localDescription;
-  if (!desc || !desc.sdp) {
-    throw new Error('Không thể thu thập SDP cục bộ (LocalDescription trống).');
-  }
-  return { type: desc.type, sdp: desc.sdp };
+  const clear = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const evaluate = () => {
+    if (fired || pc.signalingState === 'closed') {
+      clear();
+      return;
+    }
+    const state = pc.iceConnectionState;
+    if (state === 'connected' || state === 'completed') {
+      clear();
+      return;
+    }
+    if ((state === 'checking' || state === 'new') && timer === null) {
+      timer = setTimeout(() => {
+        timer = null;
+        if (
+          !fired &&
+          pc.signalingState !== 'closed' &&
+          pc.iceConnectionState !== 'connected' &&
+          pc.iceConnectionState !== 'completed'
+        ) {
+          fired = true;
+          onTimeout();
+        }
+      }, timeoutMs);
+    }
+  };
+
+  pc.addEventListener('iceconnectionstatechange', evaluate);
+  evaluate();
+
+  return () => {
+    clear();
+    pc.removeEventListener('iceconnectionstatechange', evaluate);
+  };
 }
