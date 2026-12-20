@@ -2,6 +2,7 @@ import { computed, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import {
   child,
+  get,
   onChildAdded,
   onChildRemoved,
   onDisconnect,
@@ -84,6 +85,8 @@ const ROOM_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const HOST_HEARTBEAT_MS = 5000;
 const WATCHDOG_INTERVAL_MS = 2500;
 const WATCHDOG_STALL_MS = 6000;
+const HOST_HEARTBEAT_STALE_MS = 15000;
+const MAX_OFFER_JSON_LENGTH = 50000;
 const REJOIN_MIN_COOLDOWN_MS = 3000;
 const ICE_DISCONNECTED_GRACE_MS = 5000;
 
@@ -103,6 +106,22 @@ function isPeerClosed(pc: RTCPeerConnection): boolean {
 
 function parseOfferPayload(val: unknown, fallbackSessionId: string): OfferPayload | null {
   if (typeof val === 'string' && val) {
+    if (val.trimStart().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(val) as { type?: unknown; sdp?: unknown; broadcastSessionId?: unknown };
+        if (typeof parsed.sdp === 'string' && parsed.sdp) {
+          return {
+            sdp: parsed.sdp,
+            broadcastSessionId:
+              typeof parsed.broadcastSessionId === 'string'
+                ? parsed.broadcastSessionId
+                : fallbackSessionId,
+          };
+        }
+      } catch {
+        // Fall through to treating string as raw SDP
+      }
+    }
     return { sdp: val, broadcastSessionId: fallbackSessionId };
   }
   if (val && typeof val === 'object' && 'sdp' in val) {
@@ -130,6 +149,10 @@ export function extractRoomId(raw: string): string {
 export const useStreamStore = defineStore('stream', () => {
   const role = ref<StreamRole>('idle');
   const status = ref<SessionStatus>('idle');
+  const hostState = ref<HostState>('waiting');
+  const lastHostHeartbeat = ref<number>(0);
+  const hasReceivedOffer = ref<boolean>(false);
+  const waitingForOffer = ref<boolean>(false);
   const iceState = ref<string>('new');
   const roomId = ref<string>('');
   const meta = ref<RoomMeta | null>(null);
@@ -291,15 +314,41 @@ export const useStreamStore = defineStore('stream', () => {
     pc: RTCPeerConnection,
     localCandidatesRef: ReturnType<typeof dbRef>,
     remoteCandidatesRef: ReturnType<typeof dbRef>,
-  ): { flushRemoteCandidates: () => Promise<void>; unsubCandidates: Unsubscribe } {
-    const pendingCandidates: RTCIceCandidateInit[] = [];
+    options?: { bufferLocalUntilFlush?: boolean },
+  ): {
+    flushLocalCandidates: () => Promise<void>;
+    flushRemoteCandidates: () => Promise<void>;
+    attachRemoteCandidates: () => Unsubscribe;
+  } {
+    const pendingLocalCandidates: string[] = [];
+    const pendingRemoteCandidates: RTCIceCandidateInit[] = [];
+    let localReady = !options?.bufferLocalUntilFlush;
     let remoteReady = false;
+
+    const pushLocalCandidate = (json: string): Promise<void> =>
+      push(localCandidatesRef, json)
+        .then(() => undefined)
+        .catch(() => {
+          // Ignore transient candidate write errors during teardown
+        });
 
     pc.onicecandidate = (event) => {
       if (!event.candidate || isPeerClosed(pc)) return;
-      void push(localCandidatesRef, JSON.stringify(event.candidate.toJSON())).catch(() => {
-        // Ignore transient candidate write errors during teardown
-      });
+      const json = JSON.stringify(event.candidate.toJSON());
+      if (!localReady) {
+        pendingLocalCandidates.push(json);
+        return;
+      }
+      void pushLocalCandidate(json);
+    };
+
+    const flushLocalCandidates = async (): Promise<void> => {
+      localReady = true;
+      const buffered = pendingLocalCandidates.splice(0, pendingLocalCandidates.length);
+      for (const json of buffered) {
+        if (isPeerClosed(pc)) break;
+        await pushLocalCandidate(json);
+      }
     };
 
     const addCandidateSafe = async (candidateInit: RTCIceCandidateInit): Promise<void> => {
@@ -311,32 +360,33 @@ export const useStreamStore = defineStore('stream', () => {
       }
     };
 
-    const unsubCandidates = onChildAdded(remoteCandidatesRef, (snap) => {
-      const raw = snap.val();
-      if (typeof raw !== 'string' || !raw || isPeerClosed(pc)) return;
-      try {
-        const parsed = JSON.parse(raw) as RTCIceCandidateInit;
-        if (!remoteReady || !pc.remoteDescription) {
-          pendingCandidates.push(parsed);
-          return;
+    const attachRemoteCandidates = (): Unsubscribe =>
+      onChildAdded(remoteCandidatesRef, (snap) => {
+        const raw = snap.val();
+        if (typeof raw !== 'string' || !raw || isPeerClosed(pc)) return;
+        try {
+          const parsed = JSON.parse(raw) as RTCIceCandidateInit;
+          if (!remoteReady || !pc.remoteDescription) {
+            pendingRemoteCandidates.push(parsed);
+            return;
+          }
+          void addCandidateSafe(parsed);
+        } catch {
+          // Ignore malformed ICE candidate payloads
         }
-        void addCandidateSafe(parsed);
-      } catch {
-        // Ignore malformed ICE candidate payloads
-      }
-    });
+      });
 
     const flushRemoteCandidates = async (): Promise<void> => {
       remoteReady = true;
-      while (pendingCandidates.length > 0 && !isPeerClosed(pc)) {
-        const next = pendingCandidates.shift();
+      while (pendingRemoteCandidates.length > 0 && !isPeerClosed(pc)) {
+        const next = pendingRemoteCandidates.shift();
         if (next) {
           await addCandidateSafe(next);
         }
       }
     };
 
-    return { flushRemoteCandidates, unsubCandidates };
+    return { flushLocalCandidates, flushRemoteCandidates, attachRemoteCandidates };
   }
 
   function closePeer(pc: RTCPeerConnection): void {
@@ -423,7 +473,7 @@ export const useStreamStore = defineStore('stream', () => {
     }
   }
 
-  async function cleanupFirebaseNode(): Promise<void> {
+  async function cleanupFirebaseNode(markHostEnded = true): Promise<void> {
     const nodeRef = activeDisconnectRef;
     activeDisconnectRef = null;
     if (nodeRef) {
@@ -442,25 +492,45 @@ export const useStreamStore = defineStore('stream', () => {
     const hostRef = activeHostRoomRef;
     activeHostRoomRef = null;
     if (hostRef) {
-      const hostStateRef = child(hostRef, 'hostState');
       try {
-        await onDisconnect(hostStateRef).cancel();
+        await onDisconnect(hostRef).cancel();
       } catch {
         // Ignore cancel errors
       }
+      if (!markHostEnded) return;
+
+      const updates: Record<string, unknown> = { hostState: 'ended' };
       try {
-        await set(hostStateRef, 'ended');
+        const viewersSnap = await get(child(hostRef, 'viewers'));
+        if (viewersSnap.exists()) {
+          const viewersVal = viewersSnap.val() as Record<string, unknown>;
+          for (const vId of Object.keys(viewersVal)) {
+            updates[`viewers/${vId}/offer`] = null;
+            updates[`viewers/${vId}/answer`] = null;
+            updates[`viewers/${vId}/broadcasterCandidates`] = null;
+            updates[`viewers/${vId}/viewerCandidates`] = null;
+          }
+        }
       } catch {
-        // Ignore set errors
+        // Best-effort cleanup of viewer signaling nodes
+      }
+      try {
+        await update(hostRef, updates);
+      } catch {
+        // Ignore update errors
       }
     }
   }
 
-  async function stopStream(): Promise<void> {
+  async function stopStream(markHostEnded = true): Promise<void> {
     clearListenersAndPeers(false);
-    await cleanupFirebaseNode();
+    await cleanupFirebaseNode(markHostEnded);
     role.value = 'idle';
     status.value = 'idle';
+    hostState.value = 'waiting';
+    lastHostHeartbeat.value = 0;
+    hasReceivedOffer.value = false;
+    waitingForOffer.value = false;
     roomId.value = '';
     meta.value = null;
     errorMessage.value = null;
@@ -559,6 +629,7 @@ export const useStreamStore = defineStore('stream', () => {
 
     role.value = 'broadcaster';
     status.value = 'live';
+    hostState.value = 'live';
     roomId.value = targetRoomId;
     meta.value = roomMeta;
     localStream.value = stream;
@@ -566,16 +637,16 @@ export const useStreamStore = defineStore('stream', () => {
 
     if (videoTrack) {
       videoTrack.onended = () => {
-        void stopStream().then(() => {
+        void stopStream(true).then(() => {
           status.value = 'ended';
+          hostState.value = 'ended';
           errorMessage.value = 'Bạn đã dừng chia sẻ màn hình.';
         });
       };
     }
 
-    const hostStateRef = child(roomRef, 'hostState');
     activeHostRoomRef = roomRef;
-    await onDisconnect(hostStateRef).set('ended');
+    await onDisconnect(roomRef).update({ hostState: 'ended' });
 
     if (!reuseSameRoom) {
       // Clean up any stale room signaling data when creating/reusing a room ID
@@ -596,6 +667,31 @@ export const useStreamStore = defineStore('stream', () => {
       });
     }
 
+    const connectedRef = dbRef(db, '.info/connected');
+    let firstConnectedEvent = true;
+    const unsubConnected = onValue(connectedRef, (snap) => {
+      if (role.value !== 'broadcaster' || roomId.value !== targetRoomId || status.value !== 'live') {
+        return;
+      }
+      if (snap.val() !== true) return;
+      if (firstConnectedEvent) {
+        firstConnectedEvent = false;
+        return;
+      }
+      void onDisconnect(roomRef)
+        .update({ hostState: 'ended' })
+        .then(() =>
+          update(roomRef, {
+            hostState: 'live' as HostState,
+            hostHeartbeat: Date.now(),
+          }),
+        )
+        .catch((err) => {
+          console.error('[Host] Failed to restore hostState on reconnect:', err);
+        });
+    });
+    unsubscribers.push(unsubConnected);
+
     heartbeatTimer = setInterval(() => {
       if (role.value !== 'broadcaster' || roomId.value !== targetRoomId) return;
       void set(child(roomRef, 'hostHeartbeat'), Date.now()).catch(() => {});
@@ -605,6 +701,7 @@ export const useStreamStore = defineStore('stream', () => {
     const viewerCleanups = new Map<string, () => void>();
     const handledViewerSession = new Map<string, string>();
     const handledRejoinTs = new Map<string, number>();
+    const isNegotiating = new Set<string>();
 
     const syncBroadcasterIceState = (): void => {
       if (role.value !== 'broadcaster') return;
@@ -659,97 +756,101 @@ export const useStreamStore = defineStore('stream', () => {
 
     const connectViewerPeer = async (viewerId: string): Promise<void> => {
       if (role.value !== 'broadcaster' || roomId.value !== targetRoomId) return;
-      cleanupViewerEntry(viewerId);
-
-      const viewerNodeRef = child(viewersRef, viewerId);
-      await Promise.all([
-        remove(child(viewerNodeRef, 'offer')).catch(() => {}),
-        remove(child(viewerNodeRef, 'answer')).catch(() => {}),
-        remove(child(viewerNodeRef, 'broadcasterCandidates')).catch(() => {}),
-        remove(child(viewerNodeRef, 'viewerCandidates')).catch(() => {}),
-      ]);
-
-      const pc = createPeerConnection(iceServers);
-      viewerPeers.set(viewerId, pc);
-      viewerCount.value = viewerPeers.size;
-
-      const stopIceWatch = createTurnFallbackIceWatchdog(
-        pc,
-        () => {
-          if (viewerPeers.get(viewerId) === pc) {
-            iceState.value = 'failed';
-          }
-        },
-        ICE_CHECKING_TIMEOUT_MS,
-      );
-
-      pc.oniceconnectionstatechange = syncBroadcasterIceState;
-      syncBroadcasterIceState();
-      void rebalancePeers();
-
-      const { flushRemoteCandidates, unsubCandidates } = bindTrickleIce(
-        pc,
-        child(viewerNodeRef, 'broadcasterCandidates'),
-        child(viewerNodeRef, 'viewerCandidates'),
-      );
-
-      let ctrlDc: RTCDataChannel | null = null;
-      let videoDc: RTCDataChannel | null = null;
-
-      if (canHostWebCodecsAv1) {
-        ctrlDc = pc.createDataChannel('ctrl', { ordered: true });
-        videoDc = pc.createDataChannel('av1-video', { ordered: false, maxRetransmits: 0 });
-        videoDc.binaryType = 'arraybuffer';
-
-        ctrlDc.onmessage = async (event) => {
-          if (typeof event.data !== 'string' || !ctrlDc || !videoDc) return;
-          try {
-            const msg = JSON.parse(event.data) as CtrlMessage;
-            if (msg.type === 'viewer-caps') {
-              if (msg.av1HwDecode && !viewerAv1Senders.has(viewerId) && videoTrack) {
-                const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
-                if (videoSender) {
-                  await videoSender.replaceTrack(null).catch(() => {});
-                }
-                const sender = new Av1Sender({
-                  videoTrack,
-                  ctrlDc,
-                  videoDc,
-                  targetFps: config.fps,
-                  maxBitrateBps: baseMaxBitrateMbps * 1_000_000,
-                  onStats: (s) => {
-                    viewerAv1Stats.set(viewerId, s);
-                  },
-                });
-                viewerAv1Senders.set(viewerId, sender);
-                activeMode.value = 'webcodecs-av1';
-                await sender.start();
-              }
-              return;
-            }
-            viewerAv1Senders.get(viewerId)?.handleCtrlMessage(msg);
-          } catch {
-            // Ignore malformed ctrl messages
-          }
-        };
+      if (isNegotiating.has(viewerId)) {
+        console.warn(`[Host] Skipping overlapping negotiation for viewer ${viewerId}`);
+        return;
       }
-
-      let unsubAnswer: Unsubscribe | null = null;
-      const cleanup = () => {
-        stopIceWatch();
-        unsubCandidates();
-        unsubAnswer?.();
-      };
-      viewerCleanups.set(viewerId, cleanup);
-      unsubscribers.push(cleanup);
-
-      for (const track of stream.getTracks()) {
-        pc.addTrack(track, stream);
-      }
-
-      applyVideoCodecPreferences(pc, webrtcFallbackCodec);
+      isNegotiating.add(viewerId);
+      const offerPath = `rooms/${targetRoomId}/viewers/${viewerId}/offer`;
 
       try {
+        cleanupViewerEntry(viewerId);
+
+        const viewerNodeRef = child(viewersRef, viewerId);
+        const pc = createPeerConnection(iceServers);
+        viewerPeers.set(viewerId, pc);
+        viewerCount.value = viewerPeers.size;
+
+        const stopIceWatch = createTurnFallbackIceWatchdog(
+          pc,
+          () => {
+            if (viewerPeers.get(viewerId) === pc) {
+              iceState.value = 'failed';
+            }
+          },
+          ICE_CHECKING_TIMEOUT_MS,
+        );
+
+        pc.oniceconnectionstatechange = syncBroadcasterIceState;
+        syncBroadcasterIceState();
+        void rebalancePeers();
+
+        // Buffer local ICE candidates until the new offer is atomically saved to Firebase
+        const { flushLocalCandidates, flushRemoteCandidates, attachRemoteCandidates } =
+          bindTrickleIce(
+            pc,
+            child(viewerNodeRef, 'broadcasterCandidates'),
+            child(viewerNodeRef, 'viewerCandidates'),
+            { bufferLocalUntilFlush: true },
+          );
+
+        let ctrlDc: RTCDataChannel | null = null;
+        let videoDc: RTCDataChannel | null = null;
+
+        if (canHostWebCodecsAv1) {
+          ctrlDc = pc.createDataChannel('ctrl', { ordered: true });
+          videoDc = pc.createDataChannel('av1-video', { ordered: false, maxRetransmits: 0 });
+          videoDc.binaryType = 'arraybuffer';
+
+          ctrlDc.onmessage = async (event) => {
+            if (typeof event.data !== 'string' || !ctrlDc || !videoDc) return;
+            try {
+              const msg = JSON.parse(event.data) as CtrlMessage;
+              if (msg.type === 'viewer-caps') {
+                if (msg.av1HwDecode && !viewerAv1Senders.has(viewerId) && videoTrack) {
+                  const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+                  if (videoSender) {
+                    await videoSender.replaceTrack(null).catch(() => {});
+                  }
+                  const sender = new Av1Sender({
+                    videoTrack,
+                    ctrlDc,
+                    videoDc,
+                    targetFps: config.fps,
+                    maxBitrateBps: baseMaxBitrateMbps * 1_000_000,
+                    onStats: (s) => {
+                      viewerAv1Stats.set(viewerId, s);
+                    },
+                  });
+                  viewerAv1Senders.set(viewerId, sender);
+                  activeMode.value = 'webcodecs-av1';
+                  await sender.start();
+                }
+                return;
+              }
+              viewerAv1Senders.get(viewerId)?.handleCtrlMessage(msg);
+            } catch {
+              // Ignore malformed ctrl messages
+            }
+          };
+        }
+
+        let unsubCandidates: Unsubscribe | null = null;
+        let unsubAnswer: Unsubscribe | null = null;
+        const cleanup = () => {
+          stopIceWatch();
+          unsubCandidates?.();
+          unsubAnswer?.();
+        };
+        viewerCleanups.set(viewerId, cleanup);
+        unsubscribers.push(cleanup);
+
+        for (const track of stream.getTracks()) {
+          pc.addTrack(track, stream);
+        }
+
+        applyVideoCodecPreferences(pc, webrtcFallbackCodec);
+
         const offer = await pc.createOffer();
         if (offer.sdp) {
           offer.sdp = injectVideoBitrateSdp(offer.sdp, sdpBitrateParams);
@@ -769,10 +870,48 @@ export const useStreamStore = defineStore('stream', () => {
           pc.localDescription?.sdp ?? offer.sdp ?? '',
           sdpBitrateParams,
         );
-        await set(child(viewerNodeRef, 'offer'), {
+        const offerJson = JSON.stringify({
+          type: pc.localDescription?.type ?? offer.type,
           sdp: offerSdp,
-          broadcastSessionId,
-        } satisfies OfferPayload);
+        });
+
+        if (!offerSdp || offerJson.length > MAX_OFFER_JSON_LENGTH) {
+          const msg = `Offer SDP không hợp lệ hoặc vượt ngưỡng ${MAX_OFFER_JSON_LENGTH} ký tự (path=${offerPath}, length=${offerJson.length}).`;
+          console.error('[Host]', msg);
+          errorMessage.value = msg;
+          cleanupViewerEntry(viewerId);
+          return;
+        }
+
+        try {
+          // Atomically replace old signaling fields and write the new offer together
+          await update(viewerNodeRef, {
+            offer: offerJson,
+            broadcastSessionId,
+            answer: null,
+            viewerCandidates: null,
+            broadcasterCandidates: null,
+          });
+        } catch (writeErr) {
+          const msg = `Ghi offer lên Firebase thất bại (path=${offerPath}, length=${offerJson.length}).`;
+          console.error('[Host]', msg, writeErr);
+          errorMessage.value = `${msg} ${writeErr instanceof Error ? writeErr.message : ''}`.trim();
+          cleanupViewerEntry(viewerId);
+          return;
+        }
+
+        if (
+          role.value !== 'broadcaster' ||
+          roomId.value !== targetRoomId ||
+          viewerPeers.get(viewerId) !== pc ||
+          isPeerClosed(pc)
+        ) {
+          return;
+        }
+
+        errorMessage.value = null;
+        unsubCandidates = attachRemoteCandidates();
+        await flushLocalCandidates();
 
         const answerRef = child(viewerNodeRef, 'answer');
         let answerHandled = false;
@@ -808,14 +947,18 @@ export const useStreamStore = defineStore('stream', () => {
               });
             }
           } catch (err) {
+            console.error(`[Host] Failed to apply answer for ${viewerId}:`, err);
             errorMessage.value =
               err instanceof Error ? err.message : 'Lỗi thiết lập kết nối P2P với người xem.';
           }
         });
       } catch (err) {
+        console.error(`[Host] Failed to negotiate offer (path=${offerPath}):`, err);
         cleanupViewerEntry(viewerId);
         void rebalancePeers();
         errorMessage.value = err instanceof Error ? err.message : 'Không thể tạo SDP Offer.';
+      } finally {
+        isNegotiating.delete(viewerId);
       }
     };
 
@@ -980,6 +1123,9 @@ export const useStreamStore = defineStore('stream', () => {
         activeOfferKey = '';
       }
       try {
+        console.log(
+          `[Viewer] Sending rejoinRequest room=${cleanId} viewer=${viewerId} resetSession=${resetSession}`,
+        );
         await update(myViewerRef, {
           viewerSessionId,
           rejoinRequest: now,
@@ -1011,12 +1157,12 @@ export const useStreamStore = defineStore('stream', () => {
         ICE_CHECKING_TIMEOUT_MS,
       );
 
-      const { flushRemoteCandidates, unsubCandidates } = bindTrickleIce(
+      const { flushRemoteCandidates, attachRemoteCandidates } = bindTrickleIce(
         pc,
         child(myViewerRef, 'viewerCandidates'),
         child(myViewerRef, 'broadcasterCandidates'),
       );
-      unsubCandidateListener = unsubCandidates;
+      unsubCandidateListener = attachRemoteCandidates();
 
       let ctrlDc: RTCDataChannel | null = null;
       let videoDc: RTCDataChannel | null = null;
@@ -1174,6 +1320,9 @@ export const useStreamStore = defineStore('stream', () => {
       if (role.value !== 'viewer' || roomId.value !== cleanId) return;
       if (!snap.exists()) {
         currentHostState = 'waiting';
+        hostState.value = 'waiting';
+        hasReceivedOffer.value = false;
+        waitingForOffer.value = false;
         liveSinceMs = null;
         cleanupCurrentPeer();
         status.value = 'connecting';
@@ -1184,41 +1333,63 @@ export const useStreamStore = defineStore('stream', () => {
       const data = snap.val() as {
         meta?: RoomMeta;
         hostState?: HostState;
+        hostHeartbeat?: number;
         broadcastSessionId?: string;
       };
 
       if (data.meta) {
         meta.value = data.meta;
       }
+      if (typeof data.hostHeartbeat === 'number') {
+        lastHostHeartbeat.value = data.hostHeartbeat;
+      }
 
       const nextHostState: HostState = data.hostState ?? (data.meta ? 'live' : 'waiting');
       const nextSessionId = data.broadcastSessionId ?? '';
+      const heartbeatRecent =
+        lastHostHeartbeat.value > 0 && Date.now() - lastHostHeartbeat.value <= HOST_HEARTBEAT_STALE_MS;
 
       if (nextHostState === 'ended') {
+        if (heartbeatRecent) {
+          // Host heartbeat is still fresh; wait briefly for host reconnect to restore 'live'
+          currentHostState = 'waiting';
+          hostState.value = 'waiting';
+          status.value = 'connecting';
+          return;
+        }
         currentHostState = 'ended';
+        hostState.value = 'ended';
+        hasReceivedOffer.value = false;
+        waitingForOffer.value = false;
         liveSinceMs = null;
         cleanupCurrentPeer();
         status.value = 'ended';
-        errorMessage.value = 'Người phát đã dừng chia sẻ màn hình.';
+        errorMessage.value = null;
         return;
       }
 
       if (nextHostState === 'live') {
         if (currentHostState !== 'live') {
           liveSinceMs = Date.now();
+          hasReceivedOffer.value = false;
+          waitingForOffer.value = false;
           errorMessage.value = null;
           status.value = 'connecting';
         }
         currentHostState = 'live';
+        hostState.value = 'live';
 
         if (nextSessionId && nextSessionId !== currentBroadcastSessionId) {
           currentBroadcastSessionId = nextSessionId;
           activeOfferKey = '';
+          hasReceivedOffer.value = false;
+          waitingForOffer.value = false;
           liveSinceMs = Date.now();
           rejoinBackoffCount = 0;
         }
       } else {
         currentHostState = 'waiting';
+        hostState.value = 'waiting';
         liveSinceMs = null;
         status.value = 'connecting';
       }
@@ -1235,6 +1406,8 @@ export const useStreamStore = defineStore('stream', () => {
       const offerKey = `${parsed.broadcastSessionId}:${parsed.sdp}`;
       if (offerKey === activeOfferKey) return;
       activeOfferKey = offerKey;
+      hasReceivedOffer.value = true;
+      waitingForOffer.value = false;
 
       void setupOfferPeer(parsed, roomMeta);
     });
@@ -1255,12 +1428,17 @@ export const useStreamStore = defineStore('stream', () => {
 
     watchdogTimer = setInterval(() => {
       if (role.value !== 'viewer' || roomId.value !== cleanId) return;
+      if (currentHostState === 'ended') return;
       if (currentHostState !== 'live' || liveSinceMs === null) return;
       if (isViewerHealthy()) {
         rejoinBackoffCount = 0;
+        waitingForOffer.value = false;
         return;
       }
       if (Date.now() - liveSinceMs >= WATCHDOG_STALL_MS) {
+        if (!hasReceivedOffer.value) {
+          waitingForOffer.value = true;
+        }
         void sendRejoinRequest(false);
       }
     }, WATCHDOG_INTERVAL_MS);
@@ -1297,6 +1475,10 @@ export const useStreamStore = defineStore('stream', () => {
   return {
     role,
     status,
+    hostState,
+    lastHostHeartbeat,
+    hasReceivedOffer,
+    waitingForOffer,
     iceState,
     roomId,
     meta,

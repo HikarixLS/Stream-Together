@@ -48,15 +48,29 @@ const shareUrl = computed(() => {
 
 const showIceBadge = computed(
   () =>
-    !hasMediaSignal.value ||
-    streamStore.status !== 'live' ||
-    (streamStore.isViewer &&
-      streamStore.iceState !== 'connected' &&
-      streamStore.iceState !== 'completed'),
+    !isHostEnded.value &&
+    (!hasMediaSignal.value ||
+      streamStore.status !== 'live' ||
+      (streamStore.isViewer &&
+        streamStore.iceState !== 'connected' &&
+        streamStore.iceState !== 'completed')),
 );
 
+const isHostEnded = computed(() => {
+  if (!streamStore.isViewer) return false;
+  if (streamStore.hostState !== 'ended') return false;
+  if (!streamStore.lastHostHeartbeat) return true;
+  return Date.now() - streamStore.lastHostHeartbeat > 15000;
+});
+
 const waitingMessage = computed(() => {
+  if (isHostEnded.value) {
+    return 'Chủ phòng đã kết thúc phiên phát — đang tự động chờ phát lại...';
+  }
   if (streamStore.errorMessage) return streamStore.errorMessage;
+  if (streamStore.isViewer && streamStore.hostState === 'live' && streamStore.waitingForOffer && !streamStore.hasReceivedOffer) {
+    return 'Chủ phòng đang chuẩn bị tín hiệu (chưa có offer)...';
+  }
   if (streamStore.status === 'connecting' || !hasMediaSignal.value) {
     if (streamStore.iceState === 'failed' || streamStore.iceState === 'disconnected') {
       return 'Kết nối bị gián đoạn hoặc không thể vượt NAT. Hệ thống đang tự kết nối lại qua Cloudflare TURN...';
@@ -196,7 +210,7 @@ async function toggleFullscreen(): Promise<void> {
 }
 
 async function handleExit(): Promise<void> {
-  await streamStore.stopStream();
+  await streamStore.stopStream(true);
   await router.push('/');
 }
 
@@ -244,7 +258,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  void streamStore.stopStream();
+  void streamStore.stopStream(!streamStore.isBroadcaster);
 });
 </script>
 
@@ -266,7 +280,13 @@ onBeforeUnmount(() => {
               streamStore.status === 'live' ? 'animate-pulse bg-rose-500' : 'bg-zinc-500',
             ]"
           ></span>
-          {{ streamStore.status === 'live' ? 'LIVE' : 'ĐANG KẾT NỐI' }}
+          {{
+            streamStore.status === 'live'
+              ? 'LIVE'
+              : isHostEnded || streamStore.status === 'ended'
+                ? 'ĐÃ KẾT THÚC'
+                : 'ĐANG KẾT NỐI'
+          }}
         </span>
 
         <span
@@ -491,6 +511,13 @@ onBeforeUnmount(() => {
               ? 'Chờ người xem kết nối để đo phần cứng...'
               : 'Đang chờ luồng truyền tải WebRTC...'
           }}
+        </p>
+
+        <p
+          v-if="streamStore.isBroadcaster && streamStore.errorMessage"
+          class="mt-2 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] text-rose-200"
+        >
+          {{ streamStore.errorMessage }}
         </p>
       </div>
 
