@@ -35,15 +35,20 @@ test('sortCodecPreferences prioritizes h265 profile-id=1, other h265, h264 fallb
 });
 
 test('getVideoBitrateSdpParams and calculateBalancedBitrateMbps scale properly', () => {
-  assert.deepEqual(getVideoBitrateSdpParams(120, 100), {
-    minKbps: 2500,
-    startKbps: 10000,
-    maxKbps: 100000,
-  });
-  assert.deepEqual(getVideoBitrateSdpParams(60, 50), {
+  assert.deepEqual(getVideoBitrateSdpParams(60, 100), {
     minKbps: 1500,
     startKbps: 6000,
-    maxKbps: 50000,
+    maxKbps: 100000,
+  });
+  assert.deepEqual(getVideoBitrateSdpParams(30, 50), {
+    minKbps: 1000,
+    startKbps: 4000,
+    maxKbps: 100000,
+  });
+  assert.deepEqual(getVideoBitrateSdpParams(120, 100), {
+    minKbps: 1500,
+    startKbps: 6000,
+    maxKbps: 100000,
   });
 
   assert.equal(calculateBalancedBitrateMbps(100, 1), 100);
@@ -124,8 +129,8 @@ test('classifyHwAccel and extractStatsFromReport classify GPU/CPU, filter isRemo
       kind: 'video',
       codecId: 'codec-h265',
       bytesSent: 3_500_000,
-      framesEncoded: 120,
-      framesPerSecond: 120,
+      framesEncoded: 60,
+      framesPerSecond: 60,
       frameWidth: 1920,
       frameHeight: 1080,
       encoderImplementation: 'MediaFoundationVideoEncodeAccelerator',
@@ -150,7 +155,7 @@ test('classifyHwAccel and extractStatsFromReport classify GPU/CPU, filter isRemo
 
   assert.equal(snapshot.acceleration, 'GPU');
   assert.equal(snapshot.actualCodec, 'HEVC (H.265)');
-  assert.equal(snapshot.actualFps, 120);
+  assert.equal(snapshot.actualFps, 60);
   assert.equal(snapshot.actualBitrateMbps, 10);
   assert.equal(snapshot.actualResolution, '1920x1080');
   assert.equal(snapshot.rttMs, 8);

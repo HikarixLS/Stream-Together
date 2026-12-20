@@ -1,288 +1,109 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { ref } from 'vue';
 import { useRouter } from 'vue-router';
-import { extractRoomId, useStreamStore } from '../stores/useStreamStore';
 import {
-  DEFAULT_MAX_BITRATE_MBPS,
-  getAvailableVideoCodecs,
-  sanitizeCustomRoomId,
-  supportsScreenCapture,
-  type MaxBitrateMbps,
-  type StreamFps,
-  type VideoCodecChoice,
-} from '../utils/webrtc';
+  extractRoomId,
+  generateRoomId,
+  setHostRoomFlag,
+} from '../stores/useStreamStore';
+import { isValidCustomRoomId, sanitizeCustomRoomId } from '../utils/webrtc';
 
 const router = useRouter();
-const streamStore = useStreamStore();
-
-const canBroadcast = supportsScreenCapture();
-const availableCodecs = getAvailableVideoCodecs();
-
-const fps = ref<StreamFps>(60);
-const maxBitrateMbps = ref<MaxBitrateMbps>(DEFAULT_MAX_BITRATE_MBPS);
-const selectedCodec = ref<VideoCodecChoice>('auto');
-const captureAudio = ref<boolean>(true);
-const customRoomId = ref<string>('');
-
-const joinInput = ref<string>('');
-const starting = ref<boolean>(false);
+const roomInput = ref<string>('');
 const uiError = ref<string | null>(null);
 
-const selectedCodecOption = computed(
-  () => availableCodecs.find((c) => c.codec === selectedCodec.value) ?? availableCodecs[0],
-);
-
-function handleCustomRoomInput(event: Event): void {
-  const input = event.target as HTMLInputElement;
-  if ('isComposing' in event && (event as InputEvent).isComposing) return;
-  const normalized = sanitizeCustomRoomId(input.value);
-  customRoomId.value = normalized;
-  if (input.value !== normalized) {
-    input.value = normalized;
-  }
-}
-
-async function handleStartBroadcast(): Promise<void> {
-  if (starting.value) return;
+function handleCreateRoom(): void {
   uiError.value = null;
-  starting.value = true;
-  try {
-    const newRoomId = await streamStore.startBroadcast({
-      codec: selectedCodec.value,
-      fps: fps.value,
-      maxBitrateMbps: maxBitrateMbps.value,
-      captureAudio: captureAudio.value,
-      customRoomId: customRoomId.value || undefined,
-    });
-    await router.push(`/room/${newRoomId}`);
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'NotAllowedError') {
-      uiError.value = 'Bạn đã hủy chọn cửa sổ/màn hình chia sẻ.';
-    } else {
-      uiError.value = err instanceof Error ? err.message : 'Không thể bắt đầu chia sẻ màn hình.';
+  const trimmed = roomInput.value.trim();
+  let targetId = '';
+
+  if (!trimmed) {
+    targetId = generateRoomId();
+  } else {
+    const normalized = sanitizeCustomRoomId(trimmed);
+    if (!isValidCustomRoomId(normalized)) {
+      uiError.value = 'Mã phòng phải dài 4–20 ký tự, chỉ gồm chữ thường a-z, số 0-9 và dấu gạch ngang (-).';
+      return;
     }
-  } finally {
-    starting.value = false;
+    targetId = normalized;
   }
+
+  setHostRoomFlag(targetId);
+  void router.push(`/room/${targetId}`);
 }
 
-async function handleJoinRoom(): Promise<void> {
+function handleJoinRoom(): void {
   uiError.value = null;
-  const parsedId = extractRoomId(joinInput.value);
-  if (!parsedId) {
-    uiError.value = 'Vui lòng nhập mã phòng hoặc dán đường dẫn phòng hợp lệ.';
+  const trimmed = roomInput.value.trim();
+  const parsedId = extractRoomId(trimmed);
+  if (!parsedId || !isValidCustomRoomId(parsedId)) {
+    uiError.value = 'Vui lòng nhập mã phòng hợp lệ (4–20 ký tự) hoặc dán đường dẫn phòng.';
     return;
   }
-  await router.push(`/room/${parsedId}`);
+  void router.push(`/room/${parsedId}`);
 }
 </script>
 
 <template>
-  <main class="mx-auto flex min-h-screen w-full max-w-4xl flex-col justify-center gap-6 px-4 py-8 sm:px-6">
-    <header class="flex flex-col gap-2">
-      <div class="flex items-center gap-3">
-        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-lg shadow-indigo-600/25">
-          <svg class="h-5 w-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M8 5.14v14l11-7-11-7z" />
-          </svg>
-        </div>
-        <div>
-          <h1 class="text-2xl font-bold tracking-tight text-zinc-50">Stream Together</h1>
-          <p class="text-sm text-zinc-400">
-            Chia sẻ màn hình &amp; âm thanh hệ thống qua WebRTC (P2P / Cloudflare TURN)
-          </p>
-        </div>
+  <main class="mx-auto flex min-h-screen w-full max-w-md flex-col justify-center gap-6 px-4 py-10">
+    <header class="flex items-center gap-3">
+      <div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-lg shadow-indigo-600/25">
+        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M8 5.14v14l11-7-11-7z" />
+        </svg>
+      </div>
+      <div>
+        <h1 class="text-2xl font-bold tracking-tight text-zinc-50">Stream Together</h1>
+        <p class="text-xs text-zinc-400">
+          Chia sẻ màn hình qua WebRTC (P2P / Cloudflare TURN)
+        </p>
       </div>
     </header>
 
-    <div
-      v-if="uiError"
-      role="alert"
-      class="rounded-xl border border-rose-500/40 bg-rose-950/50 px-4 py-3 text-sm text-rose-200"
-    >
-      {{ uiError }}
-    </div>
-
-    <div class="grid gap-6 md:grid-cols-2">
-      <section
-        v-if="canBroadcast"
-        class="flex flex-col justify-between gap-5 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5 sm:p-6"
+    <section class="space-y-4 rounded-2xl border border-zinc-800 bg-zinc-900/75 p-5 sm:p-6">
+      <div
+        v-if="uiError"
+        role="alert"
+        class="rounded-xl border border-rose-500/40 bg-rose-950/60 px-3.5 py-2.5 text-xs text-rose-200"
       >
-        <div class="space-y-5">
-          <div>
-            <h2 class="text-lg font-semibold text-zinc-50">Tạo phòng phát màn hình</h2>
-            <p class="mt-0.5 text-xs text-zinc-400">
-              Ưu tiên truyền P2P trực tiếp tới người xem, tự động qua Cloudflare TURN khi bị chặn NAT.
-            </p>
-          </div>
+        {{ uiError }}
+      </div>
 
-          <div class="space-y-1.5">
-            <label for="custom-room-input" class="block text-xs font-medium text-zinc-300">
-              Mã phòng tùy chỉnh (để trống sẽ tạo ngẫu nhiên)
-            </label>
-            <input
-              id="custom-room-input"
-              :value="customRoomId"
-              type="text"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="vd: phong-game, hikari123"
-              class="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-indigo-500"
-              @input="handleCustomRoomInput"
-              @compositionend="handleCustomRoomInput"
-            />
-            <p class="px-1 text-[11px] text-zinc-500">
-              Chỉ giữ a-z, 0-9 và dấu gạch ngang (-), độ dài 4–20 ký tự.
-            </p>
-          </div>
-
-          <div class="grid gap-4 sm:grid-cols-2">
-            <div class="space-y-1.5">
-              <span class="block text-xs font-medium text-zinc-300">Tốc độ khung hình</span>
-              <div class="grid grid-cols-2 gap-1.5 rounded-xl bg-zinc-950 p-1">
-                <button
-                  v-for="rate in ([60, 120] as const)"
-                  :key="rate"
-                  type="button"
-                  :class="[
-                    'cursor-pointer rounded-lg py-1.5 text-xs font-semibold transition',
-                    fps === rate
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-zinc-400 hover:text-zinc-200',
-                  ]"
-                  @click="fps = rate"
-                >
-                  {{ rate }} FPS
-                </button>
-              </div>
-              <p class="px-1 text-[11px] text-zinc-500">120 FPS khuyến nghị 1080p</p>
-            </div>
-
-            <div class="space-y-1.5">
-              <span class="block text-xs font-medium text-zinc-300">Bitrate tối đa</span>
-              <div class="grid grid-cols-3 gap-1.5 rounded-xl bg-zinc-950 p-1">
-                <button
-                  v-for="cap in ([30, 50, 100] as const)"
-                  :key="cap"
-                  type="button"
-                  :class="[
-                    'cursor-pointer rounded-lg py-1.5 text-xs font-semibold transition',
-                    maxBitrateMbps === cap
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-zinc-400 hover:text-zinc-200',
-                  ]"
-                  @click="maxBitrateMbps = cap"
-                >
-                  {{ cap }} Mbps
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div class="space-y-2">
-            <span class="block text-xs font-medium text-zinc-300">Codec Video (tự fallback H.264)</span>
-            <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
-              <button
-                v-for="item in availableCodecs"
-                :key="item.codec"
-                type="button"
-                :class="[
-                  'cursor-pointer rounded-xl border px-3 py-2 text-xs font-semibold transition',
-                  selectedCodec === item.codec
-                    ? 'border-indigo-500 bg-indigo-600/20 text-indigo-200'
-                    : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200',
-                ]"
-                @click="selectedCodec = item.codec"
-              >
-                {{ item.label }}
-              </button>
-            </div>
-            <p class="rounded-lg bg-zinc-950/80 px-3 py-2 text-xs leading-relaxed text-zinc-400">
-              {{ selectedCodecOption.note }}
-            </p>
-          </div>
-
-          <div class="space-y-2">
-            <label class="flex cursor-pointer items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5">
-              <div>
-                <span class="block text-sm font-medium text-zinc-200">Chia sẻ âm thanh hệ thống / cửa sổ</span>
-                <span class="block text-xs text-zinc-500">Tắt bộ lọc thoại &amp; cô lập âm thanh ứng dụng</span>
-              </div>
-              <input
-                v-model="captureAudio"
-                type="checkbox"
-                class="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-indigo-600"
-              />
-            </label>
-            <p class="px-1 text-xs leading-relaxed text-zinc-400">
-              Mẹo: Chọn chia sẻ theo Cửa sổ (Window) hoặc Thẻ (Tab) thay vì Toàn màn hình để tự động lọc bỏ tiếng Discord/YouTube bên ngoài.
-            </p>
-          </div>
-
-          <p class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-xs leading-relaxed text-zinc-400">
-            Độ phân giải gốc được giữ nguyên (chống tụt 320x180) và trần bitrate lên tới 100 Mbps.
+      <form class="space-y-4" @submit.prevent="handleJoinRoom">
+        <div class="space-y-1.5">
+          <label for="room-input" class="block text-xs font-medium text-zinc-300">
+            Mã phòng
+          </label>
+          <input
+            id="room-input"
+            v-model="roomInput"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Nhập mã (4–20 ký tự) hoặc để trống để tạo ngẫu nhiên"
+            class="h-11 w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-indigo-500"
+          />
+          <p class="px-1 text-[11px] text-zinc-500">
+            Chỉ gồm a-z, 0-9 và dấu gạch ngang (-), độ dài 4–20 ký tự.
           </p>
         </div>
 
-        <button
-          type="button"
-          :disabled="starting"
-          class="w-full cursor-pointer rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-indigo-600/20 transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-60"
-          @click="handleStartBroadcast"
-        >
-          {{ starting ? 'Đang khởi tạo phòng...' : 'Bắt đầu chia sẻ màn hình' }}
-        </button>
-      </section>
-
-      <section
-        v-else
-        class="flex flex-col justify-center gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 text-sm text-zinc-300 sm:p-6"
-      >
-        <h2 class="text-base font-semibold text-zinc-100">Chế độ người xem trên thiết bị di động</h2>
-        <p class="leading-relaxed text-zinc-400">
-          Trình duyệt trên iOS/iPadOS Safari không hỗ trợ API chia sẻ màn hình (<code class="text-zinc-200">getDisplayMedia</code>).
-          Bạn vẫn có thể nhập mã phòng hoặc mở trực tiếp link mời để xem stream chất lượng cao.
-        </p>
-      </section>
-
-      <section class="flex flex-col justify-between gap-5 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5 sm:p-6">
-        <div class="space-y-4">
-          <div>
-            <h2 class="text-lg font-semibold text-zinc-50">Tham gia phòng xem</h2>
-            <p class="mt-0.5 text-xs text-zinc-400">
-              Dán mã phòng hoặc toàn bộ link phòng được gửi từ người phát.
-            </p>
-          </div>
-
-          <form class="space-y-3" @submit.prevent="handleJoinRoom">
-            <label for="room-input" class="block text-xs font-medium text-zinc-300">
-              Mã phòng hoặc URL phòng
-            </label>
-            <input
-              id="room-input"
-              v-model="joinInput"
-              type="text"
-              autocomplete="off"
-              placeholder="Ví dụ: a8k2p9 hoặc https://.../#/room/a8k2p9"
-              class="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-indigo-500"
-            />
-            <button
-              type="submit"
-              class="w-full cursor-pointer rounded-xl bg-zinc-100 px-4 py-3 text-sm font-semibold text-zinc-950 transition hover:bg-white active:scale-[0.99]"
-            >
-              Vào phòng xem
-            </button>
-          </form>
+        <div class="grid grid-cols-2 gap-3">
+          <button
+            type="button"
+            class="h-11 cursor-pointer rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white shadow-lg shadow-indigo-600/20 transition hover:bg-indigo-500 active:scale-[0.99]"
+            @click="handleCreateRoom"
+          >
+            Tạo phòng
+          </button>
+          <button
+            type="submit"
+            class="h-11 cursor-pointer rounded-xl bg-zinc-100 px-4 text-sm font-semibold text-zinc-950 transition hover:bg-white active:scale-[0.99]"
+          >
+            Vào phòng
+          </button>
         </div>
-
-        <div class="rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-4 text-xs leading-relaxed text-zinc-400">
-          <p class="font-medium text-zinc-300">Lưu ý tương thích thiết bị:</p>
-          <p class="mt-1">
-            Nếu có người xem dùng iPhone, iPad hoặc Mac chip M1/M2 qua Safari, người phát hãy chọn codec
-            <strong class="text-zinc-200">H.264</strong> để giải mã phần cứng ổn định.
-          </p>
-        </div>
-      </section>
-    </div>
+      </form>
+    </section>
   </main>
 </template>

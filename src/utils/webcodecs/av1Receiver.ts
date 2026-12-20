@@ -38,7 +38,6 @@ const KEYFRAME_REQ_COOLDOWN_MS = 400;
 export async function probeAv1HwDecoder(
   width = 1920,
   height = 1080,
-  fps = 60,
 ): Promise<boolean> {
   if (typeof VideoDecoder === 'undefined') return false;
   try {
@@ -51,7 +50,7 @@ export async function probeAv1HwDecoder(
     });
     if (res.supported) return true;
     const high = await VideoDecoder.isConfigSupported({
-      codec: fps >= 120 ? 'av01.0.12H.08' : 'av01.0.12M.08',
+      codec: 'av01.0.12M.08',
       codedWidth: width,
       codedHeight: height,
       hardwareAcceleration: 'prefer-hardware',

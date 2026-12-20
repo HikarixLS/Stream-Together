@@ -18,16 +18,16 @@ import { db } from '../config/firebase';
 import {
   applyVideoCodecPreferences,
   applyVideoSenderTuning,
-  calculateBalancedBitrateMbps,
   createPeerConnection,
   createTurnFallbackIceWatchdog,
+  DEFAULT_MAX_BITRATE_BPS,
   DEFAULT_MAX_BITRATE_MBPS,
   fetchIceServers,
   getVideoBitrateSdpParams,
   ICE_CHECKING_TIMEOUT_MS,
   injectVideoBitrateSdp,
   isValidCustomRoomId,
-  type MaxBitrateMbps,
+  normalizeStreamFps,
   type StreamFps,
   type StreamMode,
   type VideoCodecChoice,
@@ -49,16 +49,14 @@ export interface RoomMeta {
   roomId: string;
   codec: VideoCodecChoice;
   fps: StreamFps;
-  maxBitrateMbps: MaxBitrateMbps | number;
+  maxBitrateMbps: number;
 }
 
 export interface BroadcastConfig {
   codec: VideoCodecChoice;
   fps: StreamFps;
-  maxBitrateMbps?: MaxBitrateMbps;
   captureAudio: boolean;
   customRoomId?: string;
-  reuseActiveRoom?: boolean;
 }
 
 interface IsolatedAudioTrackConstraints extends MediaTrackConstraints {
@@ -84,7 +82,7 @@ interface OfferPayload {
 const ROOM_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const HOST_HEARTBEAT_MS = 5000;
 const WATCHDOG_INTERVAL_MS = 2500;
-const WATCHDOG_STALL_MS = 6000;
+const WATCHDOG_STALL_MS = 5000;
 const HOST_HEARTBEAT_STALE_MS = 15000;
 const MAX_OFFER_JSON_LENGTH = 50000;
 const REJOIN_MIN_COOLDOWN_MS = 3000;
@@ -100,15 +98,80 @@ function randomId(length: number): string {
   return out;
 }
 
+export function generateRoomId(): string {
+  return randomId(6);
+}
+
+export function getHostRoomFlagKey(roomId: string): string {
+  return `st-host-${roomId.trim().toLowerCase()}`;
+}
+
+export function setHostRoomFlag(roomId: string): void {
+  try {
+    sessionStorage.setItem(getHostRoomFlagKey(roomId), '1');
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function isHostRoomFlag(roomId: string): boolean {
+  try {
+    return sessionStorage.getItem(getHostRoomFlagKey(roomId)) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function getOrCreateViewerId(roomId: string): string {
+  const key = `st-viewer-${roomId}`;
+  try {
+    const existing = sessionStorage.getItem(key);
+    if (existing && /^[a-z0-9]{6,16}$/.test(existing)) {
+      return existing;
+    }
+    const created = randomId(8);
+    sessionStorage.setItem(key, created);
+    return created;
+  } catch {
+    return randomId(8);
+  }
+}
+
 function isPeerClosed(pc: RTCPeerConnection): boolean {
   return pc.signalingState === 'closed';
+}
+
+function normalizeMeta(raw: unknown, fallbackRoomId: string): RoomMeta | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as { roomId?: unknown; codec?: unknown; fps?: unknown };
+  const rawCodec = typeof obj.codec === 'string' ? obj.codec.toLowerCase() : 'auto';
+  const codec: VideoCodecChoice =
+    rawCodec === 'h265' || rawCodec === 'hevc'
+      ? 'h265'
+      : rawCodec === 'h264'
+        ? 'h264'
+        : rawCodec === 'av1'
+          ? 'av1'
+          : rawCodec === 'vp9'
+            ? 'vp9'
+            : 'auto';
+  return {
+    roomId: typeof obj.roomId === 'string' && obj.roomId ? obj.roomId : fallbackRoomId,
+    codec,
+    fps: normalizeStreamFps(obj.fps),
+    maxBitrateMbps: DEFAULT_MAX_BITRATE_MBPS,
+  };
 }
 
 function parseOfferPayload(val: unknown, fallbackSessionId: string): OfferPayload | null {
   if (typeof val === 'string' && val) {
     if (val.trimStart().startsWith('{')) {
       try {
-        const parsed = JSON.parse(val) as { type?: unknown; sdp?: unknown; broadcastSessionId?: unknown };
+        const parsed = JSON.parse(val) as {
+          type?: unknown;
+          sdp?: unknown;
+          broadcastSessionId?: unknown;
+        };
         if (typeof parsed.sdp === 'string' && parsed.sdp) {
           return {
             sdp: parsed.sdp,
@@ -152,7 +215,7 @@ export const useStreamStore = defineStore('stream', () => {
   const hostState = ref<HostState>('waiting');
   const lastHostHeartbeat = ref<number>(0);
   const hasReceivedOffer = ref<boolean>(false);
-  const waitingForOffer = ref<boolean>(false);
+  const hasBroadcastOnce = ref<boolean>(false);
   const iceState = ref<string>('new');
   const roomId = ref<string>('');
   const meta = ref<RoomMeta | null>(null);
@@ -171,6 +234,11 @@ export const useStreamStore = defineStore('stream', () => {
   const viewerPeers = new Map<string, RTCPeerConnection>();
   const viewerAv1Senders = new Map<string, Av1Sender>();
   const viewerAv1Stats = new Map<string, Av1SenderStats>();
+  const viewerCleanups = new Map<string, () => void>();
+  const handledViewerSession = new Map<string, string>();
+  const handledRejoinTs = new Map<string, number>();
+  const isNegotiating = new Set<string>();
+  const negotiationIds = new Map<string, number>();
 
   let viewerPc: RTCPeerConnection | null = null;
   let av1Receiver: Av1Receiver | null = null;
@@ -183,6 +251,16 @@ export const useStreamStore = defineStore('stream', () => {
   let windowCleanups: Array<() => void> = [];
   let activeDisconnectRef: ReturnType<typeof dbRef> | null = null;
   let activeHostRoomRef: ReturnType<typeof dbRef> | null = null;
+  let activeHostRoomId = '';
+  let activeBroadcastSessionId = '';
+  let hostIceServers: RTCIceServer[] | null = null;
+  let hostCanWebCodecsAv1 = false;
+  let hostFallbackCodec: VideoCodecChoice = 'auto';
+  let hostTargetFps: StreamFps = 60;
+  let hostVideoTrack: MediaStreamTrack | null = null;
+  let hostTrackEndedListener: (() => void) | null = null;
+  let hostNegotiationSeq = 0;
+
   let statsTimer: ReturnType<typeof setInterval> | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let watchdogTimer: ReturnType<typeof setInterval> | null = null;
@@ -314,7 +392,10 @@ export const useStreamStore = defineStore('stream', () => {
     pc: RTCPeerConnection,
     localCandidatesRef: ReturnType<typeof dbRef>,
     remoteCandidatesRef: ReturnType<typeof dbRef>,
-    options?: { bufferLocalUntilFlush?: boolean },
+    options?: {
+      bufferLocalUntilFlush?: boolean;
+      isStale?: () => boolean;
+    },
   ): {
     flushLocalCandidates: () => Promise<void>;
     flushRemoteCandidates: () => Promise<void>;
@@ -324,6 +405,7 @@ export const useStreamStore = defineStore('stream', () => {
     const pendingRemoteCandidates: RTCIceCandidateInit[] = [];
     let localReady = !options?.bufferLocalUntilFlush;
     let remoteReady = false;
+    const isStale = options?.isStale ?? (() => false);
 
     const pushLocalCandidate = (json: string): Promise<void> =>
       push(localCandidatesRef, json)
@@ -333,7 +415,7 @@ export const useStreamStore = defineStore('stream', () => {
         });
 
     pc.onicecandidate = (event) => {
-      if (!event.candidate || isPeerClosed(pc)) return;
+      if (!event.candidate || isPeerClosed(pc) || isStale()) return;
       const json = JSON.stringify(event.candidate.toJSON());
       if (!localReady) {
         pendingLocalCandidates.push(json);
@@ -346,13 +428,13 @@ export const useStreamStore = defineStore('stream', () => {
       localReady = true;
       const buffered = pendingLocalCandidates.splice(0, pendingLocalCandidates.length);
       for (const json of buffered) {
-        if (isPeerClosed(pc)) break;
+        if (isPeerClosed(pc) || isStale()) break;
         await pushLocalCandidate(json);
       }
     };
 
     const addCandidateSafe = async (candidateInit: RTCIceCandidateInit): Promise<void> => {
-      if (isPeerClosed(pc)) return;
+      if (isPeerClosed(pc) || isStale()) return;
       try {
         await pc.addIceCandidate(new RTCIceCandidate(candidateInit));
       } catch {
@@ -363,7 +445,7 @@ export const useStreamStore = defineStore('stream', () => {
     const attachRemoteCandidates = (): Unsubscribe =>
       onChildAdded(remoteCandidatesRef, (snap) => {
         const raw = snap.val();
-        if (typeof raw !== 'string' || !raw || isPeerClosed(pc)) return;
+        if (typeof raw !== 'string' || !raw || isPeerClosed(pc) || isStale()) return;
         try {
           const parsed = JSON.parse(raw) as RTCIceCandidateInit;
           if (!remoteReady || !pc.remoteDescription) {
@@ -378,7 +460,7 @@ export const useStreamStore = defineStore('stream', () => {
 
     const flushRemoteCandidates = async (): Promise<void> => {
       remoteReady = true;
-      while (pendingRemoteCandidates.length > 0 && !isPeerClosed(pc)) {
+      while (pendingRemoteCandidates.length > 0 && !isPeerClosed(pc) && !isStale()) {
         const next = pendingRemoteCandidates.shift();
         if (next) {
           await addCandidateSafe(next);
@@ -398,6 +480,70 @@ export const useStreamStore = defineStore('stream', () => {
     pc.close();
   }
 
+  function syncBroadcasterIceState(): void {
+    if (role.value !== 'broadcaster') return;
+    const states = [...viewerPeers.values()].map((peer) => peer.iceConnectionState);
+    if (states.some((s) => s === 'completed')) iceState.value = 'completed';
+    else if (states.some((s) => s === 'connected')) iceState.value = 'connected';
+    else if (states.some((s) => s === 'checking')) iceState.value = 'checking';
+    else if (states.length > 0) iceState.value = states[0];
+    else iceState.value = 'new';
+  }
+
+  function cleanupViewerEntry(viewerId: string): void {
+    viewerCleanups.get(viewerId)?.();
+    viewerCleanups.delete(viewerId);
+    const av1Sender = viewerAv1Senders.get(viewerId);
+    if (av1Sender) {
+      av1Sender.dispose();
+      viewerAv1Senders.delete(viewerId);
+    }
+    viewerAv1Stats.delete(viewerId);
+    const pc = viewerPeers.get(viewerId);
+    if (pc) {
+      closePeer(pc);
+      viewerPeers.delete(viewerId);
+    }
+    syncBroadcasterIceState();
+  }
+
+  function disposeHostMediaAndPeers(): void {
+    if (hostVideoTrack && hostTrackEndedListener) {
+      hostVideoTrack.removeEventListener('ended', hostTrackEndedListener);
+    }
+    hostVideoTrack = null;
+    hostTrackEndedListener = null;
+
+    for (const id of [...viewerCleanups.keys()]) {
+      cleanupViewerEntry(id);
+    }
+    for (const sender of viewerAv1Senders.values()) {
+      sender.dispose();
+    }
+    viewerAv1Senders.clear();
+    viewerAv1Stats.clear();
+
+    for (const pc of viewerPeers.values()) {
+      closePeer(pc);
+    }
+    viewerPeers.clear();
+
+    handledViewerSession.clear();
+    handledRejoinTs.clear();
+    isNegotiating.clear();
+    negotiationIds.clear();
+    activeBroadcastSessionId = '';
+    iceState.value = 'new';
+    activeMode.value = 'webrtc';
+
+    if (localStream.value) {
+      for (const track of localStream.value.getTracks()) {
+        track.stop();
+      }
+      localStream.value = null;
+    }
+  }
+
   function clearTimers(): void {
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
@@ -415,7 +561,7 @@ export const useStreamStore = defineStore('stream', () => {
     stopIceCheckingWatchdog = null;
   }
 
-  function clearListenersAndPeers(keepLocalStream = false): void {
+  function clearListenersAndPeers(): void {
     stopStatsPolling();
     clearTimers();
 
@@ -425,11 +571,7 @@ export const useStreamStore = defineStore('stream', () => {
     for (const unsub of unsubscribers) unsub();
     unsubscribers = [];
 
-    for (const sender of viewerAv1Senders.values()) {
-      sender.dispose();
-    }
-    viewerAv1Senders.clear();
-    viewerAv1Stats.clear();
+    disposeHostMediaAndPeers();
 
     if (av1Receiver) {
       av1Receiver.dispose();
@@ -437,26 +579,11 @@ export const useStreamStore = defineStore('stream', () => {
     }
     latestAv1ReceiverStats = null;
 
-    for (const pc of viewerPeers.values()) {
-      closePeer(pc);
-    }
-    viewerPeers.clear();
-    viewerCount.value = 0;
-
     if (viewerPc) {
       closePeer(viewerPc);
       viewerPc = null;
     }
-    iceState.value = 'new';
-    activeMode.value = 'webrtc';
-
-    if (!keepLocalStream && localStream.value) {
-      for (const track of localStream.value.getTracks()) {
-        track.onended = null;
-        track.stop();
-      }
-      localStream.value = null;
-    }
+    viewerCount.value = 0;
 
     if (remoteStream.value) {
       for (const track of remoteStream.value.getTracks()) {
@@ -471,6 +598,25 @@ export const useStreamStore = defineStore('stream', () => {
       }
       remoteAudioStream.value = null;
     }
+  }
+
+  async function clearViewerSignalingFields(hostRef: ReturnType<typeof dbRef>): Promise<Record<string, unknown>> {
+    const updates: Record<string, unknown> = {};
+    try {
+      const viewersSnap = await get(child(hostRef, 'viewers'));
+      if (viewersSnap.exists()) {
+        const viewersVal = viewersSnap.val() as Record<string, unknown>;
+        for (const vId of Object.keys(viewersVal)) {
+          updates[`viewers/${vId}/offer`] = null;
+          updates[`viewers/${vId}/answer`] = null;
+          updates[`viewers/${vId}/broadcasterCandidates`] = null;
+          updates[`viewers/${vId}/viewerCandidates`] = null;
+        }
+      }
+    } catch {
+      // Best-effort cleanup of viewer signaling nodes
+    }
+    return updates;
   }
 
   async function cleanupFirebaseNode(markHostEnded = true): Promise<void> {
@@ -491,6 +637,7 @@ export const useStreamStore = defineStore('stream', () => {
 
     const hostRef = activeHostRoomRef;
     activeHostRoomRef = null;
+    activeHostRoomId = '';
     if (hostRef) {
       try {
         await onDisconnect(hostRef).cancel();
@@ -499,21 +646,8 @@ export const useStreamStore = defineStore('stream', () => {
       }
       if (!markHostEnded) return;
 
-      const updates: Record<string, unknown> = { hostState: 'ended' };
-      try {
-        const viewersSnap = await get(child(hostRef, 'viewers'));
-        if (viewersSnap.exists()) {
-          const viewersVal = viewersSnap.val() as Record<string, unknown>;
-          for (const vId of Object.keys(viewersVal)) {
-            updates[`viewers/${vId}/offer`] = null;
-            updates[`viewers/${vId}/answer`] = null;
-            updates[`viewers/${vId}/broadcasterCandidates`] = null;
-            updates[`viewers/${vId}/viewerCandidates`] = null;
-          }
-        }
-      } catch {
-        // Best-effort cleanup of viewer signaling nodes
-      }
+      const updates = await clearViewerSignalingFields(hostRef);
+      updates.hostState = 'ended';
       try {
         await update(hostRef, updates);
       } catch {
@@ -523,145 +657,327 @@ export const useStreamStore = defineStore('stream', () => {
   }
 
   async function stopStream(markHostEnded = true): Promise<void> {
-    clearListenersAndPeers(false);
+    clearListenersAndPeers();
     await cleanupFirebaseNode(markHostEnded);
     role.value = 'idle';
     status.value = 'idle';
     hostState.value = 'waiting';
     lastHostHeartbeat.value = 0;
     hasReceivedOffer.value = false;
-    waitingForOffer.value = false;
+    hasBroadcastOnce.value = false;
     roomId.value = '';
     meta.value = null;
     errorMessage.value = null;
   }
 
-  async function startBroadcast(config: BroadcastConfig): Promise<string> {
-    const rawCustomId = config.customRoomId?.trim() ?? '';
-    if (rawCustomId && !isValidCustomRoomId(rawCustomId)) {
-      throw new Error(
-        'Mã phòng tùy chỉnh phải dài 4–20 ký tự, chỉ gồm chữ thường a-z, số 0-9 và dấu gạch ngang (-).',
-      );
+  async function connectViewerPeer(viewerId: string, sessionId: string): Promise<void> {
+    const roomRef = activeHostRoomRef;
+    const stream = localStream.value;
+    if (
+      role.value !== 'broadcaster' ||
+      hostState.value !== 'live' ||
+      !roomRef ||
+      !stream ||
+      !hostIceServers ||
+      activeBroadcastSessionId !== sessionId
+    ) {
+      return;
     }
 
-    const reuseSameRoom =
-      Boolean(config.reuseActiveRoom) &&
-      role.value === 'broadcaster' &&
-      Boolean(roomId.value) &&
-      (!rawCustomId || rawCustomId === roomId.value);
-
-    const targetRoomId = reuseSameRoom ? roomId.value : rawCustomId || randomId(6);
-    const prevStream = reuseSameRoom ? localStream.value : null;
-
-    if (reuseSameRoom) {
-      clearListenersAndPeers(true);
-    } else {
-      await stopStream();
+    if (isNegotiating.has(viewerId)) {
+      console.warn(`[Host] Skipping overlapping negotiation for viewer ${viewerId}`);
+      return;
     }
-    errorMessage.value = null;
 
-    let stream = prevStream;
-    if (!stream || stream.getVideoTracks()[0]?.readyState === 'ended') {
-      const displayOptions: IsolatedDisplayMediaOptions = {
-        video: {
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-          frameRate: { ideal: config.fps, max: config.fps },
+    const negId = ++hostNegotiationSeq;
+    negotiationIds.set(viewerId, negId);
+    isNegotiating.add(viewerId);
+    const targetRoomId = activeHostRoomId;
+    const offerPath = `rooms/${targetRoomId}/viewers/${viewerId}/offer`;
+    const isStale = () =>
+      role.value !== 'broadcaster' ||
+      hostState.value !== 'live' ||
+      roomId.value !== targetRoomId ||
+      activeBroadcastSessionId !== sessionId ||
+      negotiationIds.get(viewerId) !== negId;
+
+    try {
+      cleanupViewerEntry(viewerId);
+      if (isStale()) return;
+
+      const viewersRef = child(roomRef, 'viewers');
+      const viewerNodeRef = child(viewersRef, viewerId);
+      const pc = createPeerConnection(hostIceServers);
+      viewerPeers.set(viewerId, pc);
+
+      const stopIceWatch = createTurnFallbackIceWatchdog(
+        pc,
+        () => {
+          if (viewerPeers.get(viewerId) === pc && !isStale()) {
+            iceState.value = 'failed';
+          }
         },
-        audio: config.captureAudio
-          ? {
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-              restrictOwnAudio: true,
-              suppressLocalAudioPlayback: false,
-            }
-          : false,
-        windowAudio: config.captureAudio ? 'window' : 'exclude',
-        systemAudio: config.captureAudio ? 'include' : 'exclude',
-      };
-      stream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
-    }
-
-    const videoTrack = stream.getVideoTracks()[0];
-    if (videoTrack && 'contentHint' in videoTrack) {
-      videoTrack.contentHint = 'motion';
-    }
-    if (videoTrack?.readyState === 'ended') {
-      for (const track of stream.getTracks()) track.stop();
-      throw new Error('Bạn đã dừng chia sẻ màn hình.');
-    }
-
-    const settings = videoTrack?.getSettings();
-    const nativeWidth = settings?.width || 1920;
-    const nativeHeight = settings?.height || 1080;
-    const baseMaxBitrateMbps = config.maxBitrateMbps ?? DEFAULT_MAX_BITRATE_MBPS;
-    const sdpBitrateParams = getVideoBitrateSdpParams(config.fps, baseMaxBitrateMbps);
-
-    const canHostWebCodecsAv1 =
-      config.codec === 'av1' &&
-      'MediaStreamTrackProcessor' in globalThis &&
-      Boolean(
-        await probeAv1HwEncoder(
-          nativeWidth,
-          nativeHeight,
-          config.fps,
-          baseMaxBitrateMbps * 1_000_000,
-        ),
+        ICE_CHECKING_TIMEOUT_MS,
       );
-    const webrtcFallbackCodec: VideoCodecChoice =
-      config.codec === 'av1' && canHostWebCodecsAv1 ? 'h265' : config.codec;
 
-    const iceServers = await fetchIceServers();
-    if ((videoTrack?.readyState as string | undefined) === 'ended') {
-      for (const track of stream.getTracks()) track.stop();
-      throw new Error('Bạn đã dừng chia sẻ màn hình.');
+      pc.oniceconnectionstatechange = () => {
+        if (!isStale()) syncBroadcasterIceState();
+      };
+      syncBroadcasterIceState();
+
+      const sdpBitrateParams = getVideoBitrateSdpParams(hostTargetFps, DEFAULT_MAX_BITRATE_MBPS);
+
+      // Buffer local ICE candidates until the new offer is atomically saved to Firebase
+      const { flushLocalCandidates, flushRemoteCandidates, attachRemoteCandidates } = bindTrickleIce(
+        pc,
+        child(viewerNodeRef, 'broadcasterCandidates'),
+        child(viewerNodeRef, 'viewerCandidates'),
+        { bufferLocalUntilFlush: true, isStale },
+      );
+
+      let ctrlDc: RTCDataChannel | null = null;
+      let videoDc: RTCDataChannel | null = null;
+
+      if (hostCanWebCodecsAv1) {
+        ctrlDc = pc.createDataChannel('ctrl', { ordered: true });
+        videoDc = pc.createDataChannel('av1-video', { ordered: false, maxRetransmits: 0 });
+        videoDc.binaryType = 'arraybuffer';
+
+        ctrlDc.onmessage = async (event) => {
+          if (isStale() || typeof event.data !== 'string' || !ctrlDc || !videoDc) return;
+          try {
+            const msg = JSON.parse(event.data) as CtrlMessage;
+            if (msg.type === 'viewer-caps') {
+              if (msg.av1HwDecode && !viewerAv1Senders.has(viewerId) && hostVideoTrack) {
+                const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+                if (videoSender) {
+                  await videoSender.replaceTrack(null).catch(() => {});
+                }
+                const sender = new Av1Sender({
+                  videoTrack: hostVideoTrack,
+                  ctrlDc,
+                  videoDc,
+                  targetFps: hostTargetFps,
+                  maxBitrateBps: DEFAULT_MAX_BITRATE_BPS,
+                  onStats: (s) => {
+                    viewerAv1Stats.set(viewerId, s);
+                  },
+                });
+                viewerAv1Senders.set(viewerId, sender);
+                activeMode.value = 'webcodecs-av1';
+                await sender.start();
+              }
+              return;
+            }
+            viewerAv1Senders.get(viewerId)?.handleCtrlMessage(msg);
+          } catch {
+            // Ignore malformed ctrl messages
+          }
+        };
+      }
+
+      let unsubCandidates: Unsubscribe | null = null;
+      let unsubAnswer: Unsubscribe | null = null;
+      const cleanup = () => {
+        stopIceWatch();
+        unsubCandidates?.();
+        unsubAnswer?.();
+      };
+      viewerCleanups.set(viewerId, cleanup);
+
+      for (const track of stream.getTracks()) {
+        pc.addTrack(track, stream);
+      }
+
+      applyVideoCodecPreferences(pc, hostFallbackCodec);
+
+      const offer = await pc.createOffer();
+      if (offer.sdp) {
+        offer.sdp = injectVideoBitrateSdp(offer.sdp, sdpBitrateParams);
+      }
+      await pc.setLocalDescription(offer);
+
+      if (isStale() || viewerPeers.get(viewerId) !== pc || isPeerClosed(pc)) {
+        return;
+      }
+
+      const offerSdp = injectVideoBitrateSdp(
+        pc.localDescription?.sdp ?? offer.sdp ?? '',
+        sdpBitrateParams,
+      );
+      const offerJson = JSON.stringify({
+        type: pc.localDescription?.type ?? offer.type,
+        sdp: offerSdp,
+      });
+
+      if (!offerSdp || offerJson.length > MAX_OFFER_JSON_LENGTH) {
+        const msg = `Offer SDP không hợp lệ hoặc vượt ngưỡng ${MAX_OFFER_JSON_LENGTH} ký tự (path=${offerPath}, length=${offerJson.length}).`;
+        console.error('[Host]', msg);
+        errorMessage.value = msg;
+        cleanupViewerEntry(viewerId);
+        return;
+      }
+
+      try {
+        // Always use update() so viewer's joinedAt field is preserved per Firebase Rules
+        await update(viewerNodeRef, {
+          offer: offerJson,
+          broadcastSessionId: sessionId,
+          answer: null,
+          viewerCandidates: null,
+          broadcasterCandidates: null,
+        });
+      } catch (writeErr) {
+        const msg = `Ghi offer lên Firebase thất bại (path=${offerPath}, length=${offerJson.length}).`;
+        console.error('[Host]', msg, writeErr);
+        errorMessage.value = `${msg} ${writeErr instanceof Error ? writeErr.message : ''}`.trim();
+        cleanupViewerEntry(viewerId);
+        return;
+      }
+
+      if (isStale() || viewerPeers.get(viewerId) !== pc || isPeerClosed(pc)) {
+        return;
+      }
+
+      errorMessage.value = null;
+      unsubCandidates = attachRemoteCandidates();
+      await flushLocalCandidates();
+
+      const answerRef = child(viewerNodeRef, 'answer');
+      let answerHandled = false;
+      unsubAnswer = onValue(answerRef, async (answerSnap) => {
+        const rawAnswer = answerSnap.val();
+        if (
+          answerHandled ||
+          isStale() ||
+          typeof rawAnswer !== 'string' ||
+          !rawAnswer ||
+          pc.currentRemoteDescription ||
+          isPeerClosed(pc)
+        ) {
+          return;
+        }
+
+        answerHandled = true;
+        unsubAnswer?.();
+
+        try {
+          const answerSdp = injectVideoBitrateSdp(rawAnswer, sdpBitrateParams);
+          await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+          await flushRemoteCandidates();
+          const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+          if (videoSender && !viewerAv1Senders.has(viewerId)) {
+            await applyVideoSenderTuning(videoSender, {
+              codec: hostFallbackCodec,
+              maxFps: hostTargetFps,
+              maxBitrateBps: DEFAULT_MAX_BITRATE_BPS,
+            });
+          }
+        } catch (err) {
+          if (!isStale()) {
+            console.error(`[Host] Failed to apply answer for ${viewerId}:`, err);
+            errorMessage.value =
+              err instanceof Error ? err.message : 'Lỗi thiết lập kết nối P2P với người xem.';
+          }
+        }
+      });
+    } catch (err) {
+      if (!isStale()) {
+        console.error(`[Host] Failed to negotiate offer (path=${offerPath}):`, err);
+        cleanupViewerEntry(viewerId);
+        errorMessage.value = err instanceof Error ? err.message : 'Không thể tạo SDP Offer.';
+      }
+    } finally {
+      if (negotiationIds.get(viewerId) === negId) {
+        isNegotiating.delete(viewerId);
+      }
+    }
+  }
+
+  function handleHostViewerSnapshot(viewerId: string, val: unknown): void {
+    if (!val || typeof val !== 'object' || role.value !== 'broadcaster') return;
+    if (hostState.value !== 'live' || !activeBroadcastSessionId) return;
+
+    const data = val as { viewerSessionId?: unknown; rejoinRequest?: unknown };
+    const vSession = typeof data.viewerSessionId === 'string' ? data.viewerSessionId : viewerId;
+    const rejoinTs = typeof data.rejoinRequest === 'number' ? data.rejoinRequest : 0;
+
+    const prevSession = handledViewerSession.get(viewerId);
+    const prevRejoin = handledRejoinTs.get(viewerId) ?? 0;
+    const existingPc = viewerPeers.get(viewerId);
+
+    const isHealthyExisting =
+      existingPc &&
+      !isPeerClosed(existingPc) &&
+      (existingPc.iceConnectionState === 'connected' ||
+        existingPc.iceConnectionState === 'completed' ||
+        existingPc.iceConnectionState === 'checking');
+
+    if (prevSession === vSession && rejoinTs <= prevRejoin) {
+      return;
     }
 
-    const broadcastSessionId = randomId(10);
-    const roomRef = dbRef(db, `rooms/${targetRoomId}`);
+    if (prevSession === vSession && rejoinTs > prevRejoin) {
+      handledRejoinTs.set(viewerId, rejoinTs);
+      const av1Sender = viewerAv1Senders.get(viewerId);
+      if (av1Sender && isHealthyExisting) {
+        av1Sender.resendConfigAndKeyframe();
+        return;
+      }
+    }
+
+    handledViewerSession.set(viewerId, vSession);
+    handledRejoinTs.set(viewerId, rejoinTs);
+    void connectViewerPeer(viewerId, activeBroadcastSessionId);
+  }
+
+  async function initHostRoom(
+    targetId: string,
+    config: { codec: VideoCodecChoice; fps: StreamFps },
+  ): Promise<string> {
+    const cleanId = extractRoomId(targetId);
+    if (!isValidCustomRoomId(cleanId)) {
+      throw new Error('Mã phòng phải dài 4–20 ký tự, chỉ gồm a-z, 0-9 và dấu gạch ngang (-).');
+    }
+
+    if (role.value === 'broadcaster' && activeHostRoomId === cleanId && activeHostRoomRef) {
+      return cleanId;
+    }
+
+    await stopStream(false);
+    setHostRoomFlag(cleanId);
+
+    const targetFps = normalizeStreamFps(config.fps);
     const roomMeta: RoomMeta = {
-      roomId: targetRoomId,
+      roomId: cleanId,
       codec: config.codec,
-      fps: config.fps,
-      maxBitrateMbps: baseMaxBitrateMbps,
+      fps: targetFps,
+      maxBitrateMbps: DEFAULT_MAX_BITRATE_MBPS,
     };
 
-    role.value = 'broadcaster';
-    status.value = 'live';
-    hostState.value = 'live';
-    roomId.value = targetRoomId;
-    meta.value = roomMeta;
-    localStream.value = stream;
-    activeMode.value = 'webrtc';
-
-    if (videoTrack) {
-      videoTrack.onended = () => {
-        void stopStream(true).then(() => {
-          status.value = 'ended';
-          hostState.value = 'ended';
-          errorMessage.value = 'Bạn đã dừng chia sẻ màn hình.';
-        });
-      };
-    }
-
+    const roomRef = dbRef(db, `rooms/${cleanId}`);
     activeHostRoomRef = roomRef;
+    activeHostRoomId = cleanId;
+    role.value = 'broadcaster';
+    status.value = 'idle';
+    hostState.value = 'waiting';
+    roomId.value = cleanId;
+    meta.value = roomMeta;
+    errorMessage.value = null;
+
     await onDisconnect(roomRef).update({ hostState: 'ended' });
 
-    if (!reuseSameRoom) {
-      // Clean up any stale room signaling data when creating/reusing a room ID
-      await remove(roomRef);
+    const snap = await get(roomRef);
+    if (!snap.exists()) {
       await set(roomRef, {
         createdAt: Date.now(),
-        broadcastSessionId,
-        hostState: 'live' as HostState,
+        hostState: 'waiting' as HostState,
         hostHeartbeat: Date.now(),
         meta: roomMeta,
       });
     } else {
       await update(roomRef, {
-        broadcastSessionId,
-        hostState: 'live' as HostState,
+        hostState: 'waiting' as HostState,
         hostHeartbeat: Date.now(),
         meta: roomMeta,
       });
@@ -669,20 +985,19 @@ export const useStreamStore = defineStore('stream', () => {
 
     const connectedRef = dbRef(db, '.info/connected');
     let firstConnectedEvent = true;
-    const unsubConnected = onValue(connectedRef, (snap) => {
-      if (role.value !== 'broadcaster' || roomId.value !== targetRoomId || status.value !== 'live') {
-        return;
-      }
-      if (snap.val() !== true) return;
+    const unsubConnected = onValue(connectedRef, (connSnap) => {
+      if (role.value !== 'broadcaster' || activeHostRoomId !== cleanId) return;
+      if (connSnap.val() !== true) return;
       if (firstConnectedEvent) {
         firstConnectedEvent = false;
         return;
       }
+      const nextState: HostState = hostState.value === 'live' ? 'live' : 'waiting';
       void onDisconnect(roomRef)
         .update({ hostState: 'ended' })
         .then(() =>
           update(roomRef, {
-            hostState: 'live' as HostState,
+            hostState: nextState,
             hostHeartbeat: Date.now(),
           }),
         )
@@ -690,337 +1005,202 @@ export const useStreamStore = defineStore('stream', () => {
           console.error('[Host] Failed to restore hostState on reconnect:', err);
         });
     });
-    unsubscribers.push(unsubConnected);
 
     heartbeatTimer = setInterval(() => {
-      if (role.value !== 'broadcaster' || roomId.value !== targetRoomId) return;
+      if (role.value !== 'broadcaster' || activeHostRoomId !== cleanId) return;
       void set(child(roomRef, 'hostHeartbeat'), Date.now()).catch(() => {});
     }, HOST_HEARTBEAT_MS);
 
     const viewersRef = child(roomRef, 'viewers');
-    const viewerCleanups = new Map<string, () => void>();
-    const handledViewerSession = new Map<string, string>();
-    const handledRejoinTs = new Map<string, number>();
-    const isNegotiating = new Set<string>();
-
-    const syncBroadcasterIceState = (): void => {
-      if (role.value !== 'broadcaster') return;
-      const states = [...viewerPeers.values()].map((peer) => peer.iceConnectionState);
-      if (states.some((s) => s === 'completed')) iceState.value = 'completed';
-      else if (states.some((s) => s === 'connected')) iceState.value = 'connected';
-      else if (states.some((s) => s === 'checking')) iceState.value = 'checking';
-      else if (states.length > 0) iceState.value = states[0];
-      else iceState.value = 'new';
-    };
-
-    const rebalancePeers = async (): Promise<void> => {
-      const effectiveBitrate = calculateBalancedBitrateMbps(baseMaxBitrateMbps, viewerPeers.size);
-      if (meta.value && role.value === 'broadcaster' && roomId.value === targetRoomId) {
-        meta.value = { ...meta.value, maxBitrateMbps: effectiveBitrate };
-      }
-      await Promise.all(
-        [...viewerPeers.values()].map(async (peer) => {
-          if (isPeerClosed(peer) || !peer.currentRemoteDescription) return;
-          const videoSender = peer.getSenders().find((s) => s.track?.kind === 'video');
-          if (!videoSender) return;
-          try {
-            await applyVideoSenderTuning(videoSender, {
-              codec: webrtcFallbackCodec,
-              maxFps: config.fps,
-              maxBitrateBps: effectiveBitrate * 1_000_000,
-            });
-          } catch {
-            // Ignore transient sender errors during peer churn
-          }
-        }),
-      );
-    };
-
-    const cleanupViewerEntry = (viewerId: string): void => {
-      viewerCleanups.get(viewerId)?.();
-      viewerCleanups.delete(viewerId);
-      const av1Sender = viewerAv1Senders.get(viewerId);
-      if (av1Sender) {
-        av1Sender.dispose();
-        viewerAv1Senders.delete(viewerId);
-      }
-      viewerAv1Stats.delete(viewerId);
-      const pc = viewerPeers.get(viewerId);
-      if (pc) {
-        closePeer(pc);
-        viewerPeers.delete(viewerId);
-      }
-      viewerCount.value = viewerPeers.size;
-      syncBroadcasterIceState();
-    };
-
-    const connectViewerPeer = async (viewerId: string): Promise<void> => {
-      if (role.value !== 'broadcaster' || roomId.value !== targetRoomId) return;
-      if (isNegotiating.has(viewerId)) {
-        console.warn(`[Host] Skipping overlapping negotiation for viewer ${viewerId}`);
-        return;
-      }
-      isNegotiating.add(viewerId);
-      const offerPath = `rooms/${targetRoomId}/viewers/${viewerId}/offer`;
-
-      try {
-        cleanupViewerEntry(viewerId);
-
-        const viewerNodeRef = child(viewersRef, viewerId);
-        const pc = createPeerConnection(iceServers);
-        viewerPeers.set(viewerId, pc);
-        viewerCount.value = viewerPeers.size;
-
-        const stopIceWatch = createTurnFallbackIceWatchdog(
-          pc,
-          () => {
-            if (viewerPeers.get(viewerId) === pc) {
-              iceState.value = 'failed';
-            }
-          },
-          ICE_CHECKING_TIMEOUT_MS,
-        );
-
-        pc.oniceconnectionstatechange = syncBroadcasterIceState;
-        syncBroadcasterIceState();
-        void rebalancePeers();
-
-        // Buffer local ICE candidates until the new offer is atomically saved to Firebase
-        const { flushLocalCandidates, flushRemoteCandidates, attachRemoteCandidates } =
-          bindTrickleIce(
-            pc,
-            child(viewerNodeRef, 'broadcasterCandidates'),
-            child(viewerNodeRef, 'viewerCandidates'),
-            { bufferLocalUntilFlush: true },
-          );
-
-        let ctrlDc: RTCDataChannel | null = null;
-        let videoDc: RTCDataChannel | null = null;
-
-        if (canHostWebCodecsAv1) {
-          ctrlDc = pc.createDataChannel('ctrl', { ordered: true });
-          videoDc = pc.createDataChannel('av1-video', { ordered: false, maxRetransmits: 0 });
-          videoDc.binaryType = 'arraybuffer';
-
-          ctrlDc.onmessage = async (event) => {
-            if (typeof event.data !== 'string' || !ctrlDc || !videoDc) return;
-            try {
-              const msg = JSON.parse(event.data) as CtrlMessage;
-              if (msg.type === 'viewer-caps') {
-                if (msg.av1HwDecode && !viewerAv1Senders.has(viewerId) && videoTrack) {
-                  const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
-                  if (videoSender) {
-                    await videoSender.replaceTrack(null).catch(() => {});
-                  }
-                  const sender = new Av1Sender({
-                    videoTrack,
-                    ctrlDc,
-                    videoDc,
-                    targetFps: config.fps,
-                    maxBitrateBps: baseMaxBitrateMbps * 1_000_000,
-                    onStats: (s) => {
-                      viewerAv1Stats.set(viewerId, s);
-                    },
-                  });
-                  viewerAv1Senders.set(viewerId, sender);
-                  activeMode.value = 'webcodecs-av1';
-                  await sender.start();
-                }
-                return;
-              }
-              viewerAv1Senders.get(viewerId)?.handleCtrlMessage(msg);
-            } catch {
-              // Ignore malformed ctrl messages
-            }
-          };
-        }
-
-        let unsubCandidates: Unsubscribe | null = null;
-        let unsubAnswer: Unsubscribe | null = null;
-        const cleanup = () => {
-          stopIceWatch();
-          unsubCandidates?.();
-          unsubAnswer?.();
-        };
-        viewerCleanups.set(viewerId, cleanup);
-        unsubscribers.push(cleanup);
-
-        for (const track of stream.getTracks()) {
-          pc.addTrack(track, stream);
-        }
-
-        applyVideoCodecPreferences(pc, webrtcFallbackCodec);
-
-        const offer = await pc.createOffer();
-        if (offer.sdp) {
-          offer.sdp = injectVideoBitrateSdp(offer.sdp, sdpBitrateParams);
-        }
-        await pc.setLocalDescription(offer);
-
-        if (
-          role.value !== 'broadcaster' ||
-          roomId.value !== targetRoomId ||
-          viewerPeers.get(viewerId) !== pc ||
-          isPeerClosed(pc)
-        ) {
-          return;
-        }
-
-        const offerSdp = injectVideoBitrateSdp(
-          pc.localDescription?.sdp ?? offer.sdp ?? '',
-          sdpBitrateParams,
-        );
-        const offerJson = JSON.stringify({
-          type: pc.localDescription?.type ?? offer.type,
-          sdp: offerSdp,
-        });
-
-        if (!offerSdp || offerJson.length > MAX_OFFER_JSON_LENGTH) {
-          const msg = `Offer SDP không hợp lệ hoặc vượt ngưỡng ${MAX_OFFER_JSON_LENGTH} ký tự (path=${offerPath}, length=${offerJson.length}).`;
-          console.error('[Host]', msg);
-          errorMessage.value = msg;
-          cleanupViewerEntry(viewerId);
-          return;
-        }
-
-        try {
-          // Atomically replace old signaling fields and write the new offer together
-          await update(viewerNodeRef, {
-            offer: offerJson,
-            broadcastSessionId,
-            answer: null,
-            viewerCandidates: null,
-            broadcasterCandidates: null,
-          });
-        } catch (writeErr) {
-          const msg = `Ghi offer lên Firebase thất bại (path=${offerPath}, length=${offerJson.length}).`;
-          console.error('[Host]', msg, writeErr);
-          errorMessage.value = `${msg} ${writeErr instanceof Error ? writeErr.message : ''}`.trim();
-          cleanupViewerEntry(viewerId);
-          return;
-        }
-
-        if (
-          role.value !== 'broadcaster' ||
-          roomId.value !== targetRoomId ||
-          viewerPeers.get(viewerId) !== pc ||
-          isPeerClosed(pc)
-        ) {
-          return;
-        }
-
-        errorMessage.value = null;
-        unsubCandidates = attachRemoteCandidates();
-        await flushLocalCandidates();
-
-        const answerRef = child(viewerNodeRef, 'answer');
-        let answerHandled = false;
-        unsubAnswer = onValue(answerRef, async (answerSnap) => {
-          const rawAnswer = answerSnap.val();
-          if (
-            answerHandled ||
-            typeof rawAnswer !== 'string' ||
-            !rawAnswer ||
-            pc.currentRemoteDescription ||
-            isPeerClosed(pc)
-          ) {
-            return;
-          }
-
-          answerHandled = true;
-          unsubAnswer?.();
-
-          try {
-            const answerSdp = injectVideoBitrateSdp(rawAnswer, sdpBitrateParams);
-            await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
-            await flushRemoteCandidates();
-            const effectiveBitrate = calculateBalancedBitrateMbps(
-              baseMaxBitrateMbps,
-              viewerPeers.size,
-            );
-            const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
-            if (videoSender && !viewerAv1Senders.has(viewerId)) {
-              await applyVideoSenderTuning(videoSender, {
-                codec: webrtcFallbackCodec,
-                maxFps: roomMeta.fps,
-                maxBitrateBps: effectiveBitrate * 1_000_000,
-              });
-            }
-          } catch (err) {
-            console.error(`[Host] Failed to apply answer for ${viewerId}:`, err);
-            errorMessage.value =
-              err instanceof Error ? err.message : 'Lỗi thiết lập kết nối P2P với người xem.';
-          }
-        });
-      } catch (err) {
-        console.error(`[Host] Failed to negotiate offer (path=${offerPath}):`, err);
-        cleanupViewerEntry(viewerId);
-        void rebalancePeers();
-        errorMessage.value = err instanceof Error ? err.message : 'Không thể tạo SDP Offer.';
-      } finally {
-        isNegotiating.delete(viewerId);
-      }
-    };
-
-    const handleViewerSnapshot = (viewerId: string, val: unknown): void => {
-      if (!val || typeof val !== 'object' || role.value !== 'broadcaster') return;
-      const data = val as { viewerSessionId?: unknown; rejoinRequest?: unknown };
-      const vSession = typeof data.viewerSessionId === 'string' ? data.viewerSessionId : viewerId;
-      const rejoinTs = typeof data.rejoinRequest === 'number' ? data.rejoinRequest : 0;
-
-      const prevSession = handledViewerSession.get(viewerId);
-      const prevRejoin = handledRejoinTs.get(viewerId) ?? 0;
-      const existingPc = viewerPeers.get(viewerId);
-
-      const isHealthyExisting =
-        existingPc &&
-        !isPeerClosed(existingPc) &&
-        (existingPc.iceConnectionState === 'connected' ||
-          existingPc.iceConnectionState === 'completed' ||
-          existingPc.iceConnectionState === 'checking');
-
-      if (prevSession === vSession && rejoinTs <= prevRejoin) {
-        return;
-      }
-
-      if (prevSession === vSession && rejoinTs > prevRejoin) {
-        handledRejoinTs.set(viewerId, rejoinTs);
-        const av1Sender = viewerAv1Senders.get(viewerId);
-        if (av1Sender && isHealthyExisting) {
-          av1Sender.resendConfigAndKeyframe();
-          return;
-        }
-      }
-
-      handledViewerSession.set(viewerId, vSession);
-      handledRejoinTs.set(viewerId, rejoinTs);
-      void connectViewerPeer(viewerId);
-    };
-
-    const unsubViewers = onValue(viewersRef, (snap) => {
-      if (role.value !== 'broadcaster') return;
-      const val = snap.val() as Record<string, unknown> | null;
+    const unsubViewers = onValue(viewersRef, (vSnap) => {
+      if (role.value !== 'broadcaster' || activeHostRoomId !== cleanId) return;
+      const val = vSnap.val() as Record<string, unknown> | null;
       const currentIds = new Set(val ? Object.keys(val) : []);
+      viewerCount.value = currentIds.size;
 
       for (const existingId of [...viewerPeers.keys()]) {
         if (!currentIds.has(existingId)) {
           handledViewerSession.delete(existingId);
           handledRejoinTs.delete(existingId);
+          negotiationIds.delete(existingId);
+          isNegotiating.delete(existingId);
           cleanupViewerEntry(existingId);
         }
       }
 
-      if (val) {
+      if (hostState.value === 'live' && val) {
         for (const [vId, vData] of Object.entries(val)) {
-          handleViewerSnapshot(vId, vData);
+          handleHostViewerSnapshot(vId, vData);
         }
       }
-      void rebalancePeers();
     });
 
-    unsubscribers.push(unsubViewers);
+    unsubscribers.push(unsubConnected, unsubViewers);
     startStatsPolling();
+    return cleanId;
+  }
+
+  async function updateHostMeta(codec: VideoCodecChoice, fps: StreamFps): Promise<void> {
+    if (role.value !== 'broadcaster' || !activeHostRoomRef || !activeHostRoomId) return;
+    const roomMeta: RoomMeta = {
+      roomId: activeHostRoomId,
+      codec,
+      fps: normalizeStreamFps(fps),
+      maxBitrateMbps: DEFAULT_MAX_BITRATE_MBPS,
+    };
+    meta.value = roomMeta;
+    try {
+      await update(activeHostRoomRef, { meta: roomMeta });
+    } catch {
+      // Ignore transient meta update errors
+    }
+  }
+
+  async function startBroadcast(config: BroadcastConfig): Promise<string> {
+    const rawCustomId = config.customRoomId?.trim() ?? '';
+    const targetRoomId = rawCustomId || activeHostRoomId || generateRoomId();
+    if (!isValidCustomRoomId(targetRoomId)) {
+      throw new Error(
+        'Mã phòng tùy chỉnh phải dài 4–20 ký tự, chỉ gồm chữ thường a-z, số 0-9 và dấu gạch ngang (-).',
+      );
+    }
+
+    const targetFps = normalizeStreamFps(config.fps);
+    if (role.value !== 'broadcaster' || activeHostRoomId !== targetRoomId || !activeHostRoomRef) {
+      await initHostRoom(targetRoomId, { codec: config.codec, fps: targetFps });
+    }
+
+    errorMessage.value = null;
+
+    const displayOptions: IsolatedDisplayMediaOptions = {
+      video: {
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+        frameRate: { ideal: targetFps, max: targetFps },
+      },
+      audio: config.captureAudio
+        ? {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            restrictOwnAudio: true,
+            suppressLocalAudioPlayback: false,
+          }
+        : false,
+      windowAudio: config.captureAudio ? 'window' : 'exclude',
+      systemAudio: config.captureAudio ? 'include' : 'exclude',
+    };
+
+    const stream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack && 'contentHint' in videoTrack) {
+      videoTrack.contentHint = 'motion';
+    }
+    if (!videoTrack || videoTrack.readyState === 'ended') {
+      for (const track of stream.getTracks()) track.stop();
+      throw new Error('Bạn đã dừng chia sẻ màn hình.');
+    }
+
+    const settings = videoTrack.getSettings();
+    const nativeWidth = settings?.width || 1920;
+    const nativeHeight = settings?.height || 1080;
+
+    const canAv1 =
+      config.codec === 'av1' &&
+      'MediaStreamTrackProcessor' in globalThis &&
+      Boolean(
+        await probeAv1HwEncoder(
+          nativeWidth,
+          nativeHeight,
+          targetFps,
+          DEFAULT_MAX_BITRATE_BPS,
+        ),
+      );
+    const fallbackCodec: VideoCodecChoice = config.codec === 'av1' && canAv1 ? 'h265' : config.codec;
+    const iceServers = await fetchIceServers();
+
+    if ((videoTrack.readyState as string) === 'ended' || !activeHostRoomRef) {
+      for (const track of stream.getTracks()) track.stop();
+      throw new Error('Bạn đã dừng chia sẻ màn hình.');
+    }
+
+    // Tear down any previous peers before starting the new broadcast session
+    disposeHostMediaAndPeers();
+
+    const newSessionId = randomId(10);
+    const roomMeta: RoomMeta = {
+      roomId: targetRoomId,
+      codec: config.codec,
+      fps: targetFps,
+      maxBitrateMbps: DEFAULT_MAX_BITRATE_MBPS,
+    };
+
+    hostIceServers = iceServers;
+    hostCanWebCodecsAv1 = canAv1;
+    hostFallbackCodec = fallbackCodec;
+    hostTargetFps = targetFps;
+    activeBroadcastSessionId = newSessionId;
+    hostVideoTrack = videoTrack;
+    hostTrackEndedListener = () => {
+      void stopBroadcast({ stayInRoom: true });
+    };
+    videoTrack.addEventListener('ended', hostTrackEndedListener);
+
+    localStream.value = stream;
+    meta.value = roomMeta;
+    hostState.value = 'live';
+    status.value = 'live';
+    hasBroadcastOnce.value = true;
+    activeMode.value = 'webrtc';
+
+    const roomRef = activeHostRoomRef;
+    await onDisconnect(roomRef).update({ hostState: 'ended' });
+    await update(roomRef, {
+      broadcastSessionId: newSessionId,
+      hostState: 'live' as HostState,
+      hostHeartbeat: Date.now(),
+      meta: roomMeta,
+    });
+
+    // Proactively scan all currently present viewers and negotiate fresh offers
+    try {
+      const viewersSnap = await get(child(roomRef, 'viewers'));
+      if (viewersSnap.exists() && activeBroadcastSessionId === newSessionId) {
+        const val = viewersSnap.val() as Record<string, unknown>;
+        viewerCount.value = Object.keys(val).length;
+        for (const [vId, vData] of Object.entries(val)) {
+          handleHostViewerSnapshot(vId, vData);
+        }
+      }
+    } catch (err) {
+      console.error('[Host] Failed to scan viewers on broadcast start:', err);
+    }
+
     return targetRoomId;
+  }
+
+  async function stopBroadcast(options?: { stayInRoom?: boolean }): Promise<void> {
+    if (!options?.stayInRoom) {
+      await stopStream(true);
+      return;
+    }
+
+    if (role.value !== 'broadcaster' || !activeHostRoomRef) return;
+
+    disposeHostMediaAndPeers();
+    hostState.value = 'waiting';
+    status.value = 'idle';
+    errorMessage.value = null;
+
+    const roomRef = activeHostRoomRef;
+    const updates = await clearViewerSignalingFields(roomRef);
+    updates.hostState = 'waiting';
+    updates.hostHeartbeat = Date.now();
+    try {
+      await update(roomRef, updates);
+    } catch (err) {
+      console.error('[Host] Failed to update room back to waiting:', err);
+    }
   }
 
   async function joinRoom(targetId: string): Promise<void> {
@@ -1031,28 +1211,39 @@ export const useStreamStore = defineStore('stream', () => {
       return;
     }
 
-    if (role.value === 'broadcaster' && roomId.value === cleanId && localStream.value) {
+    if (role.value === 'broadcaster' && roomId.value === cleanId) {
       return;
     }
 
-    await stopStream();
+    await stopStream(false);
     role.value = 'viewer';
     status.value = 'connecting';
+    hostState.value = 'waiting';
     roomId.value = cleanId;
     errorMessage.value = null;
 
     const roomRef = dbRef(db, `rooms/${cleanId}`);
     const viewersRef = child(roomRef, 'viewers');
-    const viewerId = randomId(8);
+    const viewerId = getOrCreateViewerId(cleanId);
     let viewerSessionId = randomId(8);
     const myViewerRef = child(viewersRef, viewerId);
     activeDisconnectRef = myViewerRef;
 
     await onDisconnect(myViewerRef).remove();
-    await set(myViewerRef, {
-      viewerSessionId,
-      joinedAt: Date.now(),
-    });
+    const existingViewer = await get(myViewerRef);
+    if (
+      existingViewer.exists() &&
+      typeof (existingViewer.val() as { joinedAt?: unknown })?.joinedAt === 'number'
+    ) {
+      await update(myViewerRef, {
+        viewerSessionId,
+      });
+    } else {
+      await set(myViewerRef, {
+        viewerSessionId,
+        joinedAt: Date.now(),
+      });
+    }
 
     const iceServers = await fetchIceServers();
     if (role.value !== 'viewer' || roomId.value !== cleanId) return;
@@ -1063,7 +1254,6 @@ export const useStreamStore = defineStore('stream', () => {
     let liveSinceMs: number | null = null;
     let lastRejoinSentAt = 0;
     let rejoinBackoffCount = 0;
-    let unsubOfferListener: Unsubscribe | null = null;
     let unsubCandidateListener: Unsubscribe | null = null;
 
     const cleanupCurrentPeer = () => {
@@ -1093,6 +1283,7 @@ export const useStreamStore = defineStore('stream', () => {
         for (const t of remoteAudioStream.value.getTracks()) t.stop();
         remoteAudioStream.value = null;
       }
+      iceState.value = 'new';
       activeMode.value = 'webrtc';
     };
 
@@ -1112,6 +1303,7 @@ export const useStreamStore = defineStore('stream', () => {
 
     const sendRejoinRequest = async (resetSession = false): Promise<void> => {
       if (role.value !== 'viewer' || roomId.value !== cleanId) return;
+      if (currentHostState !== 'live') return;
       const now = Date.now();
       const cooldown = Math.min(10_000, REJOIN_MIN_COOLDOWN_MS + rejoinBackoffCount * 1500);
       if (now - lastRejoinSentAt < cooldown) return;
@@ -1137,7 +1329,9 @@ export const useStreamStore = defineStore('stream', () => {
 
     const setupOfferPeer = async (offer: OfferPayload, roomMeta: RoomMeta): Promise<void> => {
       cleanupCurrentPeer();
-      if (role.value !== 'viewer' || roomId.value !== cleanId) return;
+      if (role.value !== 'viewer' || roomId.value !== cleanId || currentHostState !== 'live') {
+        return;
+      }
 
       status.value = 'connecting';
       errorMessage.value = null;
@@ -1161,6 +1355,7 @@ export const useStreamStore = defineStore('stream', () => {
         pc,
         child(myViewerRef, 'viewerCandidates'),
         child(myViewerRef, 'broadcasterCandidates'),
+        { isStale: () => viewerPc !== pc },
       );
       unsubCandidateListener = attachRemoteCandidates();
 
@@ -1189,7 +1384,7 @@ export const useStreamStore = defineStore('stream', () => {
         if (dc.label === 'ctrl') {
           ctrlDc = dc;
           dc.onopen = async () => {
-            const av1HwDecode = await probeAv1HwDecoder(1920, 1080, roomMeta.fps);
+            const av1HwDecode = await probeAv1HwDecoder(1920, 1080);
             const caps: CtrlMessage = {
               type: 'viewer-caps',
               av1HwDecode,
@@ -1223,6 +1418,7 @@ export const useStreamStore = defineStore('stream', () => {
       };
 
       pc.ontrack = (event) => {
+        if (viewerPc !== pc) return;
         const incomingTracks = event.streams[0]?.getTracks() ?? [event.track];
         const nextStream = new MediaStream(remoteStream.value ? remoteStream.value.getTracks() : []);
         const nextAudio = new MediaStream(
@@ -1237,7 +1433,7 @@ export const useStreamStore = defineStore('stream', () => {
             nextAudio.addTrack(track);
           }
           track.onunmute = () => {
-            if (activeMode.value === 'webrtc') {
+            if (viewerPc === pc && activeMode.value === 'webrtc') {
               remoteStream.value = new MediaStream(nextStream.getTracks());
             }
           };
@@ -1284,7 +1480,7 @@ export const useStreamStore = defineStore('stream', () => {
       };
 
       try {
-        const sdpParams = getVideoBitrateSdpParams(roomMeta.fps, roomMeta.maxBitrateMbps);
+        const sdpParams = getVideoBitrateSdpParams(roomMeta.fps, DEFAULT_MAX_BITRATE_MBPS);
         const offerSdp = injectVideoBitrateSdp(offer.sdp, sdpParams);
         await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
         await flushRemoteCandidates();
@@ -1308,11 +1504,13 @@ export const useStreamStore = defineStore('stream', () => {
           pc.localDescription?.sdp ?? answer.sdp ?? '',
           sdpParams,
         );
-        await set(child(myViewerRef, 'answer'), answerSdp);
+        await update(myViewerRef, { answer: answerSdp });
       } catch (err) {
-        errorMessage.value =
-          err instanceof Error ? err.message : 'Không thể phản hồi SDP Answer tới người phát.';
-        void sendRejoinRequest(true);
+        if (viewerPc === pc) {
+          errorMessage.value =
+            err instanceof Error ? err.message : 'Không thể phản hồi SDP Answer tới người phát.';
+          void sendRejoinRequest(true);
+        }
       }
     };
 
@@ -1322,36 +1520,38 @@ export const useStreamStore = defineStore('stream', () => {
         currentHostState = 'waiting';
         hostState.value = 'waiting';
         hasReceivedOffer.value = false;
-        waitingForOffer.value = false;
+        activeOfferKey = '';
+        currentBroadcastSessionId = '';
         liveSinceMs = null;
         cleanupCurrentPeer();
         status.value = 'connecting';
-        errorMessage.value = 'Đang chờ người phát mở phòng hoặc bắt đầu chia sẻ...';
+        errorMessage.value = null;
         return;
       }
 
       const data = snap.val() as {
-        meta?: RoomMeta;
+        meta?: unknown;
         hostState?: HostState;
         hostHeartbeat?: number;
         broadcastSessionId?: string;
       };
 
-      if (data.meta) {
-        meta.value = data.meta;
+      const normalizedMeta = normalizeMeta(data.meta, cleanId);
+      if (normalizedMeta) {
+        meta.value = normalizedMeta;
       }
       if (typeof data.hostHeartbeat === 'number') {
         lastHostHeartbeat.value = data.hostHeartbeat;
       }
 
-      const nextHostState: HostState = data.hostState ?? (data.meta ? 'live' : 'waiting');
+      const nextHostState: HostState = data.hostState ?? (normalizedMeta ? 'live' : 'waiting');
       const nextSessionId = data.broadcastSessionId ?? '';
       const heartbeatRecent =
-        lastHostHeartbeat.value > 0 && Date.now() - lastHostHeartbeat.value <= HOST_HEARTBEAT_STALE_MS;
+        lastHostHeartbeat.value > 0 &&
+        Date.now() - lastHostHeartbeat.value <= HOST_HEARTBEAT_STALE_MS;
 
       if (nextHostState === 'ended') {
         if (heartbeatRecent) {
-          // Host heartbeat is still fresh; wait briefly for host reconnect to restore 'live'
           currentHostState = 'waiting';
           hostState.value = 'waiting';
           status.value = 'connecting';
@@ -1360,7 +1560,7 @@ export const useStreamStore = defineStore('stream', () => {
         currentHostState = 'ended';
         hostState.value = 'ended';
         hasReceivedOffer.value = false;
-        waitingForOffer.value = false;
+        activeOfferKey = '';
         liveSinceMs = null;
         cleanupCurrentPeer();
         status.value = 'ended';
@@ -1369,45 +1569,65 @@ export const useStreamStore = defineStore('stream', () => {
       }
 
       if (nextHostState === 'live') {
-        if (currentHostState !== 'live') {
-          liveSinceMs = Date.now();
+        const transitionedToLive = currentHostState !== 'live';
+        const sessionChanged = Boolean(nextSessionId && nextSessionId !== currentBroadcastSessionId);
+
+        if (transitionedToLive || sessionChanged) {
+          cleanupCurrentPeer();
+          activeOfferKey = '';
           hasReceivedOffer.value = false;
-          waitingForOffer.value = false;
+          liveSinceMs = Date.now();
+          rejoinBackoffCount = 0;
           errorMessage.value = null;
           status.value = 'connecting';
         }
         currentHostState = 'live';
         hostState.value = 'live';
-
-        if (nextSessionId && nextSessionId !== currentBroadcastSessionId) {
+        if (nextSessionId) {
           currentBroadcastSessionId = nextSessionId;
-          activeOfferKey = '';
-          hasReceivedOffer.value = false;
-          waitingForOffer.value = false;
-          liveSinceMs = Date.now();
-          rejoinBackoffCount = 0;
         }
       } else {
+        // Host stopped stream and returned to waiting inside the room
+        if (currentHostState === 'live' || viewerPc || remoteStream.value) {
+          cleanupCurrentPeer();
+        }
         currentHostState = 'waiting';
         hostState.value = 'waiting';
+        hasReceivedOffer.value = false;
+        activeOfferKey = '';
         liveSinceMs = null;
         status.value = 'connecting';
+        errorMessage.value = null;
       }
     });
 
-    unsubOfferListener = onValue(child(myViewerRef, 'offer'), (offerSnap) => {
+    const unsubMyViewer = onValue(myViewerRef, (vSnap) => {
       if (role.value !== 'viewer' || roomId.value !== cleanId) return;
+      if (currentHostState !== 'live') return;
       const roomMeta = meta.value;
       if (!roomMeta) return;
 
-      const parsed = parseOfferPayload(offerSnap.val(), currentBroadcastSessionId);
+      const val = vSnap.val() as { offer?: unknown; broadcastSessionId?: unknown } | null;
+      if (!val?.offer) return;
+
+      const offerSessionId =
+        typeof val.broadcastSessionId === 'string' ? val.broadcastSessionId : '';
+      // Ignore stale offers from a previous broadcastSessionId
+      if (
+        currentBroadcastSessionId &&
+        offerSessionId &&
+        offerSessionId !== currentBroadcastSessionId
+      ) {
+        return;
+      }
+
+      const parsed = parseOfferPayload(val.offer, offerSessionId || currentBroadcastSessionId);
       if (!parsed) return;
 
       const offerKey = `${parsed.broadcastSessionId}:${parsed.sdp}`;
       if (offerKey === activeOfferKey) return;
       activeOfferKey = offerKey;
       hasReceivedOffer.value = true;
-      waitingForOffer.value = false;
 
       void setupOfferPeer(parsed, roomMeta);
     });
@@ -1428,24 +1648,23 @@ export const useStreamStore = defineStore('stream', () => {
 
     watchdogTimer = setInterval(() => {
       if (role.value !== 'viewer' || roomId.value !== cleanId) return;
-      if (currentHostState === 'ended') return;
       if (currentHostState !== 'live' || liveSinceMs === null) return;
       if (isViewerHealthy()) {
         rejoinBackoffCount = 0;
-        waitingForOffer.value = false;
         return;
       }
       if (Date.now() - liveSinceMs >= WATCHDOG_STALL_MS) {
-        if (!hasReceivedOffer.value) {
-          waitingForOffer.value = true;
-        }
         void sendRejoinRequest(false);
       }
     }, WATCHDOG_INTERVAL_MS);
 
     const handleResumeCheck = () => {
       if (role.value !== 'viewer' || roomId.value !== cleanId) return;
-      if (document.visibilityState === 'visible' && currentHostState === 'live' && !isViewerHealthy()) {
+      if (
+        document.visibilityState === 'visible' &&
+        currentHostState === 'live' &&
+        !isViewerHealthy()
+      ) {
         void sendRejoinRequest(true);
       }
     };
@@ -1463,12 +1682,7 @@ export const useStreamStore = defineStore('stream', () => {
       () => window.removeEventListener('online', handleOnline),
     );
 
-    unsubscribers.push(
-      unsubRoom,
-      () => unsubOfferListener?.(),
-      unsubViewerAdded,
-      unsubViewerRemoved,
-    );
+    unsubscribers.push(unsubRoom, unsubMyViewer, unsubViewerAdded, unsubViewerRemoved);
     startStatsPolling();
   }
 
@@ -1478,7 +1692,7 @@ export const useStreamStore = defineStore('stream', () => {
     hostState,
     lastHostHeartbeat,
     hasReceivedOffer,
-    waitingForOffer,
+    hasBroadcastOnce,
     iceState,
     roomId,
     meta,
@@ -1492,7 +1706,10 @@ export const useStreamStore = defineStore('stream', () => {
     isBroadcaster,
     isViewer,
     setMediaGetters,
+    initHostRoom,
+    updateHostMeta,
     startBroadcast,
+    stopBroadcast,
     joinRoom,
     stopStream,
   };

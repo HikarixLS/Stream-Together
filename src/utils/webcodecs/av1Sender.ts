@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_BITRATE_BPS } from '../webrtc';
 import {
   chunkEncodedFrame,
   uint8ToBase64,
@@ -36,10 +37,9 @@ const KEYFRAME_COOLDOWN_MS = 400;
 function buildCandidateAv1Codecs(
   width: number,
   height: number,
-  fps: number,
   bitrateBps: number,
 ): string[] {
-  const highTier = width * height > 1920 * 1080 || fps >= 120 || bitrateBps >= 50_000_000;
+  const highTier = width * height > 1920 * 1080 || bitrateBps >= 50_000_000;
   if (highTier) {
     return ['av01.0.13H.08', 'av01.0.12H.08', 'av01.0.13M.08', 'av01.0.12M.08', 'av01.0.09M.08'];
   }
@@ -59,15 +59,17 @@ export async function probeAv1HwEncoder(
     return null;
   }
 
-  const candidates = buildCandidateAv1Codecs(width, height, fps, bitrateBps);
+  const targetFps = fps === 30 ? 30 : 60;
+  const targetBitrate = Math.min(DEFAULT_MAX_BITRATE_BPS, Math.max(MIN_BITRATE_BPS, bitrateBps));
+  const candidates = buildCandidateAv1Codecs(width, height, targetBitrate);
   for (const codec of candidates) {
     try {
       const support = await VideoEncoder.isConfigSupported({
         codec,
         width,
         height,
-        bitrate: Math.max(MIN_BITRATE_BPS, bitrateBps),
-        framerate: fps,
+        bitrate: targetBitrate,
+        framerate: targetFps,
         latencyMode: 'realtime',
         bitrateMode: 'constant',
         hardwareAcceleration: 'prefer-hardware',
@@ -120,9 +122,12 @@ export class Av1Sender {
     this.videoTrack = options.videoTrack;
     this.ctrlDc = options.ctrlDc;
     this.videoDc = options.videoDc;
-    this.targetFps = options.targetFps;
-    this.maxBitrateBps = Math.max(MIN_BITRATE_BPS, options.maxBitrateBps);
-    this.currentBitrateBps = Math.min(this.maxBitrateBps, Math.max(MIN_BITRATE_BPS, Math.round(this.maxBitrateBps * 0.65)));
+    this.targetFps = options.targetFps === 30 ? 30 : 60;
+    this.maxBitrateBps = DEFAULT_MAX_BITRATE_BPS;
+    this.currentBitrateBps = Math.min(
+      this.maxBitrateBps,
+      Math.max(MIN_BITRATE_BPS, Math.round(this.maxBitrateBps * 0.65)),
+    );
     this.onStats = options.onStats;
 
     this.videoDc.binaryType = 'arraybuffer';

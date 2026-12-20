@@ -1,12 +1,21 @@
 import { CLOUDFLARE_TURN_WORKER_URL } from '../config/turn.ts';
 
 export type VideoCodecChoice = 'auto' | 'h265' | 'h264' | 'av1' | 'vp9';
-export type StreamFps = 60 | 120;
-export type MaxBitrateMbps = 30 | 50 | 100;
+export type StreamFps = 30 | 60;
 export type StreamMode = 'webrtc' | 'webcodecs-av1';
 
-export const DEFAULT_MAX_BITRATE_MBPS: MaxBitrateMbps = 100;
+export const DEFAULT_MAX_BITRATE_MBPS = 100 as const;
+export const DEFAULT_MAX_BITRATE_BPS = 100_000_000 as const;
+export const DEFAULT_MAX_BITRATE_KBPS = 100_000 as const;
 export const ICE_CHECKING_TIMEOUT_MS = 20_000;
+
+export function normalizeStreamFps(fps: unknown): StreamFps {
+  return Number(fps) === 30 ? 30 : 60;
+}
+
+export function normalizeMaxBitrateMbps(_value?: unknown): number {
+  return DEFAULT_MAX_BITRATE_MBPS;
+}
 
 export interface VideoCodecOption {
   codec: VideoCodecChoice;
@@ -203,13 +212,12 @@ export interface VideoBitrateSdpParams {
 
 export function getVideoBitrateSdpParams(
   targetFps: number,
-  maxBitrateMbps: number,
+  _maxBitrateMbps: number = DEFAULT_MAX_BITRATE_MBPS,
 ): VideoBitrateSdpParams {
-  const maxKbps = Math.max(300, Math.round(maxBitrateMbps * 1000));
-  const rawStart = targetFps >= 120 ? 10_000 : 6_000;
-  const rawMin = targetFps >= 120 ? 2_500 : 1_500;
-  const startKbps = Math.min(maxKbps, Math.max(300, rawStart));
-  const minKbps = Math.min(startKbps, Math.max(300, rawMin));
+  const fps = normalizeStreamFps(targetFps);
+  const maxKbps = DEFAULT_MAX_BITRATE_KBPS;
+  const startKbps = fps === 60 ? 6_000 : 4_000;
+  const minKbps = fps === 60 ? 1_500 : 1_000;
   return { minKbps, startKbps, maxKbps };
 }
 
@@ -315,12 +323,16 @@ export async function applyVideoSenderTuning(
     params.encodings = [{}];
   }
 
-  const clampedBitrate = Math.min(100_000_000, Math.max(300_000, Math.round(options.maxBitrateBps)));
+  const clampedBitrate = Math.min(
+    DEFAULT_MAX_BITRATE_BPS,
+    Math.max(300_000, Math.round(options.maxBitrateBps)),
+  );
+  const clampedFps = normalizeStreamFps(options.maxFps);
   const useL1T1 = options.codec === 'h265' || options.codec === 'av1' || options.codec === 'vp9';
 
   params.degradationPreference = 'maintain-resolution';
   for (const enc of params.encodings) {
-    enc.maxFramerate = options.maxFps;
+    enc.maxFramerate = clampedFps;
     enc.maxBitrate = clampedBitrate;
     enc.scaleResolutionDownBy = 1;
     if (useL1T1) {
