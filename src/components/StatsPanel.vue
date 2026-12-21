@@ -91,6 +91,8 @@ const panelStyle = computed(() => ({
   top: `${rect.value.y}px`,
   width: `${rect.value.width}px`,
   height: `${rect.value.height}px`,
+  backgroundColor: 'var(--panel-bg)',
+  boxShadow: 'var(--shadow-panel)',
 }));
 
 const isCompact = computed(() => rect.value.width < 260);
@@ -179,14 +181,14 @@ onBeforeUnmount(() => {
 <template>
   <aside
     :style="panelStyle"
-    class="fixed z-30 flex flex-col overflow-hidden rounded-xl border border-zinc-800/90 bg-zinc-950/90 text-xs shadow-2xl backdrop-blur"
+    class="fixed z-30 flex flex-col overflow-hidden rounded-xl border border-[var(--border-hairline)] text-xs text-[var(--text-primary)] backdrop-blur-md"
     @dblclick.stop
     @pointerdown.stop
   >
     <div
       :class="[
-        'flex shrink-0 touch-none select-none items-center justify-between gap-2 border-b border-zinc-800 px-3 py-2',
-        dragging ? 'cursor-grabbing bg-zinc-900' : 'cursor-grab bg-zinc-950/80',
+        'flex shrink-0 touch-none select-none items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-2',
+        dragging ? 'cursor-grabbing bg-[var(--bg-subtle)]' : 'cursor-grab',
       ]"
       title="Kéo để di chuyển • Nhấp đúp để đặt lại"
       @pointerdown.stop="onDragStart"
@@ -195,20 +197,36 @@ onBeforeUnmount(() => {
       @pointercancel="onDragEnd"
       @dblclick.stop="resetPosition"
     >
-      <span class="truncate font-semibold text-zinc-200">
-        {{ isCompact ? 'Stats (2s)' : 'Giám sát phần cứng (2s)' }}
-      </span>
+      <div class="flex min-w-0 items-center gap-1.5">
+        <svg
+          class="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+          viewBox="0 0 16 16"
+          fill="currentColor"
+          aria-hidden="true"
+        >
+          <circle cx="5" cy="4" r="1.2" />
+          <circle cx="11" cy="4" r="1.2" />
+          <circle cx="5" cy="8" r="1.2" />
+          <circle cx="11" cy="8" r="1.2" />
+          <circle cx="5" cy="12" r="1.2" />
+          <circle cx="11" cy="12" r="1.2" />
+        </svg>
+        <span class="truncate font-medium text-[var(--text-primary)]">
+          {{ isCompact ? 'Stats (2s)' : 'Giám sát phần cứng (2s)' }}
+        </span>
+      </div>
+
       <div class="flex shrink-0 items-center gap-1.5">
         <span
           v-if="props.stats"
           :title="props.stats.implementation || 'Không rõ implementation'"
           :class="[
-            'rounded px-1.5 py-0.5 text-[10px] font-semibold',
+            'rounded-full border px-1.5 py-0.5 text-[10px] font-semibold',
             props.stats.acceleration === 'GPU'
-              ? 'bg-emerald-500/20 text-emerald-300'
+              ? 'border-[var(--ok-border)] bg-[var(--ok-bg)] text-[var(--ok)]'
               : props.stats.acceleration === 'CPU'
-                ? 'bg-amber-500/20 text-amber-300'
-                : 'bg-zinc-800 text-zinc-400',
+                ? 'border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn)]'
+                : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-muted)]',
           ]"
         >
           {{ props.stats.acceleration }}
@@ -216,7 +234,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           aria-label="Đóng bảng giám sát"
-          class="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+          class="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--text-muted)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           @click.stop="emit('close')"
         >
           ×
@@ -230,42 +248,50 @@ onBeforeUnmount(() => {
         isCompact ? 'text-[11px]' : 'text-xs',
       ]"
     >
-      <div v-if="props.stats" class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-zinc-300">
-        <span class="truncate text-zinc-500">Tuyến mạng:</span>
+      <div v-if="props.stats" class="grid grid-cols-2 gap-x-3 gap-y-1.5">
+        <span class="truncate text-[var(--text-muted)]">Tuyến mạng:</span>
         <span
           :class="[
             'truncate text-right font-mono tabular-nums',
             props.stats.networkRoute === 'Cloudflare TURN'
-              ? 'text-sky-300'
+              ? 'text-[var(--info)]'
               : props.stats.networkRoute === 'P2P Direct'
-                ? 'text-emerald-300'
-                : 'text-zinc-400',
+                ? 'text-[var(--ok)]'
+                : 'text-[var(--text-muted)]',
           ]"
         >
           {{ props.stats.networkRoute }}
         </span>
 
-        <span class="truncate text-zinc-500">Codec thực tế:</span>
-        <span class="truncate text-right font-mono text-zinc-100">{{ props.stats.actualCodec }}</span>
+        <span class="truncate text-[var(--text-muted)]">Codec thực tế:</span>
+        <span class="truncate text-right font-mono text-[var(--text-primary)]">
+          {{ props.stats.actualCodec }}
+        </span>
 
-        <span class="truncate text-zinc-500">Độ phân giải:</span>
-        <span class="truncate text-right font-mono tabular-nums">{{ props.stats.actualResolution }}</span>
+        <span class="truncate text-[var(--text-muted)]">Độ phân giải:</span>
+        <span class="truncate text-right font-mono tabular-nums text-[var(--text-secondary)]">
+          {{ props.stats.actualResolution }}
+        </span>
 
-        <span class="truncate text-zinc-500">FPS thực tế:</span>
-        <span class="truncate text-right font-mono tabular-nums">{{ props.stats.actualFps }} fps</span>
+        <span class="truncate text-[var(--text-muted)]">FPS thực tế:</span>
+        <span class="truncate text-right font-mono tabular-nums text-[var(--text-secondary)]">
+          {{ props.stats.actualFps }} fps
+        </span>
 
-        <span class="truncate text-zinc-500">Bitrate thực tế:</span>
-        <span class="truncate text-right font-mono tabular-nums text-indigo-300">{{ props.stats.actualBitrateMbps }} Mbps</span>
+        <span class="truncate text-[var(--text-muted)]">Bitrate thực tế:</span>
+        <span class="truncate text-right font-mono tabular-nums text-[var(--accent-text)]">
+          {{ props.stats.actualBitrateMbps }} Mbps
+        </span>
 
-        <span class="truncate text-zinc-500">Ping (RTT):</span>
-        <span class="truncate text-right font-mono tabular-nums">
+        <span class="truncate text-[var(--text-muted)]">Ping (RTT):</span>
+        <span class="truncate text-right font-mono tabular-nums text-[var(--text-secondary)]">
           {{ props.stats.rttMs !== null ? `${props.stats.rttMs} ms` : '—' }}
         </span>
 
         <template v-if="props.isBroadcaster && !props.stats.isWebCodecs">
-          <span class="truncate text-zinc-500">Giới hạn CL:</span>
+          <span class="truncate text-[var(--text-muted)]">Giới hạn CL:</span>
           <span
-            class="truncate text-right font-mono tabular-nums"
+            class="truncate text-right font-mono tabular-nums text-[var(--text-secondary)]"
             :title="`Resolution changes: ${props.stats.qualityLimitationResolutionChanges}`"
           >
             {{ props.stats.qualityLimitationReason }}
@@ -277,31 +303,42 @@ onBeforeUnmount(() => {
 
         <template v-if="props.stats.isWebCodecs && props.stats.webCodecs">
           <template v-if="props.isBroadcaster">
-            <span class="truncate text-zinc-500">Encode Queue:</span>
-            <span class="truncate text-right font-mono tabular-nums">{{ props.stats.webCodecs.encodeQueueSize ?? 0 }}</span>
-            <span class="truncate text-zinc-500">KF Requests:</span>
-            <span class="truncate text-right font-mono tabular-nums">{{ props.stats.webCodecs.kfRequests ?? 0 }}</span>
+            <span class="truncate text-[var(--text-muted)]">Encode Queue:</span>
+            <span class="truncate text-right font-mono tabular-nums text-[var(--text-secondary)]">
+              {{ props.stats.webCodecs.encodeQueueSize ?? 0 }}
+            </span>
+            <span class="truncate text-[var(--text-muted)]">KF Requests:</span>
+            <span class="truncate text-right font-mono tabular-nums text-[var(--text-secondary)]">
+              {{ props.stats.webCodecs.kfRequests ?? 0 }}
+            </span>
           </template>
           <template v-else>
-            <span class="truncate text-zinc-500">Decoded FPS:</span>
-            <span class="truncate text-right font-mono tabular-nums">{{ props.stats.webCodecs.decodedFps ?? 0 }}</span>
-            <span class="truncate text-zinc-500">Loss / Drop:</span>
-            <span class="truncate text-right font-mono tabular-nums">
+            <span class="truncate text-[var(--text-muted)]">Decoded FPS:</span>
+            <span class="truncate text-right font-mono tabular-nums text-[var(--text-secondary)]">
+              {{ props.stats.webCodecs.decodedFps ?? 0 }}
+            </span>
+            <span class="truncate text-[var(--text-muted)]">Loss / Drop:</span>
+            <span class="truncate text-right font-mono tabular-nums text-[var(--text-secondary)]">
               {{ props.stats.webCodecs.lossEvents ?? 0 }} / {{ props.stats.webCodecs.droppedFrames ?? 0 }}
             </span>
           </template>
-          <span class="truncate text-zinc-500">Epoch:</span>
-          <span class="truncate text-right font-mono tabular-nums">{{ props.stats.webCodecs.epoch ?? 0 }}</span>
+          <span class="truncate text-[var(--text-muted)]">Epoch:</span>
+          <span class="truncate text-right font-mono tabular-nums text-[var(--text-secondary)]">
+            {{ props.stats.webCodecs.epoch ?? 0 }}
+          </span>
         </template>
 
         <template v-if="props.stats.implementation">
-          <span class="col-span-2 truncate pt-1 text-[10px] text-zinc-500" :title="props.stats.implementation">
+          <span
+            class="col-span-2 truncate pt-1 text-[10px] text-[var(--text-muted)]"
+            :title="props.stats.implementation"
+          >
             Impl: {{ props.stats.implementation }}
           </span>
         </template>
       </div>
 
-      <p v-else class="text-zinc-400">
+      <p v-else class="text-[var(--text-muted)]">
         {{
           props.isBroadcaster
             ? 'Chờ người xem kết nối để đo phần cứng...'
@@ -311,7 +348,7 @@ onBeforeUnmount(() => {
 
       <p
         v-if="props.isBroadcaster && props.errorMessage"
-        class="mt-2 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] text-rose-200"
+        class="mt-2 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-bg)] px-2 py-1 text-[11px] text-[var(--danger)]"
       >
         {{ props.errorMessage }}
       </p>
@@ -335,7 +372,7 @@ onBeforeUnmount(() => {
 
     <!-- Corner resize grip -->
     <div
-      class="absolute right-0 bottom-0 flex h-5 w-5 cursor-nwse-resize touch-none items-end justify-end p-0.5 text-zinc-500 transition hover:text-zinc-200"
+      class="absolute right-0 bottom-0 flex h-5 w-5 cursor-nwse-resize touch-none items-end justify-end p-0.5 text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
       title="Kéo để thay đổi kích thước"
       @pointerdown="(e) => onResizeStart(e, 'corner')"
       @pointermove="onResizeMove"

@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import StatsPanel from '../components/StatsPanel.vue';
+import ThemeToggle from '../components/ThemeToggle.vue';
 import { isHostRoomFlag, useStreamStore } from '../stores/useStreamStore';
 import { createAudioBooster } from '../utils/audioBoost';
 import {
@@ -203,11 +204,11 @@ const volumeTrackStyle = computed(() => {
   const normalEnd = Math.min(ratio, 25);
   if (ratio <= 25) {
     return {
-      background: `linear-gradient(to right, #4f46e5 0%, #4f46e5 ${normalEnd}%, #27272a ${normalEnd}%, #27272a 100%)`,
+      background: `linear-gradient(to right, var(--accent) 0%, var(--accent) ${normalEnd}%, var(--track-bg) ${normalEnd}%, var(--track-bg) 100%)`,
     };
   }
   return {
-    background: `linear-gradient(to right, #4f46e5 0%, #4f46e5 25%, #f59e0b 25%, #f59e0b ${ratio}%, #27272a ${ratio}%, #27272a 100%)`,
+    background: `linear-gradient(to right, var(--accent) 0%, var(--accent) 25%, var(--warn) 25%, var(--warn) ${ratio}%, var(--track-bg) ${ratio}%, var(--track-bg) 100%)`,
   };
 });
 
@@ -483,28 +484,34 @@ onBeforeUnmount(() => {
   <div
     ref="playerContainerRef"
     :class="[
-      'relative flex h-screen w-screen flex-col overflow-hidden bg-zinc-950',
+      'relative flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]',
       isFullscreen && cursorHidden ? 'cursor-none' : '',
     ]"
     @pointermove="isFullscreen && resetCursorHideTimer()"
   >
     <header
       v-if="!isFullscreen"
-      class="z-20 flex h-14 shrink-0 items-center justify-between gap-3 overflow-x-auto border-b border-zinc-800/80 bg-zinc-950/90 px-4 backdrop-blur"
+      class="z-20 flex h-14 shrink-0 items-center justify-between gap-3 overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4"
     >
-      <div class="flex shrink-0 items-center gap-2.5">
+      <div class="flex shrink-0 items-center gap-2">
         <span
           :class="[
-            'inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-bold tracking-wide',
+            'inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-xs font-semibold tracking-wide',
             streamStore.status === 'live'
-              ? 'bg-rose-600/20 text-rose-400'
-              : 'bg-zinc-800 text-zinc-300',
+              ? 'border-[var(--ok-border)] bg-[var(--ok-bg)] text-[var(--ok)]'
+              : isHostEnded
+                ? 'border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger)]'
+                : 'border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn)]',
           ]"
         >
           <span
             :class="[
               'h-2 w-2 rounded-full',
-              streamStore.status === 'live' ? 'animate-pulse bg-rose-500' : 'bg-zinc-500',
+              streamStore.status === 'live'
+                ? 'animate-pulse bg-[var(--ok)]'
+                : isHostEnded
+                  ? 'bg-[var(--danger)]'
+                  : 'bg-[var(--warn)]',
             ]"
           ></span>
           {{ statusLabel }}
@@ -515,33 +522,33 @@ onBeforeUnmount(() => {
           :class="[
             'inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-lg border px-2.5 font-mono text-xs',
             streamStore.iceState === 'connected' || streamStore.iceState === 'completed'
-              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+              ? 'border-[var(--ok-border)] bg-[var(--ok-bg)] text-[var(--ok)]'
               : streamStore.iceState === 'failed' || streamStore.iceState === 'disconnected'
-                ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                ? 'border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn)]'
                 : streamStore.iceState === 'checking'
-                  ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
-                  : 'border-zinc-700 bg-zinc-900 text-zinc-300',
+                  ? 'border-[var(--info-border)] bg-[var(--info-bg)] text-[var(--info)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]',
           ]"
         >
           ICE: {{ streamStore.iceState }}
         </span>
 
-        <span class="h-5 w-px shrink-0 bg-white/10" aria-hidden="true"></span>
+        <span class="h-5 w-px shrink-0 bg-[var(--border-hairline)]" aria-hidden="true"></span>
 
-        <span class="inline-flex h-9 shrink-0 items-center whitespace-nowrap font-mono text-xs text-zinc-400">
-          Phòng: <strong class="ml-1 text-zinc-100">{{ routeRoomId }}</strong>
+        <span class="inline-flex h-9 shrink-0 items-center whitespace-nowrap font-mono text-xs text-[var(--text-muted)]">
+          Phòng: <strong class="ml-1 text-[var(--text-primary)]">{{ routeRoomId }}</strong>
         </span>
 
-        <span class="inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 text-xs font-medium text-zinc-200">
+        <span class="inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-xs font-medium text-[var(--text-secondary)]">
           {{ codecBadgeLabel }}
         </span>
 
-        <span class="inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 text-xs font-medium tabular-nums text-zinc-200">
+        <span class="inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-xs font-medium tabular-nums text-[var(--text-secondary)]">
           {{ displayFps }} FPS
         </span>
 
-        <span class="inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 text-xs text-zinc-300">
-          Người xem: <strong class="ml-1 tabular-nums text-indigo-400">{{ streamStore.viewerCount }}</strong>
+        <span class="inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-xs text-[var(--text-muted)]">
+          Người xem: <strong class="ml-1 tabular-nums text-[var(--text-primary)]">{{ streamStore.viewerCount }}</strong>
         </span>
       </div>
 
@@ -552,8 +559,8 @@ onBeforeUnmount(() => {
             :class="[
               'inline-flex h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg border px-3 text-xs font-medium transition',
               showSettings
-                ? 'border-indigo-500/60 bg-indigo-600/20 text-indigo-200'
-                : 'border-zinc-800 bg-zinc-900 text-zinc-200 hover:bg-zinc-800',
+                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
             ]"
             @click="showSettings = !showSettings"
           >
@@ -563,7 +570,7 @@ onBeforeUnmount(() => {
           <button
             v-if="streamStore.status === 'live'"
             type="button"
-            class="inline-flex h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg bg-amber-600 px-3 text-xs font-semibold text-white transition hover:bg-amber-500"
+            class="inline-flex h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 text-xs font-semibold text-[var(--warn)] transition hover:opacity-90"
             @click="handleStopBroadcastStayInRoom"
           >
             Dừng phát
@@ -572,13 +579,13 @@ onBeforeUnmount(() => {
             v-else-if="canBroadcast"
             type="button"
             :disabled="startingBroadcast"
-            class="inline-flex h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg bg-indigo-600 px-3 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-60"
+            class="inline-flex h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg bg-[var(--accent)] px-3 text-xs font-semibold text-[var(--accent-fg)] transition hover:bg-[var(--accent-hover)] disabled:opacity-60"
             @click="handleStartBroadcast"
           >
             {{ streamStore.hasBroadcastOnce ? 'Phát lại' : 'Bắt đầu phát' }}
           </button>
 
-          <span class="h-5 w-px shrink-0 bg-white/10" aria-hidden="true"></span>
+          <span class="h-5 w-px shrink-0 bg-[var(--border-hairline)]" aria-hidden="true"></span>
         </template>
 
         <button
@@ -586,8 +593,8 @@ onBeforeUnmount(() => {
           :class="[
             'inline-flex h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg border px-3 text-xs font-medium transition',
             showStats
-              ? 'border-indigo-500/60 bg-indigo-600/20 text-indigo-200'
-              : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800',
+              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+              : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
           ]"
           @click="showStats = !showStats"
         >
@@ -596,29 +603,34 @@ onBeforeUnmount(() => {
 
         <button
           type="button"
-          class="inline-flex h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+          :class="[
+            'inline-flex h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg border px-3 text-xs font-medium transition',
+            copiedInvite
+              ? 'border-[var(--ok-border)] bg-[var(--ok-bg)] text-[var(--ok)]'
+              : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
+          ]"
           @click="copyInviteLink"
         >
           {{ copiedInvite ? 'Đã chép' : 'Chép link' }}
         </button>
 
         <template v-if="!isHostSession">
-          <span class="h-5 w-px shrink-0 bg-white/10" aria-hidden="true"></span>
+          <span class="h-5 w-px shrink-0 bg-[var(--border-hairline)]" aria-hidden="true"></span>
 
           <div
-            class="inline-flex h-9 shrink-0 items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5"
+            class="inline-flex h-9 shrink-0 items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5"
             @wheel="handleVolumeWheel"
           >
             <button
               type="button"
-              class="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded text-zinc-200 transition hover:bg-zinc-800 hover:text-white"
+              class="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
               :title="volumePercent === 0 ? 'Bật tiếng' : 'Tắt tiếng'"
               :aria-label="volumePercent === 0 ? 'Bật tiếng' : 'Tắt tiếng'"
               @click="toggleMute"
             >
               <svg
                 v-if="volumePercent === 0"
-                class="h-4 w-4 text-rose-400"
+                class="h-4 w-4 text-[var(--danger)]"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
@@ -630,7 +642,7 @@ onBeforeUnmount(() => {
               </svg>
               <svg
                 v-else
-                :class="['h-4 w-4', volumePercent > 100 ? 'text-amber-400' : 'text-zinc-200']"
+                :class="['h-4 w-4', volumePercent > 100 ? 'text-[var(--warn)]' : 'text-[var(--text-secondary)]']"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
@@ -648,7 +660,7 @@ onBeforeUnmount(() => {
                 :style="volumeTrackStyle"
               ></div>
               <span
-                class="pointer-events-none absolute left-1/4 top-1/2 h-3.5 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/80"
+                class="pointer-events-none absolute left-1/4 top-1/2 h-3.5 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--tick-bg)]"
                 title="100%"
               ></span>
               <input
@@ -666,7 +678,7 @@ onBeforeUnmount(() => {
             <span
               :class="[
                 'min-w-[44px] shrink-0 text-right font-mono text-xs font-semibold tabular-nums',
-                volumePercent > 100 ? 'text-amber-400' : 'text-zinc-200',
+                volumePercent > 100 ? 'text-[var(--warn)]' : 'text-[var(--text-primary)]',
               ]"
             >
               {{ volumePercent }}%
@@ -674,11 +686,13 @@ onBeforeUnmount(() => {
           </div>
         </template>
 
-        <span class="h-5 w-px shrink-0 bg-white/10" aria-hidden="true"></span>
+        <span class="h-5 w-px shrink-0 bg-[var(--border-hairline)]" aria-hidden="true"></span>
+
+        <ThemeToggle />
 
         <button
           type="button"
-          class="inline-flex h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+          class="inline-flex h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
           @click="toggleFullscreen"
         >
           Toàn màn hình
@@ -686,7 +700,7 @@ onBeforeUnmount(() => {
 
         <button
           type="button"
-          class="inline-flex h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg bg-rose-600 px-3 text-xs font-semibold text-white transition hover:bg-rose-500"
+          class="inline-flex h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg bg-[var(--danger-solid)] px-3 text-xs font-semibold text-white transition hover:bg-[var(--danger-solid-hover)]"
           @click="handleExit"
         >
           Rời phòng
@@ -722,7 +736,7 @@ onBeforeUnmount(() => {
       <button
         v-if="!isFullscreen && needsAudioUnlock && !isHostSession && hasMediaSignal"
         type="button"
-        class="absolute right-6 bottom-6 z-30 cursor-pointer rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white shadow-xl shadow-indigo-600/40 transition hover:bg-indigo-500 active:scale-95"
+        class="absolute right-6 bottom-6 z-30 cursor-pointer rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-fg)] transition hover:bg-[var(--accent-hover)]"
         @click.stop="handleUnlockAudio"
       >
         Bấm để bật tiếng
@@ -731,23 +745,26 @@ onBeforeUnmount(() => {
       <!-- Host in-room settings panel -->
       <div
         v-if="showHostSettingsPanel"
-        class="absolute inset-0 z-20 flex items-center justify-center bg-zinc-950/85 px-4 backdrop-blur-sm"
+        class="absolute inset-0 z-20 flex items-center justify-center bg-black/75 px-4 backdrop-blur-sm"
         @dblclick.stop
       >
-        <div class="w-full max-w-md space-y-5 rounded-2xl border border-zinc-800 bg-zinc-900/95 p-5 shadow-2xl sm:p-6">
+        <div
+          class="w-full max-w-md space-y-5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 text-[var(--text-primary)] sm:p-6"
+          :style="{ boxShadow: 'var(--shadow-panel)' }"
+        >
           <div class="flex items-start justify-between gap-3">
             <div>
-              <h2 class="text-base font-semibold text-zinc-50">
-                {{ streamStore.status === 'live' ? 'Cài đặt phát (đang live)' : 'Thiết lập phát màn hình' }}
+              <h2 class="text-base font-semibold text-[var(--text-primary)]">
+                {{ streamStore.status === 'live' ? 'Cài đặt phát' : 'Thiết lập phát màn hình' }}
               </h2>
-              <p class="mt-0.5 text-xs text-zinc-400">
-                Phòng <strong class="font-mono text-zinc-200">{{ routeRoomId }}</strong> — chọn Codec &amp; FPS trước khi phát.
+              <p class="mt-0.5 text-xs text-[var(--text-muted)]">
+                Phòng <strong class="font-mono text-[var(--text-secondary)]">{{ routeRoomId }}</strong> — chọn Codec &amp; FPS.
               </p>
             </div>
             <button
               v-if="streamStore.status === 'live'"
               type="button"
-              class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
               aria-label="Đóng cài đặt"
               @click="showSettings = false"
             >
@@ -758,47 +775,47 @@ onBeforeUnmount(() => {
           <div
             v-if="hostUiError"
             role="alert"
-            class="rounded-xl border border-rose-500/40 bg-rose-950/50 px-3.5 py-2.5 text-xs text-rose-200"
+            class="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3 py-2 text-xs text-[var(--danger)]"
           >
             {{ hostUiError }}
           </div>
 
           <div v-if="canBroadcast" class="space-y-4">
             <div class="space-y-2">
-              <span class="block text-xs font-medium text-zinc-300">Codec Video (tự fallback H.264)</span>
+              <span class="block text-xs font-medium text-[var(--text-secondary)]">Codec Video</span>
               <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 <button
                   v-for="item in availableCodecs"
                   :key="item.codec"
                   type="button"
                   :class="[
-                    'cursor-pointer rounded-xl border px-3 py-2 text-xs font-semibold transition',
+                    'h-9 cursor-pointer rounded-lg border px-3 text-xs font-medium transition',
                     hostCodec === item.codec
-                      ? 'border-indigo-500 bg-indigo-600/20 text-indigo-200'
-                      : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200',
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
                   ]"
                   @click="handleHostCodecChange(item.codec)"
                 >
                   {{ item.label }}
                 </button>
               </div>
-              <p class="rounded-lg bg-zinc-950/80 px-3 py-2 text-xs leading-relaxed text-zinc-400">
+              <p class="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs leading-relaxed text-[var(--text-muted)]">
                 {{ selectedCodecOption.note }}
               </p>
             </div>
 
             <div class="space-y-1.5">
-              <span class="block text-xs font-medium text-zinc-300">Tốc độ khung hình</span>
-              <div class="grid grid-cols-2 gap-2 rounded-xl bg-zinc-950 p-1">
+              <span class="block text-xs font-medium text-[var(--text-secondary)]">Tốc độ khung hình</span>
+              <div class="grid grid-cols-2 gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
                 <button
                   v-for="rate in ([30, 60] as const)"
                   :key="rate"
                   type="button"
                   :class="[
-                    'h-9 cursor-pointer rounded-lg text-xs font-semibold tabular-nums transition',
+                    'h-9 cursor-pointer rounded-md text-xs font-semibold tabular-nums transition',
                     hostFps === rate
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-zinc-400 hover:text-zinc-200',
+                      ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
                   ]"
                   @click="handleHostFpsChange(rate)"
                 >
@@ -807,15 +824,15 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <label class="flex cursor-pointer items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5">
+            <label class="flex cursor-pointer items-center justify-between rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5">
               <div>
-                <span class="block text-sm font-medium text-zinc-200">Chia sẻ âm thanh hệ thống / cửa sổ</span>
-                <span class="block text-xs text-zinc-500">Tắt bộ lọc thoại &amp; cô lập âm thanh ứng dụng</span>
+                <span class="block text-sm font-medium text-[var(--text-primary)]">Chia sẻ âm thanh</span>
+                <span class="block text-xs text-[var(--text-muted)]">Cô lập âm thanh cửa sổ / thẻ</span>
               </div>
               <input
                 v-model="hostCaptureAudio"
                 type="checkbox"
-                class="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-indigo-600"
+                class="h-4 w-4 rounded accent-[var(--accent)]"
                 @change="saveHostSettings"
               />
             </label>
@@ -823,7 +840,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               :disabled="startingBroadcast"
-              class="h-11 w-full cursor-pointer rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white shadow-lg shadow-indigo-600/20 transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-60"
+              class="h-10 w-full cursor-pointer rounded-lg bg-[var(--accent)] px-4 text-sm font-medium text-[var(--accent-fg)] transition hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-60"
               @click="handleStartBroadcast"
             >
               {{
@@ -836,8 +853,8 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <p v-else class="text-xs leading-relaxed text-zinc-400">
-            Trình duyệt hiện tại không hỗ trợ API chia sẻ màn hình (<code class="text-zinc-200">getDisplayMedia</code>).
+          <p v-else class="text-xs leading-relaxed text-[var(--text-muted)]">
+            Trình duyệt hiện tại không hỗ trợ API chia sẻ màn hình (<code class="text-[var(--text-secondary)]">getDisplayMedia</code>).
           </p>
         </div>
       </div>
@@ -845,20 +862,25 @@ onBeforeUnmount(() => {
       <!-- Viewer waiting overlay -->
       <div
         v-else-if="!isFullscreen && !isHostSession && (!hasMediaSignal || isHostEnded || streamStore.hostState === 'waiting')"
-        class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-4 bg-zinc-950/90 px-4 text-center"
+        class="absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/80 px-4 text-center"
         @dblclick.stop
       >
-        <p class="max-w-md text-sm text-zinc-300">
-          {{ waitingMessage }}
-        </p>
-        <button
-          v-if="isHostEnded"
-          type="button"
-          class="cursor-pointer rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500"
-          @click="handleExit"
+        <div
+          class="flex max-w-md flex-col items-center gap-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-6 py-5 text-[var(--text-primary)]"
+          :style="{ boxShadow: 'var(--shadow-panel)' }"
         >
-          Quay về trang chủ
-        </button>
+          <p class="text-sm text-[var(--text-secondary)]">
+            {{ waitingMessage }}
+          </p>
+          <button
+            v-if="isHostEnded"
+            type="button"
+            class="h-9 cursor-pointer rounded-lg bg-[var(--accent)] px-4 text-xs font-medium text-[var(--accent-fg)] transition hover:bg-[var(--accent-hover)]"
+            @click="handleExit"
+          >
+            Quay về trang chủ
+          </button>
+        </div>
       </div>
     </div>
   </div>
