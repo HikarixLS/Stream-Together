@@ -18,13 +18,9 @@ import { db } from '../config/firebase';
 import {
   applyVideoCodecPreferences,
   applyVideoSenderTuning,
-  createPeerConnection,
-  createTurnFallbackIceWatchdog,
   DEFAULT_MAX_BITRATE_BPS,
   DEFAULT_MAX_BITRATE_MBPS,
-  fetchIceServers,
   getVideoBitrateSdpParams,
-  ICE_CHECKING_TIMEOUT_MS,
   injectVideoBitrateSdp,
   isValidCustomRoomId,
   normalizeStreamFps,
@@ -32,6 +28,24 @@ import {
   type StreamMode,
   type VideoCodecChoice,
 } from '../utils/webrtc';
+import {
+  applyTurnIceConfiguration,
+  createOffererTurnFallbackController,
+  createPrioritizedCandidateSender,
+  createStunOnlyPeerConnection,
+  detectActiveIcePath,
+  fetchTurnIceServers,
+  TURN_FALLBACK_CHECKING_TIMEOUT_MS,
+  TURN_MAX_BITRATE_BPS,
+  TURN_MAX_BITRATE_MBPS,
+  type PrioritizedCandidateSender,
+} from '../utils/ice';
+import {
+  createMappedPortCandidateHelper,
+  DEFAULT_PORT_MAX,
+  DEFAULT_PORT_MIN,
+  type MappedPortCandidateHelper,
+} from '../utils/mappedPortCandidate';
 import {
   collectPeerStats,
   type StatsByteSample,
@@ -234,6 +248,7 @@ export const useStreamStore = defineStore('stream', () => {
   const viewerPeers = new Map<string, RTCPeerConnection>();
   const viewerAv1Senders = new Map<string, Av1Sender>();
   const viewerAv1Stats = new Map<string, Av1SenderStats>();
+  const viewerPeerTurnCapped = new Map<string, boolean>();
   const viewerCleanups = new Map<string, () => void>();
   const handledViewerSession = new Map<string, string>();
   const handledRejoinTs = new Map<string, number>();
@@ -253,7 +268,6 @@ export const useStreamStore = defineStore('stream', () => {
   let activeHostRoomRef: ReturnType<typeof dbRef> | null = null;
   let activeHostRoomId = '';
   let activeBroadcastSessionId = '';
-  let hostIceServers: RTCIceServer[] | null = null;
   let hostCanWebCodecsAv1 = false;
   let hostFallbackCodec: VideoCodecChoice = 'auto';
   let hostTargetFps: StreamFps = 60;
@@ -265,7 +279,6 @@ export const useStreamStore = defineStore('stream', () => {
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let watchdogTimer: ReturnType<typeof setInterval> | null = null;
   let iceDisconnectedTimer: ReturnType<typeof setTimeout> | null = null;
-  let stopIceCheckingWatchdog: (() => void) | null = null;
 
   let prevStatsSample: StatsByteSample | null = null;
   let prevStatsPeer: RTCPeerConnection | null = null;
@@ -290,6 +303,36 @@ export const useStreamStore = defineStore('stream', () => {
     stats.value = null;
   }
 
+  async function syncPeerBitrateForIcePath(
+    viewerId: string,
+    pc: RTCPeerConnection,
+    isRelay: boolean,
+  ): Promise<void> {
+    const prevCapped = viewerPeerTurnCapped.get(viewerId);
+    if (prevCapped === isRelay) return;
+    viewerPeerTurnCapped.set(viewerId, isRelay);
+
+    const targetBps = isRelay ? TURN_MAX_BITRATE_BPS : DEFAULT_MAX_BITRATE_BPS;
+    const av1Sender = viewerAv1Senders.get(viewerId);
+    if (av1Sender) {
+      av1Sender.setMaxBitrateCap(targetBps);
+      return;
+    }
+
+    const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+    if (videoSender && !isPeerClosed(pc)) {
+      try {
+        await applyVideoSenderTuning(videoSender, {
+          codec: hostFallbackCodec,
+          maxFps: hostTargetFps,
+          maxBitrateBps: targetBps,
+        });
+      } catch {
+        // Ignore transient setParameters errors
+      }
+    }
+  }
+
   function startStatsPolling(): void {
     stopStatsPolling();
     const poll = async () => {
@@ -298,7 +341,13 @@ export const useStreamStore = defineStore('stream', () => {
 
       if (role.value === 'broadcaster') {
         statsRole = 'broadcaster';
-        for (const pc of viewerPeers.values()) {
+        for (const [vId, pc] of viewerPeers.entries()) {
+          if (pc.connectionState !== 'closed' && pc.iceConnectionState !== 'closed') {
+            const path = await detectActiveIcePath(pc);
+            if (path.mode === 'turn-relay' || path.mode === 'ipv6-p2p' || path.mode === 'ipv4-p2p') {
+              await syncPeerBitrateForIcePath(vId, pc, path.mode === 'turn-relay');
+            }
+          }
           if (pc.connectionState === 'connected') {
             targetPc = pc;
             break;
@@ -326,6 +375,9 @@ export const useStreamStore = defineStore('stream', () => {
         const result = await collectPeerStats(targetPc, statsRole, prevStatsSample);
         prevStatsSample = result.nextSample;
         latestRttMs = result.snapshot.rttMs;
+        const isTurnRelay = result.snapshot.icePath?.mode === 'turn-relay';
+        result.snapshot.isTurnBitrateCapped = isTurnRelay;
+        result.snapshot.bitrateCapMbps = isTurnRelay ? TURN_MAX_BITRATE_MBPS : null;
 
         for (const sender of viewerAv1Senders.values()) {
           sender.updateRtt(latestRttMs);
@@ -395,41 +447,51 @@ export const useStreamStore = defineStore('stream', () => {
     options?: {
       bufferLocalUntilFlush?: boolean;
       isStale?: () => boolean;
+      mappedPortHelper?: MappedPortCandidateHelper;
     },
   ): {
+    candidateSender: PrioritizedCandidateSender;
+    mappedPortHelper: MappedPortCandidateHelper;
     flushLocalCandidates: () => Promise<void>;
     flushRemoteCandidates: () => Promise<void>;
     attachRemoteCandidates: () => Unsubscribe;
+    dispose: () => void;
   } {
-    const pendingLocalCandidates: string[] = [];
+    const pendingLocalCandidates: RTCIceCandidateInit[] = [];
     const pendingRemoteCandidates: RTCIceCandidateInit[] = [];
     let localReady = !options?.bufferLocalUntilFlush;
     let remoteReady = false;
     const isStale = options?.isStale ?? (() => false);
+    const mappedPortHelper =
+      options?.mappedPortHelper ?? createMappedPortCandidateHelper(DEFAULT_PORT_MIN, DEFAULT_PORT_MAX);
 
-    const pushLocalCandidate = (json: string): Promise<void> =>
-      push(localCandidatesRef, json)
-        .then(() => undefined)
-        .catch(() => {
-          // Ignore transient candidate write errors during teardown
-        });
+    const pushLocalCandidateJson = (json: string): void => {
+      if (isPeerClosed(pc) || isStale()) return;
+      void push(localCandidatesRef, json).catch(() => {
+        // Ignore transient candidate write errors during teardown
+      });
+    };
+
+    const candidateSender = createPrioritizedCandidateSender(pushLocalCandidateJson);
 
     pc.onicecandidate = (event) => {
       if (!event.candidate || isPeerClosed(pc) || isStale()) return;
-      const json = JSON.stringify(event.candidate.toJSON());
-      if (!localReady) {
-        pendingLocalCandidates.push(json);
-        return;
+      const rewrittenList = mappedPortHelper.processCandidate(event.candidate);
+      for (const candInit of rewrittenList) {
+        if (!localReady) {
+          pendingLocalCandidates.push(candInit);
+        } else {
+          candidateSender.handleCandidate(candInit);
+        }
       }
-      void pushLocalCandidate(json);
     };
 
     const flushLocalCandidates = async (): Promise<void> => {
       localReady = true;
       const buffered = pendingLocalCandidates.splice(0, pendingLocalCandidates.length);
-      for (const json of buffered) {
+      for (const cand of buffered) {
         if (isPeerClosed(pc) || isStale()) break;
-        await pushLocalCandidate(json);
+        candidateSender.handleCandidate(cand);
       }
     };
 
@@ -468,7 +530,21 @@ export const useStreamStore = defineStore('stream', () => {
       }
     };
 
-    return { flushLocalCandidates, flushRemoteCandidates, attachRemoteCandidates };
+    const dispose = (): void => {
+      pendingLocalCandidates.length = 0;
+      pendingRemoteCandidates.length = 0;
+      mappedPortHelper.reset('pc-closed');
+      candidateSender.dispose();
+    };
+
+    return {
+      candidateSender,
+      mappedPortHelper,
+      flushLocalCandidates,
+      flushRemoteCandidates,
+      attachRemoteCandidates,
+      dispose,
+    };
   }
 
   function closePeer(pc: RTCPeerConnection): void {
@@ -499,6 +575,7 @@ export const useStreamStore = defineStore('stream', () => {
       viewerAv1Senders.delete(viewerId);
     }
     viewerAv1Stats.delete(viewerId);
+    viewerPeerTurnCapped.delete(viewerId);
     const pc = viewerPeers.get(viewerId);
     if (pc) {
       closePeer(pc);
@@ -522,6 +599,7 @@ export const useStreamStore = defineStore('stream', () => {
     }
     viewerAv1Senders.clear();
     viewerAv1Stats.clear();
+    viewerPeerTurnCapped.clear();
 
     for (const pc of viewerPeers.values()) {
       closePeer(pc);
@@ -557,8 +635,6 @@ export const useStreamStore = defineStore('stream', () => {
       clearTimeout(iceDisconnectedTimer);
       iceDisconnectedTimer = null;
     }
-    stopIceCheckingWatchdog?.();
-    stopIceCheckingWatchdog = null;
   }
 
   function clearListenersAndPeers(): void {
@@ -678,7 +754,6 @@ export const useStreamStore = defineStore('stream', () => {
       hostState.value !== 'live' ||
       !roomRef ||
       !stream ||
-      !hostIceServers ||
       activeBroadcastSessionId !== sessionId
     ) {
       return;
@@ -707,18 +782,9 @@ export const useStreamStore = defineStore('stream', () => {
 
       const viewersRef = child(roomRef, 'viewers');
       const viewerNodeRef = child(viewersRef, viewerId);
-      const pc = createPeerConnection(hostIceServers);
+      // Stage 1: STUN-only (no TURN fetched until P2P checking fails or times out)
+      const pc = createStunOnlyPeerConnection();
       viewerPeers.set(viewerId, pc);
-
-      const stopIceWatch = createTurnFallbackIceWatchdog(
-        pc,
-        () => {
-          if (viewerPeers.get(viewerId) === pc && !isStale()) {
-            iceState.value = 'failed';
-          }
-        },
-        ICE_CHECKING_TIMEOUT_MS,
-      );
 
       pc.oniceconnectionstatechange = () => {
         if (!isStale()) syncBroadcasterIceState();
@@ -727,12 +793,119 @@ export const useStreamStore = defineStore('stream', () => {
 
       const sdpBitrateParams = getVideoBitrateSdpParams(hostTargetFps, DEFAULT_MAX_BITRATE_MBPS);
 
-      // Buffer local ICE candidates until the new offer is atomically saved to Firebase
-      const { flushLocalCandidates, flushRemoteCandidates, attachRemoteCandidates } = bindTrickleIce(
+      // Buffer local ICE candidates until the initial offer is atomically saved to Firebase
+      const {
+        candidateSender,
+        mappedPortHelper,
+        flushLocalCandidates,
+        flushRemoteCandidates,
+        attachRemoteCandidates,
+        dispose: disposeIce,
+      } = bindTrickleIce(
         pc,
         child(viewerNodeRef, 'broadcasterCandidates'),
         child(viewerNodeRef, 'viewerCandidates'),
         { bufferLocalUntilFlush: true, isStale },
+      );
+
+      let unsubCandidates: Unsubscribe | null = null;
+      let unsubAnswer: Unsubscribe | null = null;
+
+      const listenForAnswer = () => {
+        unsubAnswer?.();
+        const answerRef = child(viewerNodeRef, 'answer');
+        let answerHandled = false;
+        unsubAnswer = onValue(answerRef, async (answerSnap) => {
+          const rawAnswer = answerSnap.val();
+          if (
+            answerHandled ||
+            isStale() ||
+            typeof rawAnswer !== 'string' ||
+            !rawAnswer ||
+            pc.signalingState !== 'have-local-offer' ||
+            isPeerClosed(pc)
+          ) {
+            return;
+          }
+
+          answerHandled = true;
+          unsubAnswer?.();
+
+          try {
+            const answerSdp = injectVideoBitrateSdp(rawAnswer, sdpBitrateParams);
+            await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+            await flushRemoteCandidates();
+            const isCapped = viewerPeerTurnCapped.get(viewerId) === true;
+            const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+            if (videoSender && !viewerAv1Senders.has(viewerId)) {
+              await applyVideoSenderTuning(videoSender, {
+                codec: hostFallbackCodec,
+                maxFps: hostTargetFps,
+                maxBitrateBps: isCapped ? TURN_MAX_BITRATE_BPS : DEFAULT_MAX_BITRATE_BPS,
+              });
+            }
+          } catch (err) {
+            if (!isStale()) {
+              console.error(`[Host] Failed to apply answer for ${viewerId}:`, err);
+              errorMessage.value =
+                err instanceof Error ? err.message : 'Lỗi thiết lập kết nối P2P với người xem.';
+            }
+          }
+        });
+      };
+
+      // Stage 2: Only the room creator (offerer) starts the 5s checking timer & triggers TURN fallback
+      const turnFallback = createOffererTurnFallbackController(
+        pc,
+        () => {
+          if (isStale() || viewerPeers.get(viewerId) !== pc || isPeerClosed(pc)) return;
+          void (async () => {
+            try {
+              candidateSender.clearQueue();
+              const turnServers = await fetchTurnIceServers();
+              if (isStale() || viewerPeers.get(viewerId) !== pc || isPeerClosed(pc)) return;
+              if (turnServers.length === 0) {
+                console.warn('[Host] TURN fallback triggered but worker returned no TURN servers');
+                return;
+              }
+              applyTurnIceConfiguration(pc, turnServers);
+              mappedPortHelper.reset('ice-restart');
+              candidateSender.setAllowRelay(true);
+              pc.restartIce();
+
+              const restartOffer = await pc.createOffer({ iceRestart: true });
+              if (restartOffer.sdp) {
+                restartOffer.sdp = injectVideoBitrateSdp(restartOffer.sdp, sdpBitrateParams);
+              }
+              await pc.setLocalDescription(restartOffer);
+              if (isStale() || viewerPeers.get(viewerId) !== pc || isPeerClosed(pc)) return;
+
+              const restartSdp = mappedPortHelper.injectIntoSdp(
+                injectVideoBitrateSdp(
+                  pc.localDescription?.sdp ?? restartOffer.sdp ?? '',
+                  sdpBitrateParams,
+                ),
+              );
+              const restartOfferJson = JSON.stringify({
+                type: pc.localDescription?.type ?? restartOffer.type,
+                sdp: restartSdp,
+              });
+
+              listenForAnswer();
+              await update(viewerNodeRef, {
+                offer: restartOfferJson,
+                broadcastSessionId: sessionId,
+                answer: null,
+              });
+              console.log(`[Host] Sent ICE restart offer with TURN fallback for ${viewerId}`);
+            } catch (err) {
+              if (!isStale()) {
+                console.error(`[Host] TURN fallback ICE restart failed for ${viewerId}:`, err);
+              }
+            }
+          })();
+        },
+        TURN_FALLBACK_CHECKING_TIMEOUT_MS,
       );
 
       let ctrlDc: RTCDataChannel | null = null;
@@ -753,12 +926,16 @@ export const useStreamStore = defineStore('stream', () => {
                 if (videoSender) {
                   await videoSender.replaceTrack(null).catch(() => {});
                 }
+                const initialCap =
+                  viewerPeerTurnCapped.get(viewerId) === true
+                    ? TURN_MAX_BITRATE_BPS
+                    : DEFAULT_MAX_BITRATE_BPS;
                 const sender = new Av1Sender({
                   videoTrack: hostVideoTrack,
                   ctrlDc,
                   videoDc,
                   targetFps: hostTargetFps,
-                  maxBitrateBps: DEFAULT_MAX_BITRATE_BPS,
+                  maxBitrateBps: initialCap,
                   onStats: (s) => {
                     viewerAv1Stats.set(viewerId, s);
                   },
@@ -776,10 +953,9 @@ export const useStreamStore = defineStore('stream', () => {
         };
       }
 
-      let unsubCandidates: Unsubscribe | null = null;
-      let unsubAnswer: Unsubscribe | null = null;
       const cleanup = () => {
-        stopIceWatch();
+        turnFallback.dispose();
+        disposeIce();
         unsubCandidates?.();
         unsubAnswer?.();
       };
@@ -801,9 +977,11 @@ export const useStreamStore = defineStore('stream', () => {
         return;
       }
 
-      const offerSdp = injectVideoBitrateSdp(
-        pc.localDescription?.sdp ?? offer.sdp ?? '',
-        sdpBitrateParams,
+      const offerSdp = mappedPortHelper.injectIntoSdp(
+        injectVideoBitrateSdp(
+          pc.localDescription?.sdp ?? offer.sdp ?? '',
+          sdpBitrateParams,
+        ),
       );
       const offerJson = JSON.stringify({
         type: pc.localDescription?.type ?? offer.type,
@@ -841,46 +1019,8 @@ export const useStreamStore = defineStore('stream', () => {
 
       errorMessage.value = null;
       unsubCandidates = attachRemoteCandidates();
+      listenForAnswer();
       await flushLocalCandidates();
-
-      const answerRef = child(viewerNodeRef, 'answer');
-      let answerHandled = false;
-      unsubAnswer = onValue(answerRef, async (answerSnap) => {
-        const rawAnswer = answerSnap.val();
-        if (
-          answerHandled ||
-          isStale() ||
-          typeof rawAnswer !== 'string' ||
-          !rawAnswer ||
-          pc.currentRemoteDescription ||
-          isPeerClosed(pc)
-        ) {
-          return;
-        }
-
-        answerHandled = true;
-        unsubAnswer?.();
-
-        try {
-          const answerSdp = injectVideoBitrateSdp(rawAnswer, sdpBitrateParams);
-          await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
-          await flushRemoteCandidates();
-          const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
-          if (videoSender && !viewerAv1Senders.has(viewerId)) {
-            await applyVideoSenderTuning(videoSender, {
-              codec: hostFallbackCodec,
-              maxFps: hostTargetFps,
-              maxBitrateBps: DEFAULT_MAX_BITRATE_BPS,
-            });
-          }
-        } catch (err) {
-          if (!isStale()) {
-            console.error(`[Host] Failed to apply answer for ${viewerId}:`, err);
-            errorMessage.value =
-              err instanceof Error ? err.message : 'Lỗi thiết lập kết nối P2P với người xem.';
-          }
-        }
-      });
     } catch (err) {
       if (!isStale()) {
         console.error(`[Host] Failed to negotiate offer (path=${offerPath}):`, err);
@@ -1117,7 +1257,6 @@ export const useStreamStore = defineStore('stream', () => {
         ),
       );
     const fallbackCodec: VideoCodecChoice = config.codec === 'av1' && canAv1 ? 'h265' : config.codec;
-    const iceServers = await fetchIceServers();
 
     if ((videoTrack.readyState as string) === 'ended' || !activeHostRoomRef) {
       for (const track of stream.getTracks()) track.stop();
@@ -1135,7 +1274,6 @@ export const useStreamStore = defineStore('stream', () => {
       maxBitrateMbps: DEFAULT_MAX_BITRATE_MBPS,
     };
 
-    hostIceServers = iceServers;
     hostCanWebCodecsAv1 = canAv1;
     hostFallbackCodec = fallbackCodec;
     hostTargetFps = targetFps;
@@ -1245,9 +1383,6 @@ export const useStreamStore = defineStore('stream', () => {
       });
     }
 
-    const iceServers = await fetchIceServers();
-    if (role.value !== 'viewer' || roomId.value !== cleanId) return;
-
     let currentHostState: HostState = 'waiting';
     let currentBroadcastSessionId = '';
     let activeOfferKey = '';
@@ -1255,16 +1390,25 @@ export const useStreamStore = defineStore('stream', () => {
     let lastRejoinSentAt = 0;
     let rejoinBackoffCount = 0;
     let unsubCandidateListener: Unsubscribe | null = null;
+    let viewerIceDispose: (() => void) | null = null;
+    let viewerCandidateSender: PrioritizedCandidateSender | null = null;
+    let viewerMappedPortHelper: MappedPortCandidateHelper | null = null;
+    let viewerFlushRemoteCandidates: (() => Promise<void>) | null = null;
+    let viewerTurnLoaded = false;
 
     const cleanupCurrentPeer = () => {
       if (iceDisconnectedTimer !== null) {
         clearTimeout(iceDisconnectedTimer);
         iceDisconnectedTimer = null;
       }
-      stopIceCheckingWatchdog?.();
-      stopIceCheckingWatchdog = null;
       unsubCandidateListener?.();
       unsubCandidateListener = null;
+      viewerIceDispose?.();
+      viewerIceDispose = null;
+      viewerCandidateSender = null;
+      viewerMappedPortHelper = null;
+      viewerFlushRemoteCandidates = null;
+      viewerTurnLoaded = false;
 
       if (av1Receiver) {
         av1Receiver.dispose();
@@ -1327,7 +1471,75 @@ export const useStreamStore = defineStore('stream', () => {
       }
     };
 
+    const applyOfferAndAnswer = async (
+      pc: RTCPeerConnection,
+      offer: OfferPayload,
+      roomMeta: RoomMeta,
+      isRestart: boolean,
+    ): Promise<void> => {
+      try {
+        if (isRestart) {
+          viewerMappedPortHelper?.reset('ice-restart');
+          viewerCandidateSender?.clearQueue();
+          if (!viewerTurnLoaded) {
+            const turnServers = await fetchTurnIceServers();
+            if (viewerPc !== pc || isPeerClosed(pc)) return;
+            if (turnServers.length > 0) {
+              applyTurnIceConfiguration(pc, turnServers);
+              viewerCandidateSender?.setAllowRelay(true);
+              viewerTurnLoaded = true;
+            }
+          }
+        }
+
+        const sdpParams = getVideoBitrateSdpParams(roomMeta.fps, DEFAULT_MAX_BITRATE_MBPS);
+        const offerSdp = injectVideoBitrateSdp(offer.sdp, sdpParams);
+        await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
+        await viewerFlushRemoteCandidates?.();
+
+        const answer = await pc.createAnswer();
+        if (answer.sdp) {
+          answer.sdp = injectVideoBitrateSdp(answer.sdp, sdpParams);
+        }
+        await pc.setLocalDescription(answer);
+
+        if (
+          role.value !== 'viewer' ||
+          roomId.value !== cleanId ||
+          viewerPc !== pc ||
+          isPeerClosed(pc)
+        ) {
+          return;
+        }
+
+        const answerSdpRaw = injectVideoBitrateSdp(
+          pc.localDescription?.sdp ?? answer.sdp ?? '',
+          sdpParams,
+        );
+        const answerSdp = viewerMappedPortHelper
+          ? viewerMappedPortHelper.injectIntoSdp(answerSdpRaw)
+          : answerSdpRaw;
+        await update(myViewerRef, { answer: answerSdp });
+      } catch (err) {
+        if (viewerPc === pc) {
+          errorMessage.value =
+            err instanceof Error ? err.message : 'Không thể phản hồi SDP Answer tới người phát.';
+          void sendRejoinRequest(true);
+        }
+      }
+    };
+
     const setupOfferPeer = async (offer: OfferPayload, roomMeta: RoomMeta): Promise<void> => {
+      // If same session already has an open PC, handle offerer's ICE restart / renegotiation in place
+      if (
+        viewerPc &&
+        !isPeerClosed(viewerPc) &&
+        offer.broadcastSessionId === currentBroadcastSessionId
+      ) {
+        await applyOfferAndAnswer(viewerPc, offer, roomMeta, true);
+        return;
+      }
+
       cleanupCurrentPeer();
       if (role.value !== 'viewer' || roomId.value !== cleanId || currentHostState !== 'live') {
         return;
@@ -1336,27 +1548,27 @@ export const useStreamStore = defineStore('stream', () => {
       status.value = 'connecting';
       errorMessage.value = null;
 
-      const pc = createPeerConnection(iceServers);
+      // Stage 1: STUN-only. Answerer never runs the 5s checking TURN fallback timer.
+      const pc = createStunOnlyPeerConnection();
       viewerPc = pc;
       iceState.value = pc.iceConnectionState;
 
-      stopIceCheckingWatchdog = createTurnFallbackIceWatchdog(
-        pc,
-        () => {
-          if (viewerPc === pc) {
-            iceState.value = 'failed';
-            void sendRejoinRequest(true);
-          }
-        },
-        ICE_CHECKING_TIMEOUT_MS,
-      );
-
-      const { flushRemoteCandidates, attachRemoteCandidates } = bindTrickleIce(
+      const {
+        candidateSender,
+        mappedPortHelper,
+        flushRemoteCandidates,
+        attachRemoteCandidates,
+        dispose: disposeIce,
+      } = bindTrickleIce(
         pc,
         child(myViewerRef, 'viewerCandidates'),
         child(myViewerRef, 'broadcasterCandidates'),
         { isStale: () => viewerPc !== pc },
       );
+      viewerCandidateSender = candidateSender;
+      viewerMappedPortHelper = mappedPortHelper;
+      viewerFlushRemoteCandidates = flushRemoteCandidates;
+      viewerIceDispose = disposeIce;
       unsubCandidateListener = attachRemoteCandidates();
 
       let ctrlDc: RTCDataChannel | null = null;
@@ -1479,39 +1691,7 @@ export const useStreamStore = defineStore('stream', () => {
         }
       };
 
-      try {
-        const sdpParams = getVideoBitrateSdpParams(roomMeta.fps, DEFAULT_MAX_BITRATE_MBPS);
-        const offerSdp = injectVideoBitrateSdp(offer.sdp, sdpParams);
-        await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
-        await flushRemoteCandidates();
-
-        const answer = await pc.createAnswer();
-        if (answer.sdp) {
-          answer.sdp = injectVideoBitrateSdp(answer.sdp, sdpParams);
-        }
-        await pc.setLocalDescription(answer);
-
-        if (
-          role.value !== 'viewer' ||
-          roomId.value !== cleanId ||
-          viewerPc !== pc ||
-          isPeerClosed(pc)
-        ) {
-          return;
-        }
-
-        const answerSdp = injectVideoBitrateSdp(
-          pc.localDescription?.sdp ?? answer.sdp ?? '',
-          sdpParams,
-        );
-        await update(myViewerRef, { answer: answerSdp });
-      } catch (err) {
-        if (viewerPc === pc) {
-          errorMessage.value =
-            err instanceof Error ? err.message : 'Không thể phản hồi SDP Answer tới người phát.';
-          void sendRejoinRequest(true);
-        }
-      }
+      await applyOfferAndAnswer(pc, offer, roomMeta, false);
     };
 
     const unsubRoom = onValue(roomRef, (snap) => {

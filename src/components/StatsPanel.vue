@@ -97,6 +97,17 @@ const panelStyle = computed(() => ({
 
 const isCompact = computed(() => rect.value.width < 260);
 
+const icePathLabel = computed(() => {
+  const p = props.stats?.icePath;
+  if (!p) return props.stats?.networkRoute ?? '—';
+  if (p.mode === 'ipv6-p2p') return 'IPv6 P2P';
+  if (p.mode === 'ipv4-p2p') return 'IPv4 P2P';
+  if (p.mode === 'turn-relay') {
+    return p.relayProtocol ? `TURN Relay (${p.relayProtocol})` : 'TURN Relay';
+  }
+  return props.stats?.networkRoute ?? '—';
+});
+
 function onDragStart(e: PointerEvent): void {
   if ((e.target as HTMLElement)?.closest('button')) return;
   dragging.value = true;
@@ -253,15 +264,34 @@ onBeforeUnmount(() => {
         <span
           :class="[
             'truncate text-right font-mono tabular-nums',
-            props.stats.networkRoute === 'Cloudflare TURN'
+            props.stats.icePath?.mode === 'turn-relay' || props.stats.networkRoute === 'Cloudflare TURN'
               ? 'text-[var(--info)]'
-              : props.stats.networkRoute === 'P2P Direct'
+              : props.stats.icePath?.mode === 'ipv6-p2p' ||
+                  props.stats.icePath?.mode === 'ipv4-p2p' ||
+                  props.stats.networkRoute === 'P2P Direct'
                 ? 'text-[var(--ok)]'
                 : 'text-[var(--text-muted)]',
           ]"
         >
-          {{ props.stats.networkRoute }}
+          {{ icePathLabel }}
         </span>
+
+        <template v-if="props.stats.icePath && props.stats.icePath.mode !== 'unknown'">
+          <span class="truncate text-[var(--text-muted)]">Local:</span>
+          <span
+            class="truncate text-right font-mono text-[10px] tabular-nums text-[var(--text-secondary)]"
+            :title="props.stats.icePath.local"
+          >
+            {{ props.stats.icePath.local }}
+          </span>
+          <span class="truncate text-[var(--text-muted)]">Remote:</span>
+          <span
+            class="truncate text-right font-mono text-[10px] tabular-nums text-[var(--text-secondary)]"
+            :title="props.stats.icePath.remote"
+          >
+            {{ props.stats.icePath.remote }}
+          </span>
+        </template>
 
         <span class="truncate text-[var(--text-muted)]">Codec thực tế:</span>
         <span class="truncate text-right font-mono text-[var(--text-primary)]">
@@ -282,6 +312,12 @@ onBeforeUnmount(() => {
         <span class="truncate text-right font-mono tabular-nums text-[var(--accent-text)]">
           {{ props.stats.actualBitrateMbps }} Mbps
         </span>
+
+        <template v-if="props.stats.isTurnBitrateCapped">
+          <span class="col-span-2 rounded-md border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2 py-0.5 text-center text-[10px] font-semibold tabular-nums text-[var(--warn)]">
+            Cap {{ props.stats.bitrateCapMbps ?? 40 }} Mbps (TURN)
+          </span>
+        </template>
 
         <span class="truncate text-[var(--text-muted)]">Ping (RTT):</span>
         <span class="truncate text-right font-mono tabular-nums text-[var(--text-secondary)]">

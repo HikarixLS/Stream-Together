@@ -1,0 +1,307 @@
+export const DEFAULT_PORT_MIN = 50010;
+export const DEFAULT_PORT_MAX = 50050;
+export const MAPPED_PORT_STORAGE_KEY = 'st_mapped_port_fix';
+
+const MAX_UINT32 = 4294967295;
+
+// Matches candidate line with or without leading "a=" for IPv4 UDP srflx candidates
+const SRFLX_IPV4_RE =
+  /^(a=)?candidate:(\S+)\s+(1)\s+(udp)\s+(\d+)\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\d+)\s+typ\s+srflx(\b.*)$/i;
+
+// Matches component 1 UDP host candidate, including mDNS (.local) addresses
+const HOST_UDP_RE =
+  /^(?:a=)?candidate:\S+\s+1\s+udp\s+\d+\s+(\S+)\s+(\d+)\s+typ\s+host\b/i;
+
+const UFRAG_ATTR_RE = /\bufrag\s+(\S+)/i;
+
+export function isMappedPortFixEnabled(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(MAPPED_PORT_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export interface MappedPortDebugState {
+  enabled: boolean;
+  portMin: number;
+  portMax: number;
+  lastUfrag: string;
+  boundHostPort: number | null;
+  pendingCount: number;
+  injectedCount: number;
+}
+
+export interface MappedPortCandidateHelper {
+  processCandidate: (candidate: RTCIceCandidate) => RTCIceCandidateInit[];
+  injectIntoSdp: (sdp: string) => string;
+  reset: (reason?: string) => void;
+  getDebugState: () => MappedPortDebugState;
+}
+
+function extractUfragFromCandidate(candidateStr: string): string {
+  const m = UFRAG_ATTR_RE.exec(candidateStr);
+  return m ? m[1] : '';
+}
+
+function rewriteSrflxLine(line: string, hostPort: number): {
+  rewritten: string;
+  ipv4: string;
+  origPort: number;
+} | null {
+  const m = SRFLX_IPV4_RE.exec(line);
+  if (!m) return null;
+
+  const prefix = m[1] ?? '';
+  const foundation = m[2];
+  const component = m[3];
+  const proto = m[4];
+  const priority = Number(m[5]);
+  const ipv4 = m[6];
+  const origPort = Number(m[7]);
+  const tail = m[8];
+
+  if (!Number.isFinite(priority) || !Number.isFinite(origPort) || origPort === hostPort) {
+    return null;
+  }
+
+  const nextFoundation = `${foundation}9`.slice(0, 32);
+  const nextPriority = Math.min(priority + 1, MAX_UINT32);
+  const rewritten = `${prefix}candidate:${nextFoundation} ${component} ${proto} ${nextPriority} ${ipv4} ${hostPort} typ srflx${tail}`;
+  return { rewritten, ipv4, origPort };
+}
+
+export function createMappedPortCandidateHelper(
+  portMin: number = DEFAULT_PORT_MIN,
+  portMax: number = DEFAULT_PORT_MAX,
+): MappedPortCandidateHelper {
+  let lastUfrag = '';
+  let boundHostPort: number | null = null;
+  let pendingSrflx: RTCIceCandidateInit[] = [];
+  const injectedKeys = new Set<string>();
+
+  const reset = (reason = 'manual'): void => {
+    boundHostPort = null;
+    pendingSrflx = [];
+    injectedKeys.clear();
+    lastUfrag = '';
+    console.log(`[MappedPort] reset (${reason})`);
+  };
+
+  const makeKey = (
+    ufrag: string,
+    media: string | number | null | undefined,
+    ipv4: string,
+    hostPort: number,
+  ): string => `${ufrag}|${media ?? ''}|${ipv4}:${hostPort}`;
+
+  const tryBuildExtra = (
+    base: RTCIceCandidateInit,
+    hostPort: number,
+    ufragOverride?: string,
+  ): RTCIceCandidateInit | null => {
+    const raw = base.candidate;
+    if (!raw) return null;
+
+    const result = rewriteSrflxLine(raw, hostPort);
+    if (!result) return null;
+
+    const ufrag = ufragOverride || base.usernameFragment || extractUfragFromCandidate(raw);
+    const media = base.sdpMid ?? base.sdpMLineIndex ?? '';
+    const key = makeKey(ufrag, media, result.ipv4, hostPort);
+    if (injectedKeys.has(key)) return null;
+
+    injectedKeys.add(key);
+    const extra: RTCIceCandidateInit = {
+      candidate: result.rewritten,
+      sdpMid: base.sdpMid ?? null,
+      sdpMLineIndex: base.sdpMLineIndex ?? null,
+    };
+    if (base.usernameFragment !== undefined && base.usernameFragment !== null) {
+      extra.usernameFragment = base.usernameFragment;
+    }
+    return extra;
+  };
+
+  const processCandidate = (candidate: RTCIceCandidate): RTCIceCandidateInit[] => {
+    const base = candidate.toJSON();
+    if (!isMappedPortFixEnabled()) {
+      return [base];
+    }
+
+    const raw = base.candidate ?? '';
+    if (!raw) return [base];
+
+    const ufrag = candidate.usernameFragment ?? base.usernameFragment ?? extractUfragFromCandidate(raw);
+    if (ufrag && lastUfrag && ufrag !== lastUfrag) {
+      reset('ufrag-changed');
+    }
+    if (ufrag) {
+      lastUfrag = ufrag;
+    }
+
+    const out: RTCIceCandidateInit[] = [base];
+
+    const hostMatch = HOST_UDP_RE.exec(raw);
+    if (hostMatch) {
+      const port = Number(hostMatch[2]);
+      if (Number.isFinite(port) && port >= portMin && port <= portMax) {
+        if (boundHostPort === null) {
+          boundHostPort = port;
+        }
+        // Flush any srflx candidates that arrived before the host candidate
+        if (pendingSrflx.length > 0 && boundHostPort !== null) {
+          const queued = pendingSrflx;
+          pendingSrflx = [];
+          for (const srflxBase of queued) {
+            const extra = tryBuildExtra(srflxBase, boundHostPort);
+            if (extra) {
+              console.log(
+                `[MappedPort] P2P candidate injected (flush): ${extra.candidate?.split(' ').slice(4, 6).join(':')}`,
+              );
+              out.push(extra);
+            }
+          }
+        }
+      }
+      return out;
+    }
+
+    if (SRFLX_IPV4_RE.test(raw)) {
+      if (boundHostPort === null) {
+        pendingSrflx.push(base);
+        return out;
+      }
+      const extra = tryBuildExtra(base, boundHostPort, ufrag);
+      if (extra) {
+        console.log(
+          `[MappedPort] P2P candidate injected: ${extra.candidate?.split(' ').slice(4, 6).join(':')}`,
+        );
+        out.push(extra);
+      }
+    }
+
+    return out;
+  };
+
+  const injectIntoSdp = (sdp: string): string => {
+    if (!sdp || !isMappedPortFixEnabled()) return sdp;
+
+    const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+    const lines = sdp.split(/\r?\n/);
+
+    // Partition into session header + m= blocks
+    const sections: string[][] = [];
+    let current: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('m=')) {
+        sections.push(current);
+        current = [line];
+      } else {
+        current.push(line);
+      }
+    }
+    sections.push(current);
+
+    let sessionUfrag = '';
+    for (const line of sections[0]) {
+      if (line.startsWith('a=ice-ufrag:')) {
+        sessionUfrag = line.slice('a=ice-ufrag:'.length).trim();
+        break;
+      }
+    }
+
+    // Detect ufrag change at session level before processing media blocks
+    const firstMediaUfrag =
+      sections
+        .slice(1)
+        .flat()
+        .find((l) => l.startsWith('a=ice-ufrag:'))
+        ?.slice('a=ice-ufrag:'.length)
+        .trim() ?? '';
+    const activeUfrag = firstMediaUfrag || sessionUfrag;
+    if (activeUfrag && lastUfrag && activeUfrag !== lastUfrag) {
+      reset('ufrag-changed');
+    }
+    if (activeUfrag) {
+      lastUfrag = activeUfrag;
+    }
+
+    const outLines: string[] = [...sections[0]];
+
+    for (let s = 1; s < sections.length; s++) {
+      const block = sections[s];
+      const mLineIndex = String(s - 1);
+
+      // Pass 1: gather mid, ufrag, host UDP port in range, and existing srflx ipv4:port pairs
+      let mid = '';
+      let mediaUfrag = sessionUfrag;
+      let sectionHostPort: number | null = boundHostPort;
+      const existingSrflxEndpoints = new Set<string>();
+
+      for (const line of block) {
+        if (line.startsWith('a=mid:')) {
+          mid = line.slice('a=mid:'.length).trim();
+          continue;
+        }
+        if (line.startsWith('a=ice-ufrag:')) {
+          mediaUfrag = line.slice('a=ice-ufrag:'.length).trim();
+          continue;
+        }
+        const hostMatch = HOST_UDP_RE.exec(line);
+        if (hostMatch && sectionHostPort === null) {
+          const port = Number(hostMatch[2]);
+          if (Number.isFinite(port) && port >= portMin && port <= portMax) {
+            sectionHostPort = port;
+            if (boundHostPort === null) boundHostPort = port;
+          }
+          continue;
+        }
+        const srflxMatch = SRFLX_IPV4_RE.exec(line);
+        if (srflxMatch) {
+          existingSrflxEndpoints.add(`${srflxMatch[6]}:${srflxMatch[7]}`);
+        }
+      }
+
+      const mediaKey = mid || mLineIndex;
+
+      // Pass 2: insert rewritten srflx candidate immediately below each matching IPv4 srflx line
+      for (const line of block) {
+        outLines.push(line);
+        if (sectionHostPort === null) continue;
+        const result = rewriteSrflxLine(line, sectionHostPort);
+        if (!result) continue;
+
+        const targetEndpoint = `${result.ipv4}:${sectionHostPort}`;
+        if (existingSrflxEndpoints.has(targetEndpoint)) continue;
+
+        const dedupeKey = makeKey(mediaUfrag, mediaKey, result.ipv4, sectionHostPort);
+        if (injectedKeys.has(dedupeKey)) continue;
+
+        injectedKeys.add(dedupeKey);
+        existingSrflxEndpoints.add(targetEndpoint);
+        console.log(`[MappedPort] SDP candidate injected (mid=${mediaKey}): ${targetEndpoint}`);
+        outLines.push(result.rewritten);
+      }
+    }
+
+    return outLines.join(eol);
+  };
+
+  const getDebugState = (): MappedPortDebugState => ({
+    enabled: isMappedPortFixEnabled(),
+    portMin,
+    portMax,
+    lastUfrag,
+    boundHostPort,
+    pendingCount: pendingSrflx.length,
+    injectedCount: injectedKeys.size,
+  });
+
+  return {
+    processCandidate,
+    injectIntoSdp,
+    reset,
+    getDebugState,
+  };
+}

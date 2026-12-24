@@ -1,3 +1,5 @@
+import { detectActiveIcePathFromReport, type ActiveIcePath } from './ice.ts';
+
 export type AccelerationMode = 'GPU' | 'CPU' | 'Unknown';
 export type QualityLimitationReason = 'none' | 'cpu' | 'bandwidth' | 'other';
 export type NetworkRoute = 'Cloudflare TURN' | 'P2P Direct' | '—';
@@ -22,6 +24,9 @@ export interface StreamStatsSnapshot {
   actualResolution: string;
   rttMs: number | null;
   networkRoute: NetworkRoute;
+  icePath?: ActiveIcePath;
+  isTurnBitrateCapped?: boolean;
+  bitrateCapMbps?: number | null;
   isWebCodecs?: boolean;
   webCodecs?: WebCodecsStatsExtras;
 }
@@ -253,5 +258,7 @@ export async function collectPeerStats(
   prevSample?: StatsByteSample | null,
 ): Promise<{ snapshot: StreamStatsSnapshot; nextSample: StatsByteSample | null }> {
   const report = await pc.getStats();
-  return extractStatsFromReport(report.values(), role, prevSample);
+  const { snapshot, nextSample } = extractStatsFromReport(report.values(), role, prevSample);
+  snapshot.icePath = detectActiveIcePathFromReport(report.values());
+  return { snapshot, nextSample };
 }

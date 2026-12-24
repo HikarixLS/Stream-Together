@@ -89,7 +89,7 @@ export class Av1Sender {
   private readonly ctrlDc: RTCDataChannel;
   private readonly videoDc: RTCDataChannel;
   private readonly targetFps: number;
-  private readonly maxBitrateBps: number;
+  private maxBitrateBps: number;
   private readonly onStats?: (stats: Av1SenderStats) => void;
 
   private encoder: VideoEncoder | null = null;
@@ -334,6 +334,15 @@ export class Av1Sender {
     if (now - this.lastKeyFrameAt < KEYFRAME_COOLDOWN_MS) return;
     this.kfRequests++;
     this.forceNextKeyFrame = true;
+  }
+
+  setMaxBitrateCap(capBps: number): void {
+    const nextCap = Math.min(DEFAULT_MAX_BITRATE_BPS, Math.max(MIN_BITRATE_BPS, Math.round(capBps)));
+    if (nextCap === this.maxBitrateBps) return;
+    this.maxBitrateBps = nextCap;
+    if (this.currentBitrateBps > nextCap) {
+      this.configureEncoder(this.width, this.height, nextCap);
+    }
   }
 
   updateRtt(rttMs: number | null): void {

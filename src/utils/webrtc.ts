@@ -1,4 +1,9 @@
 import { CLOUDFLARE_TURN_WORKER_URL } from '../config/turn.ts';
+import {
+  createStunOnlyPeerConnection,
+  fetchTurnIceServers,
+  STUN_ONLY_SERVERS,
+} from './ice.ts';
 
 export type VideoCodecChoice = 'auto' | 'h265' | 'h264' | 'av1' | 'vp9';
 export type StreamFps = 30 | 60;
@@ -7,7 +12,7 @@ export type StreamMode = 'webrtc' | 'webcodecs-av1';
 export const DEFAULT_MAX_BITRATE_MBPS = 100 as const;
 export const DEFAULT_MAX_BITRATE_BPS = 100_000_000 as const;
 export const DEFAULT_MAX_BITRATE_KBPS = 100_000 as const;
-export const ICE_CHECKING_TIMEOUT_MS = 20_000;
+export const ICE_CHECKING_TIMEOUT_MS = 5_000;
 
 export function normalizeStreamFps(fps: unknown): StreamFps {
   return Number(fps) === 30 ? 30 : 60;
@@ -23,11 +28,6 @@ export interface VideoCodecOption {
   label: string;
   note: string;
 }
-
-const DEFAULT_STUN_SERVERS: readonly RTCIceServer[] = [
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.l.google.com:19302' },
-];
 
 export const VIDEO_CODEC_OPTIONS: readonly VideoCodecOption[] = [
   {
@@ -69,40 +69,20 @@ export function supportsScreenCapture(): boolean {
 export async function fetchIceServers(
   workerUrl: string = CLOUDFLARE_TURN_WORKER_URL,
 ): Promise<RTCIceServer[]> {
-  const iceServers: RTCIceServer[] = DEFAULT_STUN_SERVERS.map((s) => ({ ...s }));
-  const url = workerUrl.trim();
-  if (!url) return iceServers;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4000);
-  try {
-    const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) return iceServers;
-
-    const data = (await res.json()) as { iceServers?: unknown };
-    const extra = Array.isArray(data?.iceServers)
-      ? data.iceServers
-      : data?.iceServers && typeof data.iceServers === 'object'
-        ? [data.iceServers]
-        : [];
-    for (const server of extra) {
-      if (server && typeof server === 'object' && 'urls' in server) {
-        iceServers.push(server as RTCIceServer);
-      }
-    }
-  } catch {
-    // Fallback to STUN-only list if Cloudflare TURN Worker fails or times out
-  } finally {
-    clearTimeout(timer);
-  }
-
+  const iceServers: RTCIceServer[] = STUN_ONLY_SERVERS.map((s) => ({ ...s }));
+  const turnServers = await fetchTurnIceServers(workerUrl);
+  iceServers.push(...turnServers);
   return iceServers;
 }
 
-export function createPeerConnection(iceServers: RTCIceServer[]): RTCPeerConnection {
+export function createPeerConnection(iceServers?: RTCIceServer[]): RTCPeerConnection {
+  if (!iceServers) {
+    return createStunOnlyPeerConnection();
+  }
   return new RTCPeerConnection({
     iceServers,
-    iceCandidatePoolSize: 4,
+    iceCandidatePoolSize: 2,
+    iceTransportPolicy: 'all',
     bundlePolicy: 'max-bundle',
   });
 }

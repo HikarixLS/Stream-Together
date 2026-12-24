@@ -9,6 +9,17 @@ import {
   sanitizeCustomRoomId,
   sortCodecPreferences,
 } from '../src/utils/webrtc.ts';
+import {
+  createOffererTurnFallbackController,
+  createPrioritizedCandidateSender,
+  detectActiveIcePathFromReport,
+  isIpv6IceCandidate,
+  isRelayIceCandidate,
+} from '../src/utils/ice.ts';
+import {
+  createMappedPortCandidateHelper,
+  MAPPED_PORT_STORAGE_KEY,
+} from '../src/utils/mappedPortCandidate.ts';
 import { classifyHwAccel, extractStatsFromReport } from '../src/utils/stats.ts';
 import {
   chunkEncodedFrame,
@@ -242,4 +253,176 @@ test('sanitizeCustomRoomId and isValidCustomRoomId normalize Vietnamese text and
   assert.equal(isValidCustomRoomId('abc'), false);
   assert.equal(isValidCustomRoomId('a'.repeat(21)), false);
   assert.equal(isValidCustomRoomId('phong_game'), false);
+});
+
+test('ICE helpers classify IPv6/relay candidates and prioritize IPv6 before IPv4', async () => {
+  const ipv6Cand = 'candidate:1 1 udp 2122262783 2001:db8::1 51234 typ host';
+  const ipv4Cand = 'candidate:2 1 udp 2122260223 192.168.1.10 51235 typ host';
+  const relayCand = 'candidate:3 1 udp 1686052607 198.51.100.5 3478 typ relay raddr 0.0.0.0 rport 0';
+
+  assert.equal(isIpv6IceCandidate(ipv6Cand), true);
+  assert.equal(isIpv6IceCandidate(ipv4Cand), false);
+  assert.equal(isRelayIceCandidate(relayCand), true);
+  assert.equal(isRelayIceCandidate(ipv4Cand), false);
+
+  const sent: string[] = [];
+  const sender = createPrioritizedCandidateSender((json) => sent.push(json), 30);
+  sender.handleCandidate({ candidate: relayCand });
+  sender.handleCandidate({ candidate: ipv4Cand });
+  sender.handleCandidate({ candidate: ipv6Cand });
+
+  // Relay filtered, IPv6 sent immediately, IPv4 queued
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].includes('2001:db8::1'));
+
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(sent.length, 2);
+  assert.ok(sent[1].includes('192.168.1.10'));
+
+  sender.setAllowRelay(true);
+  sender.handleCandidate({ candidate: relayCand });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(sent.length, 3);
+  sender.dispose();
+});
+
+test('offerer TURN fallback timer ignores new state, starts on checking, and fires once', async () => {
+  const listeners = new Set<() => void>();
+  const fakePc = {
+    iceConnectionState: 'new' as RTCIceConnectionState,
+    signalingState: 'have-local-offer' as RTCSignalingState,
+    addEventListener: (_: string, fn: () => void) => listeners.add(fn),
+    removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+  } as unknown as RTCPeerConnection;
+
+  const setState = (s: RTCIceConnectionState) => {
+    (fakePc as { iceConnectionState: RTCIceConnectionState }).iceConnectionState = s;
+    for (const fn of listeners) fn();
+  };
+
+  let triggered = 0;
+  const ctrl = createOffererTurnFallbackController(fakePc, () => {
+    triggered++;
+  }, 40);
+
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(triggered, 0);
+
+  setState('checking');
+  await new Promise((r) => setTimeout(r, 20));
+  setState('checking');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(triggered, 1);
+
+  setState('failed');
+  assert.equal(triggered, 1);
+  ctrl.dispose();
+});
+
+test('detectActiveIcePathFromReport walks transport -> selectedCandidatePairId -> candidates', () => {
+  const ipv6Report = [
+    { id: 't1', type: 'transport', timestamp: 1, selectedCandidatePairId: 'p1' },
+    {
+      id: 'p1',
+      type: 'candidate-pair',
+      timestamp: 1,
+      localCandidateId: 'l1',
+      remoteCandidateId: 'r1',
+      currentRoundTripTime: 0.014,
+    },
+    { id: 'l1', type: 'local-candidate', timestamp: 1, address: '2001:db8::1', port: 50000, candidateType: 'host', protocol: 'udp' },
+    { id: 'r1', type: 'remote-candidate', timestamp: 1, address: '2001:db8::2', port: 50001, candidateType: 'srflx', protocol: 'udp' },
+  ];
+  const p6 = detectActiveIcePathFromReport(ipv6Report);
+  assert.equal(p6.mode, 'ipv6-p2p');
+  assert.equal(p6.local, '2001:db8::1:50000 (host/udp)');
+  assert.equal(p6.remote, '2001:db8::2:50001 (srflx/udp)');
+  assert.equal(p6.rttMs, 14);
+
+  const turnReport = [
+    { id: 't1', type: 'transport', timestamp: 1, selectedCandidatePairId: 'p1' },
+    { id: 'p1', type: 'candidate-pair', timestamp: 1, localCandidateId: 'l1', remoteCandidateId: 'r1', currentRoundTripTime: 0.032 },
+    { id: 'l1', type: 'local-candidate', timestamp: 1, address: '198.51.100.1', port: 3478, candidateType: 'relay', protocol: 'udp', relayProtocol: 'tls' },
+    { id: 'r1', type: 'remote-candidate', timestamp: 1, address: '203.0.113.2', port: 40000, candidateType: 'srflx', protocol: 'udp' },
+  ];
+  const pt = detectActiveIcePathFromReport(turnReport);
+  assert.equal(pt.mode, 'turn-relay');
+  assert.equal(pt.relayProtocol, 'tls');
+  assert.equal(pt.rttMs, 32);
+});
+
+test('createMappedPortCandidateHelper handles host/srflx order, dedupe, ufrag reset, and SDP injection', () => {
+  const prevStorage = globalThis.localStorage;
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    },
+  });
+
+  const makeCand = (candidate: string, usernameFragment = 'u1', sdpMid = '0') =>
+    ({
+      candidate,
+      usernameFragment,
+      sdpMid,
+      sdpMLineIndex: 0,
+      toJSON: () => ({ candidate, usernameFragment, sdpMid, sdpMLineIndex: 0 }),
+    }) as unknown as RTCIceCandidate;
+
+  try {
+    const helper = createMappedPortCandidateHelper(50010, 50050);
+    const hostCand = makeCand('candidate:111 1 udp 2122260223 abc.local 50025 typ host generation 0 ufrag u1');
+    const srflxCand = makeCand('candidate:222 1 udp 1686052607 115.73.28.104 1024 typ srflx raddr 0.0.0.0 rport 0 generation 0 ufrag u1');
+    const srflxIpv6 = makeCand('candidate:333 1 udp 1686052607 2001:db8::1 50025 typ srflx raddr :: rport 0 generation 0 ufrag u1');
+
+    // Flag off: passthrough unchanged
+    assert.equal(helper.processCandidate(srflxCand).length, 1);
+
+    store.set(MAPPED_PORT_STORAGE_KEY, '1');
+
+    // srflx before host: queued until host appears, then flushed without re-emitting base
+    assert.equal(helper.processCandidate(srflxCand).length, 1);
+    assert.equal(helper.getDebugState().pendingCount, 1);
+    const flushed = helper.processCandidate(hostCand);
+    assert.equal(flushed.length, 2);
+    assert.match(flushed[1].candidate ?? '', /^candidate:2229 1 udp 1686052608 115\.73\.28\.104 50025 typ srflx raddr 0\.0\.0\.0 rport 0 generation 0 ufrag u1$/);
+    assert.equal(helper.getDebugState().pendingCount, 0);
+
+    // Duplicate srflx same ufrag/mid/ipv4:port is ignored
+    assert.equal(helper.processCandidate(srflxCand).length, 1);
+    // IPv6 srflx is never rewritten
+    assert.equal(helper.processCandidate(srflxIpv6).length, 1);
+
+    // ufrag change resets state and allows new injection
+    const hostU2 = makeCand('candidate:111 1 udp 2122260223 abc.local 50026 typ host generation 0 ufrag u2', 'u2');
+    const srflxU2 = makeCand('candidate:222 1 udp 1686052607 115.73.28.104 1030 typ srflx raddr 0.0.0.0 rport 0 generation 0 ufrag u2', 'u2');
+    helper.processCandidate(hostU2);
+    const u2Out = helper.processCandidate(srflxU2);
+    assert.equal(u2Out.length, 2);
+    assert.match(u2Out[1].candidate ?? '', / 115\.73\.28\.104 50026 typ srflx/);
+
+    // SDP 2-pass injection (srflx line before host line) preserves CRLF and skips duplicates
+    helper.reset('sdp-test');
+    const sdp = [
+      'v=0',
+      'a=ice-ufrag:su1',
+      'm=video 9 UDP/TLS/RTP/SAVPF 96',
+      'a=mid:0',
+      'a=candidate:222 1 udp 1686052607 115.73.28.104 1024 typ srflx raddr 0.0.0.0 rport 0 generation 0',
+      'a=candidate:111 1 udp 2122260223 abc.local 50025 typ host generation 0',
+    ].join('\r\n');
+    const injected = helper.injectIntoSdp(sdp);
+    assert.ok(injected.includes('\r\n'));
+    assert.match(
+      injected,
+      /a=candidate:2229 1 udp 1686052608 115\.73\.28\.104 50025 typ srflx raddr 0\.0\.0\.0 rport 0 generation 0\r\n/,
+    );
+    // Calling again does not duplicate
+    assert.equal(helper.injectIntoSdp(sdp), sdp);
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+  }
 });
