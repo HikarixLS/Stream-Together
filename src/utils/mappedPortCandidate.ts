@@ -44,6 +44,15 @@ function extractUfragFromCandidate(candidateStr: string): string {
   return m ? m[1] : '';
 }
 
+function formatLogTime(): string {
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const ms = String(d.getMilliseconds()).padStart(3, '0');
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
 function rewriteSrflxLine(line: string, hostPort: number): {
   rewritten: string;
   ipv4: string;
@@ -66,7 +75,8 @@ function rewriteSrflxLine(line: string, hostPort: number): {
   }
 
   const nextFoundation = `${foundation}9`.slice(0, 32);
-  const nextPriority = Math.min(priority + 1, MAX_UINT32);
+  // Bump local_pref (+256 / 0x100) so the low byte (256 - component_id = 0xff) never overflows
+  const nextPriority = priority + 256 <= MAX_UINT32 ? priority + 256 : priority;
   const rewritten = `${prefix}candidate:${nextFoundation} ${component} ${proto} ${nextPriority} ${ipv4} ${hostPort} typ srflx${tail}`;
   return { rewritten, ipv4, origPort };
 }
@@ -81,11 +91,15 @@ export function createMappedPortCandidateHelper(
   const injectedKeys = new Set<string>();
 
   const reset = (reason = 'manual'): void => {
+    const prevUfrag = lastUfrag || '—';
+    const prevPort = boundHostPort ?? '—';
     boundHostPort = null;
     pendingSrflx = [];
     injectedKeys.clear();
     lastUfrag = '';
-    console.log(`[MappedPort] reset (${reason})`);
+    console.log(
+      `${formatLogTime()} [MappedPort] reset (reason=${reason}, prevUfrag=${prevUfrag}, prevHostPort=${prevPort})`,
+    );
   };
 
   const makeKey = (
@@ -157,7 +171,7 @@ export function createMappedPortCandidateHelper(
             const extra = tryBuildExtra(srflxBase, boundHostPort);
             if (extra) {
               console.log(
-                `[MappedPort] P2P candidate injected (flush): ${extra.candidate?.split(' ').slice(4, 6).join(':')}`,
+                `${formatLogTime()} [MappedPort] P2P candidate injected (flush, ufrag=${extra.usernameFragment ?? (lastUfrag || '—')}, mid=${extra.sdpMid ?? extra.sdpMLineIndex ?? '—'}, hostPort=${boundHostPort}): ${extra.candidate?.split(' ').slice(4, 6).join(':')}`,
               );
               out.push(extra);
             }
@@ -175,7 +189,7 @@ export function createMappedPortCandidateHelper(
       const extra = tryBuildExtra(base, boundHostPort, ufrag);
       if (extra) {
         console.log(
-          `[MappedPort] P2P candidate injected: ${extra.candidate?.split(' ').slice(4, 6).join(':')}`,
+          `${formatLogTime()} [MappedPort] P2P candidate injected (ufrag=${ufrag || lastUfrag || '—'}, mid=${extra.sdpMid ?? extra.sdpMLineIndex ?? '—'}, hostPort=${boundHostPort}): ${extra.candidate?.split(' ').slice(4, 6).join(':')}`,
         );
         out.push(extra);
       }
@@ -280,7 +294,9 @@ export function createMappedPortCandidateHelper(
 
         injectedKeys.add(dedupeKey);
         existingSrflxEndpoints.add(targetEndpoint);
-        console.log(`[MappedPort] SDP candidate injected (mid=${mediaKey}): ${targetEndpoint}`);
+        console.log(
+          `${formatLogTime()} [MappedPort] SDP candidate injected (ufrag=${mediaUfrag || '—'}, mid=${mediaKey}, hostPort=${sectionHostPort}): ${targetEndpoint}`,
+        );
         outLines.push(result.rewritten);
       }
     }

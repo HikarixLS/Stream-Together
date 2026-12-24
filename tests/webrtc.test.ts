@@ -388,7 +388,7 @@ test('createMappedPortCandidateHelper handles host/srflx order, dedupe, ufrag re
     assert.equal(helper.getDebugState().pendingCount, 1);
     const flushed = helper.processCandidate(hostCand);
     assert.equal(flushed.length, 2);
-    assert.match(flushed[1].candidate ?? '', /^candidate:2229 1 udp 1686052608 115\.73\.28\.104 50025 typ srflx raddr 0\.0\.0\.0 rport 0 generation 0 ufrag u1$/);
+    assert.match(flushed[1].candidate ?? '', /^candidate:2229 1 udp 1686052863 115\.73\.28\.104 50025 typ srflx raddr 0\.0\.0\.0 rport 0 generation 0 ufrag u1$/);
     assert.equal(helper.getDebugState().pendingCount, 0);
 
     // Duplicate srflx same ufrag/mid/ipv4:port is ignored
@@ -418,7 +418,7 @@ test('createMappedPortCandidateHelper handles host/srflx order, dedupe, ufrag re
     assert.ok(injected.includes('\r\n'));
     assert.match(
       injected,
-      /a=candidate:2229 1 udp 1686052608 115\.73\.28\.104 50025 typ srflx raddr 0\.0\.0\.0 rport 0 generation 0\r\n/,
+      /a=candidate:2229 1 udp 1686052863 115\.73\.28\.104 50025 typ srflx raddr 0\.0\.0\.0 rport 0 generation 0\r\n/,
     );
     // Calling again does not duplicate
     assert.equal(helper.injectIntoSdp(sdp), sdp);

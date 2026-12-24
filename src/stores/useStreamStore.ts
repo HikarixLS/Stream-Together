@@ -96,11 +96,111 @@ interface OfferPayload {
 const ROOM_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const HOST_HEARTBEAT_MS = 5000;
 const WATCHDOG_INTERVAL_MS = 2500;
-const WATCHDOG_STALL_MS = 5000;
+const WATCHDOG_STALL_MS = 15000;
 const HOST_HEARTBEAT_STALE_MS = 15000;
 const MAX_OFFER_JSON_LENGTH = 50000;
-const REJOIN_MIN_COOLDOWN_MS = 3000;
+const REJOIN_MIN_COOLDOWN_MS = 5000;
+const MAX_REJOIN_RETRIES = 4;
+const ICE_CHECKING_DIAG_MS = 8000;
 const ICE_DISCONNECTED_GRACE_MS = 5000;
+
+function formatLogTime(): string {
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const ms = String(d.getMilliseconds()).padStart(3, '0');
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+function extractIceUfragFromSdp(sdp: string): string {
+  const m = /^a=ice-ufrag:(\S+)/m.exec(sdp);
+  return m ? m[1] : '';
+}
+
+function attachCheckingDiagTimer(pc: RTCPeerConnection, label: string): () => void {
+  let diagTimer: ReturnType<typeof setTimeout> | null = null;
+  let logged = false;
+
+  const clear = () => {
+    if (diagTimer !== null) {
+      clearTimeout(diagTimer);
+      diagTimer = null;
+    }
+  };
+
+  const logNonRelayPairs = async () => {
+    if (logged || pc.signalingState === 'closed') return;
+    if (pc.iceConnectionState !== 'checking') return;
+    logged = true;
+    try {
+      const report = await pc.getStats();
+      const cands = new Map<string, Record<string, unknown>>();
+      const pairs: Record<string, unknown>[] = [];
+      let selectedPairId = '';
+
+      for (const raw of report.values()) {
+        const s = raw as unknown as Record<string, unknown>;
+        if (s.type === 'transport' && typeof s.selectedCandidatePairId === 'string') {
+          selectedPairId = s.selectedCandidatePairId;
+        } else if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
+          cands.set(String(s.id), s);
+        } else if (s.type === 'candidate-pair') {
+          pairs.push(s);
+        }
+      }
+
+      const nonRelay = pairs
+        .map((p) => {
+          const l = cands.get(String(p.localCandidateId));
+          const r = cands.get(String(p.remoteCandidateId));
+          if (!l || !r) return null;
+          if (l.candidateType === 'relay' || r.candidateType === 'relay') return null;
+          const rPrio =
+            typeof r.priority === 'number' ? `0x${(r.priority >>> 0).toString(16)}` : '—';
+          return {
+            state: p.state,
+            local: `${l.candidateType}:${l.port}`,
+            remote: `${r.candidateType} ${r.address ?? r.ip ?? '?'}:${r.port}`,
+            reqSent: p.requestsSent ?? 0,
+            resRecv: p.responsesReceived ?? 0,
+            reqRecv: p.requestsReceived ?? 0,
+            resSent: p.responsesSent ?? 0,
+            remotePriority: rPrio,
+          };
+        })
+        .filter(Boolean);
+
+      console.log(
+        `${formatLogTime()} [ICE-Stats] (${label}) checking > ${ICE_CHECKING_DIAG_MS}ms | selected=${selectedPairId || 'checking (none)'}`,
+        nonRelay,
+      );
+    } catch {
+      // Ignore stats errors during teardown
+    }
+  };
+
+  const evaluate = () => {
+    if (pc.signalingState === 'closed' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+      clear();
+      return;
+    }
+    if (pc.iceConnectionState === 'checking' && diagTimer === null && !logged) {
+      diagTimer = setTimeout(() => {
+        diagTimer = null;
+        void logNonRelayPairs();
+      }, ICE_CHECKING_DIAG_MS);
+    }
+  };
+
+  pc.addEventListener('iceconnectionstatechange', evaluate);
+  evaluate();
+
+  return () => {
+    clear();
+    pc.removeEventListener('iceconnectionstatechange', evaluate);
+  };
+}
 
 function randomId(length: number): string {
   const bytes = new Uint8Array(length);
@@ -954,11 +1054,13 @@ export const useStreamStore = defineStore('stream', () => {
       }
 
       const cleanup = () => {
+        stopDiagTimer();
         turnFallback.dispose();
         disposeIce();
         unsubCandidates?.();
         unsubAnswer?.();
       };
+      const stopDiagTimer = attachCheckingDiagTimer(pc, `host->${viewerId}`);
       viewerCleanups.set(viewerId, cleanup);
 
       for (const track of stream.getTracks()) {
@@ -1386,11 +1488,14 @@ export const useStreamStore = defineStore('stream', () => {
     let currentHostState: HostState = 'waiting';
     let currentBroadcastSessionId = '';
     let activeOfferKey = '';
+    let lastOfferUfrag = '';
     let liveSinceMs: number | null = null;
+    let lastOfferHandledAt = 0;
     let lastRejoinSentAt = 0;
     let rejoinBackoffCount = 0;
     let unsubCandidateListener: Unsubscribe | null = null;
     let viewerIceDispose: (() => void) | null = null;
+    let viewerDiagDispose: (() => void) | null = null;
     let viewerCandidateSender: PrioritizedCandidateSender | null = null;
     let viewerMappedPortHelper: MappedPortCandidateHelper | null = null;
     let viewerFlushRemoteCandidates: (() => Promise<void>) | null = null;
@@ -1403,12 +1508,16 @@ export const useStreamStore = defineStore('stream', () => {
       }
       unsubCandidateListener?.();
       unsubCandidateListener = null;
+      viewerDiagDispose?.();
+      viewerDiagDispose = null;
       viewerIceDispose?.();
       viewerIceDispose = null;
       viewerCandidateSender = null;
       viewerMappedPortHelper = null;
       viewerFlushRemoteCandidates = null;
       viewerTurnLoaded = false;
+      lastOfferUfrag = '';
+      lastOfferHandledAt = 0;
 
       if (av1Receiver) {
         av1Receiver.dispose();
@@ -1445,11 +1554,15 @@ export const useStreamStore = defineStore('stream', () => {
       return Boolean(videoEl && videoEl.readyState >= 2);
     };
 
-    const sendRejoinRequest = async (resetSession = false): Promise<void> => {
+    const sendRejoinRequest = async (resetSession = false, reason = 'watchdog'): Promise<void> => {
       if (role.value !== 'viewer' || roomId.value !== cleanId) return;
       if (currentHostState !== 'live') return;
+      if (rejoinBackoffCount >= MAX_REJOIN_RETRIES) return;
+      if (viewerPc && !isPeerClosed(viewerPc) && viewerPc.iceGatheringState === 'gathering') {
+        return;
+      }
       const now = Date.now();
-      const cooldown = Math.min(10_000, REJOIN_MIN_COOLDOWN_MS + rejoinBackoffCount * 1500);
+      const cooldown = Math.min(20_000, REJOIN_MIN_COOLDOWN_MS + rejoinBackoffCount * 5000);
       if (now - lastRejoinSentAt < cooldown) return;
 
       lastRejoinSentAt = now;
@@ -1458,9 +1571,10 @@ export const useStreamStore = defineStore('stream', () => {
         viewerSessionId = randomId(8);
         activeOfferKey = '';
       }
+      const elapsedMs = lastOfferHandledAt > 0 ? now - lastOfferHandledAt : liveSinceMs ? now - liveSinceMs : 0;
       try {
         console.log(
-          `[Viewer] Sending rejoinRequest room=${cleanId} viewer=${viewerId} resetSession=${resetSession}`,
+          `${formatLogTime()} [Viewer] Sending rejoinRequest room=${cleanId} viewer=${viewerId} resetSession=${resetSession} reason=${reason} retry=${rejoinBackoffCount}/${MAX_REJOIN_RETRIES} ice=${viewerPc?.iceConnectionState ?? 'none'} conn=${viewerPc?.connectionState ?? 'none'} sig=${viewerPc?.signalingState ?? 'none'} elapsedMs=${elapsedMs}`,
         );
         await update(myViewerRef, {
           viewerSessionId,
@@ -1478,8 +1592,12 @@ export const useStreamStore = defineStore('stream', () => {
       isRestart: boolean,
     ): Promise<void> => {
       try {
+        lastOfferHandledAt = Date.now();
+        const incomingUfrag = extractIceUfragFromSdp(offer.sdp);
         if (isRestart) {
-          viewerMappedPortHelper?.reset('ice-restart');
+          if (incomingUfrag && incomingUfrag !== lastOfferUfrag) {
+            viewerMappedPortHelper?.reset('ice-restart');
+          }
           viewerCandidateSender?.clearQueue();
           if (!viewerTurnLoaded) {
             const turnServers = await fetchTurnIceServers();
@@ -1490,6 +1608,9 @@ export const useStreamStore = defineStore('stream', () => {
               viewerTurnLoaded = true;
             }
           }
+        }
+        if (incomingUfrag) {
+          lastOfferUfrag = incomingUfrag;
         }
 
         const sdpParams = getVideoBitrateSdpParams(roomMeta.fps, DEFAULT_MAX_BITRATE_MBPS);
@@ -1524,7 +1645,7 @@ export const useStreamStore = defineStore('stream', () => {
         if (viewerPc === pc) {
           errorMessage.value =
             err instanceof Error ? err.message : 'Không thể phản hồi SDP Answer tới người phát.';
-          void sendRejoinRequest(true);
+          void sendRejoinRequest(true, 'offer-answer-error');
         }
       }
     };
@@ -1569,6 +1690,7 @@ export const useStreamStore = defineStore('stream', () => {
       viewerMappedPortHelper = mappedPortHelper;
       viewerFlushRemoteCandidates = flushRemoteCandidates;
       viewerIceDispose = disposeIce;
+      viewerDiagDispose = attachCheckingDiagTimer(pc, `viewer:${viewerId}`);
       unsubCandidateListener = attachRemoteCandidates();
 
       let ctrlDc: RTCDataChannel | null = null;
@@ -1833,8 +1955,10 @@ export const useStreamStore = defineStore('stream', () => {
         rejoinBackoffCount = 0;
         return;
       }
-      if (Date.now() - liveSinceMs >= WATCHDOG_STALL_MS) {
-        void sendRejoinRequest(false);
+      const now = Date.now();
+      const refTime = lastOfferHandledAt > 0 ? lastOfferHandledAt : liveSinceMs;
+      if (now - refTime >= WATCHDOG_STALL_MS) {
+        void sendRejoinRequest(false, 'watchdog-stall');
       }
     }, WATCHDOG_INTERVAL_MS);
 
