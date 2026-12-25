@@ -12,7 +12,43 @@ export type StreamMode = 'webrtc' | 'webcodecs-av1';
 export const DEFAULT_MAX_BITRATE_MBPS = 100 as const;
 export const DEFAULT_MAX_BITRATE_BPS = 100_000_000 as const;
 export const DEFAULT_MAX_BITRATE_KBPS = 100_000 as const;
+export const GLOBAL_MAX_BITRATE_MBPS = 200 as const;
+export const GLOBAL_MAX_BITRATE_BPS = 200_000_000 as const;
+export const GLOBAL_MAX_BITRATE_KBPS = 200_000 as const;
 export const ICE_CHECKING_TIMEOUT_MS = 5_000;
+
+export interface ResolutionBitrateProfile {
+  defaultBps: number;
+  autoCapBps: number;
+}
+
+export function resolveResolutionBitrateProfile(
+  width: number,
+  height: number,
+  codec: VideoCodecChoice | string,
+): ResolutionBitrateProfile {
+  const pixels = Math.max(0, width) * Math.max(0, height);
+  const isHevc = String(codec).toLowerCase().includes('265') || String(codec).toLowerCase().includes('hevc');
+
+  if (pixels <= 2_200_000) {
+    return isHevc
+      ? { defaultBps: 70_000_000, autoCapBps: 100_000_000 }
+      : { defaultBps: 90_000_000, autoCapBps: 130_000_000 };
+  }
+  if (pixels <= 4_000_000) {
+    return isHevc
+      ? { defaultBps: 100_000_000, autoCapBps: 150_000_000 }
+      : { defaultBps: 130_000_000, autoCapBps: 190_000_000 };
+  }
+  if (pixels <= 5_500_000) {
+    return isHevc
+      ? { defaultBps: 120_000_000, autoCapBps: 175_000_000 }
+      : { defaultBps: 155_000_000, autoCapBps: GLOBAL_MAX_BITRATE_BPS };
+  }
+  return isHevc
+    ? { defaultBps: 145_000_000, autoCapBps: GLOBAL_MAX_BITRATE_BPS }
+    : { defaultBps: 180_000_000, autoCapBps: GLOBAL_MAX_BITRATE_BPS };
+}
 
 export function normalizeStreamFps(fps: unknown): StreamFps {
   return Number(fps) === 30 ? 30 : 60;
@@ -191,13 +227,12 @@ export interface VideoBitrateSdpParams {
 }
 
 export function getVideoBitrateSdpParams(
-  targetFps: number,
-  _maxBitrateMbps: number = DEFAULT_MAX_BITRATE_MBPS,
+  _targetFps: number,
+  maxBitrateMbps: number = GLOBAL_MAX_BITRATE_MBPS,
 ): VideoBitrateSdpParams {
-  const fps = normalizeStreamFps(targetFps);
-  const maxKbps = DEFAULT_MAX_BITRATE_KBPS;
-  const startKbps = fps === 60 ? 6_000 : 4_000;
-  const minKbps = fps === 60 ? 1_500 : 1_000;
+  const maxKbps = Math.min(GLOBAL_MAX_BITRATE_KBPS, Math.max(300, Math.round(maxBitrateMbps * 1000)));
+  const minKbps = Math.min(20_000, Math.round(maxKbps * 0.15));
+  const startKbps = Math.round(maxKbps * 0.45);
   return { minKbps, startKbps, maxKbps };
 }
 
@@ -206,12 +241,12 @@ const NON_VIDEO_CODEC_NAMES = new Set(['rtx', 'red', 'ulpfec', 'flexfec-03', 'te
 export function injectVideoBitrateSdp(sdp: string, params: VideoBitrateSdpParams): string {
   if (!sdp || params.maxKbps <= 0) return sdp;
 
-  const maxKbps = Math.max(300, Math.round(params.maxKbps));
+  const maxKbps = Math.min(GLOBAL_MAX_BITRATE_KBPS, Math.max(300, Math.round(params.maxKbps)));
   const startKbps = Math.min(maxKbps, Math.max(300, Math.round(params.startKbps)));
   const minKbps = Math.min(startKbps, Math.max(300, Math.round(params.minKbps)));
 
   const lineEnding = sdp.includes('\r\n') ? '\r\n' : '\n';
-  const lines = sdp.split(/\r?\n/);
+  const rawLines = sdp.split(/\r?\n/);
 
   const videoPts = new Set<string>();
   const excludedPts = new Set<string>();
@@ -224,26 +259,46 @@ export function injectVideoBitrateSdp(sdp: string, params: VideoBitrateSdpParams
     `x-google-max-bitrate=${maxKbps}`,
   ];
 
+  // Strip old b=AS / b=TIAS inside m=video and re-insert right after c=IN
+  const lines: string[] = [];
   let inVideo = false;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+  let insertedBandwidth = false;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
     if (line.startsWith('m=')) {
       inVideo = line.startsWith('m=video ');
+      insertedBandwidth = false;
+      lines.push(line);
       if (inVideo) {
         const parts = line.trim().split(/\s+/);
         for (const pt of parts.slice(3)) videoPts.add(pt);
       }
       continue;
     }
-    if (!inVideo) continue;
-
-    const bAsMatch = /^b=AS:(\d+)/i.exec(line);
-    if (bAsMatch) {
-      if (Number(bAsMatch[1]) < maxKbps) {
-        lines[i] = `b=AS:${maxKbps}`;
+    if (inVideo) {
+      if (/^b=(?:AS|TIAS):/i.test(line)) {
+        continue;
+      }
+      lines.push(line);
+      if (!insertedBandwidth && /^c=IN\b/i.test(line)) {
+        lines.push(`b=AS:${maxKbps}`);
+        lines.push(`b=TIAS:${maxKbps * 1000}`);
+        insertedBandwidth = true;
       }
       continue;
     }
+    lines.push(line);
+  }
+
+  inVideo = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('m=')) {
+      inVideo = line.startsWith('m=video ');
+      continue;
+    }
+    if (!inVideo) continue;
 
     const rtpmapMatch = /^a=rtpmap:(\d+)\s+([^/\s]+)/i.exec(line);
     if (rtpmapMatch && videoPts.has(rtpmapMatch[1])) {
@@ -304,7 +359,7 @@ export async function applyVideoSenderTuning(
   }
 
   const clampedBitrate = Math.min(
-    DEFAULT_MAX_BITRATE_BPS,
+    GLOBAL_MAX_BITRATE_BPS,
     Math.max(300_000, Math.round(options.maxBitrateBps)),
   );
   const clampedFps = normalizeStreamFps(options.maxFps);

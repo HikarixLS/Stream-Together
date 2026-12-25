@@ -218,7 +218,7 @@ async function attachMediaElement(
 ): Promise<void> {
   if (!el) return;
 
-  if (!stream) {
+  if (!stream || streamStore.isBroadcaster) {
     el.srcObject = null;
     if (el === videoRef.value && !streamStore.isBroadcaster) {
       audioBooster.attachStream(null);
@@ -228,7 +228,7 @@ async function attachMediaElement(
   }
 
   // Always wrap remote stream in a fresh MediaStream on attach so Chromium restarts play() cleanly
-  el.srcObject = streamStore.isBroadcaster ? stream : new MediaStream(stream.getTracks());
+  el.srcObject = new MediaStream(stream.getTracks());
   // Keep media element muted on Chromium so WebRTC still decodes audio while AudioContext outputs boosted audio
   el.muted = true;
   el.volume = 0;

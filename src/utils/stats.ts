@@ -16,6 +16,7 @@ export interface WebCodecsStatsExtras {
 export interface StreamStatsSnapshot {
   acceleration: AccelerationMode;
   implementation: string;
+  powerEfficient?: boolean;
   qualityLimitationReason: QualityLimitationReason;
   qualityLimitationResolutionChanges: number;
   actualCodec: string;
@@ -27,6 +28,7 @@ export interface StreamStatsSnapshot {
   icePath?: ActiveIcePath;
   isTurnBitrateCapped?: boolean;
   bitrateCapMbps?: number | null;
+  autoCapMbps?: number | null;
   isWebCodecs?: boolean;
   webCodecs?: WebCodecsStatsExtras;
 }
@@ -74,12 +76,23 @@ interface ExtendedCandidateStats extends RTCStats {
   candidateType?: string;
 }
 
-const CPU_KEYWORDS = ['libaom', 'libvpx', 'openh264', 'ffmpeg', 'dav1d', 'vpx', 'software'];
+const CPU_KEYWORDS = [
+  'ffmpeg',
+  'libvpx',
+  'openh264',
+  'dav1d',
+  'software',
+  'libaom',
+  'aom',
+  'x264',
+  'x265',
+  'vpx',
+];
 const GPU_KEYWORDS = [
-  'mediafoundation',
+  'd3d11videodecoder',
   'd3d11',
   'dxva',
-  'external',
+  'mediafoundation',
   'nvenc',
   'nvdec',
   'cuvid',
@@ -89,6 +102,8 @@ const GPU_KEYWORDS = [
   'vaapi',
   'videotoolbox',
   'mediacodec',
+  'vda',
+  'externaldecoder',
   'hw',
   'hardware',
   'mojo',
@@ -98,8 +113,12 @@ export function classifyHwAccel(
   impl?: string,
   powerEfficient?: boolean,
 ): AccelerationMode {
+  // Priority 1: explicit powerEfficient flag from browser stats
+  if (powerEfficient === true) return 'GPU';
+
+  // Priority 2: inspect decoder/encoder implementation string
   const lower = impl?.trim().toLowerCase() ?? '';
-  if (lower) {
+  if (lower && lower !== 'unknown') {
     if (CPU_KEYWORDS.some((kw) => lower.includes(kw)) || /\bsw\b/.test(lower)) {
       return 'CPU';
     }
@@ -107,7 +126,7 @@ export function classifyHwAccel(
       return 'GPU';
     }
   }
-  if (powerEfficient === true) return 'GPU';
+
   if (powerEfficient === false) return 'CPU';
   return 'Unknown';
 }
@@ -237,6 +256,7 @@ export function extractStatsFromReport(
     snapshot: {
       acceleration,
       implementation,
+      powerEfficient,
       qualityLimitationReason:
         role === 'broadcaster' ? normalizeLimitation(videoRtp.qualityLimitationReason) : 'none',
       qualityLimitationResolutionChanges:

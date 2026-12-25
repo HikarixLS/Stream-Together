@@ -230,7 +230,7 @@ onBeforeUnmount(() => {
       <div class="flex shrink-0 items-center gap-1.5">
         <span
           v-if="props.stats"
-          :title="props.stats.implementation || 'Không rõ implementation'"
+          :title="`${props.stats.implementation || 'none'} | powerEfficient=${props.stats.powerEfficient ?? 'unknown'}`"
           :class="[
             'rounded-full border px-1.5 py-0.5 text-[10px] font-semibold',
             props.stats.acceleration === 'GPU'
@@ -316,6 +316,11 @@ onBeforeUnmount(() => {
         <template v-if="props.stats.isTurnBitrateCapped">
           <span class="col-span-2 rounded-md border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2 py-0.5 text-center text-[10px] font-semibold tabular-nums text-[var(--warn)]">
             Cap {{ props.stats.bitrateCapMbps ?? 40 }} Mbps (TURN)
+          </span>
+        </template>
+        <template v-else-if="props.stats.autoCapMbps">
+          <span class="col-span-2 rounded-md border border-[var(--info-border)] bg-[var(--info-bg)] px-2 py-0.5 text-center text-[10px] font-semibold tabular-nums text-[var(--info)]">
+            Auto-Cap: {{ props.stats.autoCapMbps }} Mbps
           </span>
         </template>
 

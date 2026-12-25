@@ -18,12 +18,13 @@ import { db } from '../config/firebase';
 import {
   applyVideoCodecPreferences,
   applyVideoSenderTuning,
-  DEFAULT_MAX_BITRATE_BPS,
   DEFAULT_MAX_BITRATE_MBPS,
   getVideoBitrateSdpParams,
+  GLOBAL_MAX_BITRATE_BPS,
   injectVideoBitrateSdp,
   isValidCustomRoomId,
   normalizeStreamFps,
+  resolveResolutionBitrateProfile,
   type StreamFps,
   type StreamMode,
   type VideoCodecChoice,
@@ -371,6 +372,18 @@ export const useStreamStore = defineStore('stream', () => {
   let hostCanWebCodecsAv1 = false;
   let hostFallbackCodec: VideoCodecChoice = 'auto';
   let hostTargetFps: StreamFps = 60;
+  let hostTargetBitrateBps: number = 100_000_000;
+  let hostAutoCapBps: number = 100_000_000;
+  let hostBaselineRttMs: number | null = null;
+  let hostCongestedCycles = 0;
+  let hostCleanCycles = 0;
+  let lastAccelCache: {
+    pc: RTCPeerConnection | null;
+    codec: string;
+    acceleration: StreamStatsSnapshot['acceleration'];
+    implementation: string;
+    powerEfficient?: boolean;
+  } = { pc: null, codec: '', acceleration: 'Unknown', implementation: '' };
   let hostVideoTrack: MediaStreamTrack | null = null;
   let hostTrackEndedListener: (() => void) | null = null;
   let hostNegotiationSeq = 0;
@@ -412,7 +425,7 @@ export const useStreamStore = defineStore('stream', () => {
     if (prevCapped === isRelay) return;
     viewerPeerTurnCapped.set(viewerId, isRelay);
 
-    const targetBps = isRelay ? TURN_MAX_BITRATE_BPS : DEFAULT_MAX_BITRATE_BPS;
+    const targetBps = isRelay ? TURN_MAX_BITRATE_BPS : hostAutoCapBps;
     const av1Sender = viewerAv1Senders.get(viewerId);
     if (av1Sender) {
       av1Sender.setMaxBitrateCap(targetBps);
@@ -475,9 +488,77 @@ export const useStreamStore = defineStore('stream', () => {
         const result = await collectPeerStats(targetPc, statsRole, prevStatsSample);
         prevStatsSample = result.nextSample;
         latestRttMs = result.snapshot.rttMs;
+
+        // Preserve last valid HW/SW badge across static 1fps ticks; reset only on peer or codec change
+        if (
+          lastAccelCache.pc !== targetPc ||
+          (result.snapshot.actualCodec !== 'N/A' &&
+            lastAccelCache.codec &&
+            lastAccelCache.codec !== result.snapshot.actualCodec)
+        ) {
+          lastAccelCache = {
+            pc: targetPc,
+            codec: result.snapshot.actualCodec,
+            acceleration: 'Unknown',
+            implementation: '',
+          };
+        }
+        if (result.snapshot.acceleration !== 'Unknown') {
+          lastAccelCache = {
+            pc: targetPc,
+            codec: result.snapshot.actualCodec !== 'N/A' ? result.snapshot.actualCodec : lastAccelCache.codec,
+            acceleration: result.snapshot.acceleration,
+            implementation: result.snapshot.implementation,
+            powerEfficient: result.snapshot.powerEfficient,
+          };
+        } else if (lastAccelCache.acceleration !== 'Unknown') {
+          result.snapshot.acceleration = lastAccelCache.acceleration;
+          if (!result.snapshot.implementation) {
+            result.snapshot.implementation = lastAccelCache.implementation;
+          }
+          if (result.snapshot.powerEfficient === undefined) {
+            result.snapshot.powerEfficient = lastAccelCache.powerEfficient;
+          }
+        }
+
         const isTurnRelay = result.snapshot.icePath?.mode === 'turn-relay';
         result.snapshot.isTurnBitrateCapped = isTurnRelay;
         result.snapshot.bitrateCapMbps = isTurnRelay ? TURN_MAX_BITRATE_MBPS : null;
+
+        // Adaptive Auto-Cap for P2P connections based on RTT spikes
+        if (role.value === 'broadcaster' && !isTurnRelay && latestRttMs !== null && latestRttMs > 0) {
+          if (hostBaselineRttMs === null || latestRttMs < hostBaselineRttMs) {
+            hostBaselineRttMs = latestRttMs;
+          }
+          const congested = latestRttMs > hostBaselineRttMs + 15;
+          if (congested) {
+            hostCongestedCycles++;
+            hostCleanCycles = 0;
+            if (hostCongestedCycles >= 2) {
+              hostCongestedCycles = 0;
+              hostAutoCapBps = Math.max(25_000_000, Math.round(hostAutoCapBps * 0.85));
+              for (const [vId, pc] of viewerPeers.entries()) {
+                viewerPeerTurnCapped.delete(vId);
+                void syncPeerBitrateForIcePath(vId, pc, false);
+              }
+            }
+          } else {
+            hostCongestedCycles = 0;
+            hostCleanCycles++;
+            if (hostCleanCycles >= 5 && hostAutoCapBps < hostTargetBitrateBps) {
+              hostCleanCycles = 0;
+              hostAutoCapBps = Math.min(hostTargetBitrateBps, Math.round(hostAutoCapBps * 1.08));
+              for (const [vId, pc] of viewerPeers.entries()) {
+                viewerPeerTurnCapped.delete(vId);
+                void syncPeerBitrateForIcePath(vId, pc, false);
+              }
+            }
+          }
+        }
+        result.snapshot.autoCapMbps =
+          !isTurnRelay && hostAutoCapBps < hostTargetBitrateBps
+            ? Math.round(hostAutoCapBps / 1_000_000)
+            : null;
 
         for (const sender of viewerAv1Senders.values()) {
           sender.updateRtt(latestRttMs);
@@ -891,7 +972,10 @@ export const useStreamStore = defineStore('stream', () => {
       };
       syncBroadcasterIceState();
 
-      const sdpBitrateParams = getVideoBitrateSdpParams(hostTargetFps, DEFAULT_MAX_BITRATE_MBPS);
+      const sdpBitrateParams = getVideoBitrateSdpParams(
+        hostTargetFps,
+        Math.round(hostTargetBitrateBps / 1_000_000),
+      );
 
       // Buffer local ICE candidates until the initial offer is atomically saved to Firebase
       const {
@@ -941,7 +1025,7 @@ export const useStreamStore = defineStore('stream', () => {
               await applyVideoSenderTuning(videoSender, {
                 codec: hostFallbackCodec,
                 maxFps: hostTargetFps,
-                maxBitrateBps: isCapped ? TURN_MAX_BITRATE_BPS : DEFAULT_MAX_BITRATE_BPS,
+                maxBitrateBps: isCapped ? TURN_MAX_BITRATE_BPS : hostAutoCapBps,
               });
             }
           } catch (err) {
@@ -1029,7 +1113,7 @@ export const useStreamStore = defineStore('stream', () => {
                 const initialCap =
                   viewerPeerTurnCapped.get(viewerId) === true
                     ? TURN_MAX_BITRATE_BPS
-                    : DEFAULT_MAX_BITRATE_BPS;
+                    : hostAutoCapBps;
                 const sender = new Av1Sender({
                   videoTrack: hostVideoTrack,
                   ctrlDc,
@@ -1316,8 +1400,7 @@ export const useStreamStore = defineStore('stream', () => {
 
     const displayOptions: IsolatedDisplayMediaOptions = {
       video: {
-        width: { ideal: 1920 },
-        height: { ideal: 1080 },
+        // Omit fixed width/height so Windows DPI scaling never downscales physical resolution
         frameRate: { ideal: targetFps, max: targetFps },
       },
       audio: config.captureAudio
@@ -1347,6 +1430,9 @@ export const useStreamStore = defineStore('stream', () => {
     const nativeWidth = settings?.width || 1920;
     const nativeHeight = settings?.height || 1080;
 
+    const profile = resolveResolutionBitrateProfile(nativeWidth, nativeHeight, config.codec);
+    const resolvedTargetBps = Math.min(GLOBAL_MAX_BITRATE_BPS, profile.defaultBps);
+
     const canAv1 =
       config.codec === 'av1' &&
       'MediaStreamTrackProcessor' in globalThis &&
@@ -1355,7 +1441,7 @@ export const useStreamStore = defineStore('stream', () => {
           nativeWidth,
           nativeHeight,
           targetFps,
-          DEFAULT_MAX_BITRATE_BPS,
+          resolvedTargetBps,
         ),
       );
     const fallbackCodec: VideoCodecChoice = config.codec === 'av1' && canAv1 ? 'h265' : config.codec;
@@ -1379,6 +1465,11 @@ export const useStreamStore = defineStore('stream', () => {
     hostCanWebCodecsAv1 = canAv1;
     hostFallbackCodec = fallbackCodec;
     hostTargetFps = targetFps;
+    hostTargetBitrateBps = resolvedTargetBps;
+    hostAutoCapBps = resolvedTargetBps;
+    hostBaselineRttMs = null;
+    hostCongestedCycles = 0;
+    hostCleanCycles = 0;
     activeBroadcastSessionId = newSessionId;
     hostVideoTrack = videoTrack;
     hostTrackEndedListener = () => {
@@ -1613,7 +1704,7 @@ export const useStreamStore = defineStore('stream', () => {
           lastOfferUfrag = incomingUfrag;
         }
 
-        const sdpParams = getVideoBitrateSdpParams(roomMeta.fps, DEFAULT_MAX_BITRATE_MBPS);
+        const sdpParams = getVideoBitrateSdpParams(roomMeta.fps, roomMeta.maxBitrateMbps);
         const offerSdp = injectVideoBitrateSdp(offer.sdp, sdpParams);
         await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
         await viewerFlushRemoteCandidates?.();

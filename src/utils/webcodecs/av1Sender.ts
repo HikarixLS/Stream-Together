@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_BITRATE_BPS } from '../webrtc';
+import { GLOBAL_MAX_BITRATE_BPS } from '../webrtc';
 import {
   chunkEncodedFrame,
   uint8ToBase64,
@@ -60,7 +60,7 @@ export async function probeAv1HwEncoder(
   }
 
   const targetFps = fps === 30 ? 30 : 60;
-  const targetBitrate = Math.min(DEFAULT_MAX_BITRATE_BPS, Math.max(MIN_BITRATE_BPS, bitrateBps));
+  const targetBitrate = Math.min(GLOBAL_MAX_BITRATE_BPS, Math.max(MIN_BITRATE_BPS, bitrateBps));
   const candidates = buildCandidateAv1Codecs(width, height, targetBitrate);
   for (const codec of candidates) {
     try {
@@ -123,7 +123,7 @@ export class Av1Sender {
     this.ctrlDc = options.ctrlDc;
     this.videoDc = options.videoDc;
     this.targetFps = options.targetFps === 30 ? 30 : 60;
-    this.maxBitrateBps = DEFAULT_MAX_BITRATE_BPS;
+    this.maxBitrateBps = Math.min(GLOBAL_MAX_BITRATE_BPS, Math.max(MIN_BITRATE_BPS, options.maxBitrateBps));
     this.currentBitrateBps = Math.min(
       this.maxBitrateBps,
       Math.max(MIN_BITRATE_BPS, Math.round(this.maxBitrateBps * 0.65)),
@@ -337,7 +337,7 @@ export class Av1Sender {
   }
 
   setMaxBitrateCap(capBps: number): void {
-    const nextCap = Math.min(DEFAULT_MAX_BITRATE_BPS, Math.max(MIN_BITRATE_BPS, Math.round(capBps)));
+    const nextCap = Math.min(GLOBAL_MAX_BITRATE_BPS, Math.max(MIN_BITRATE_BPS, Math.round(capBps)));
     if (nextCap === this.maxBitrateBps) return;
     this.maxBitrateBps = nextCap;
     if (this.currentBitrateBps > nextCap) {

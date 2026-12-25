@@ -6,6 +6,7 @@ import {
   getVideoBitrateSdpParams,
   injectVideoBitrateSdp,
   isValidCustomRoomId,
+  resolveResolutionBitrateProfile,
   sanitizeCustomRoomId,
   sortCodecPreferences,
 } from '../src/utils/webrtc.ts';
@@ -45,21 +46,24 @@ test('sortCodecPreferences prioritizes h265 profile-id=1, other h265, h264 fallb
   assert.equal(sorted[2].mimeType, 'video/H264');
 });
 
-test('getVideoBitrateSdpParams and calculateBalancedBitrateMbps scale properly', () => {
+test('getVideoBitrateSdpParams, resolveResolutionBitrateProfile, and calculateBalancedBitrateMbps scale properly', () => {
   assert.deepEqual(getVideoBitrateSdpParams(60, 100), {
-    minKbps: 1500,
-    startKbps: 6000,
+    minKbps: 15000,
+    startKbps: 45000,
     maxKbps: 100000,
   });
-  assert.deepEqual(getVideoBitrateSdpParams(30, 50), {
-    minKbps: 1000,
-    startKbps: 4000,
-    maxKbps: 100000,
+  assert.deepEqual(getVideoBitrateSdpParams(60, 200), {
+    minKbps: 20000,
+    startKbps: 90000,
+    maxKbps: 200000,
   });
-  assert.deepEqual(getVideoBitrateSdpParams(120, 100), {
-    minKbps: 1500,
-    startKbps: 6000,
-    maxKbps: 100000,
+  assert.deepEqual(resolveResolutionBitrateProfile(1920, 1080, 'h265'), {
+    defaultBps: 70_000_000,
+    autoCapBps: 100_000_000,
+  });
+  assert.deepEqual(resolveResolutionBitrateProfile(3840, 2160, 'h265'), {
+    defaultBps: 145_000_000,
+    autoCapBps: 200_000_000,
   });
 
   assert.equal(calculateBalancedBitrateMbps(100, 1), 100);
@@ -67,10 +71,11 @@ test('getVideoBitrateSdpParams and calculateBalancedBitrateMbps scale properly',
   assert.equal(calculateBalancedBitrateMbps(30, 2), 30);
 });
 
-test('injectVideoBitrateSdp updates only m=video codec fmtp, raises b=AS, and skips rtx/audio', () => {
+test('injectVideoBitrateSdp updates only m=video codec fmtp, inserts b=AS/b=TIAS after c=IN, and skips rtx/audio', () => {
   const sampleSdp = [
     'v=0',
     'm=video 9 UDP/TLS/RTP/SAVPF 96 97 98',
+    'c=IN IP4 0.0.0.0',
     'b=AS:2000',
     'a=rtpmap:96 H265/90000',
     'a=fmtp:96 profile-id=1;x-google-max-bitrate=1000',
@@ -83,30 +88,34 @@ test('injectVideoBitrateSdp updates only m=video codec fmtp, raises b=AS, and sk
   ].join('\r\n');
 
   const out = injectVideoBitrateSdp(sampleSdp, {
-    minKbps: 2500,
-    startKbps: 10000,
-    maxKbps: 100000,
+    minKbps: 20000,
+    startKbps: 90000,
+    maxKbps: 200000,
   });
-  assert.match(out, /b=AS:100000\r\n/);
+  assert.match(out, /c=IN IP4 0\.0\.0\.0\r\nb=AS:200000\r\nb=TIAS:200000000\r\n/);
   assert.match(
     out,
-    /a=fmtp:96 profile-id=1;x-google-min-bitrate=2500;x-google-start-bitrate=10000;x-google-max-bitrate=100000\r\n/,
+    /a=fmtp:96 profile-id=1;x-google-min-bitrate=20000;x-google-start-bitrate=90000;x-google-max-bitrate=200000\r\n/,
   );
   assert.match(out, /a=fmtp:97 apt=96\r\n/);
   assert.match(
     out,
-    /a=rtpmap:98 AV1\/90000\r\na=fmtp:98 x-google-min-bitrate=2500;x-google-start-bitrate=10000;x-google-max-bitrate=100000\r\n/,
+    /a=rtpmap:98 AV1\/90000\r\na=fmtp:98 x-google-min-bitrate=20000;x-google-start-bitrate=90000;x-google-max-bitrate=200000\r\n/,
   );
   assert.match(out, /a=fmtp:111 minptime=10;useinbandfec=1$/);
 });
 
-test('classifyHwAccel and extractStatsFromReport classify GPU/CPU, filter isRemote, and pick active stream', () => {
+test('classifyHwAccel prioritizes powerEfficient=true and classifies ExternalDecoder correctly', () => {
+  assert.equal(classifyHwAccel('ExternalDecoder (D3D11VideoDecoder)', true), 'GPU');
+  assert.equal(classifyHwAccel('ExternalDecoder (D3D11VideoDecoder)', false), 'GPU');
+  assert.equal(classifyHwAccel('ExternalDecoder (ffmpeg)', false), 'CPU');
   assert.equal(classifyHwAccel('MediaFoundationVideoEncodeAccelerator', false), 'GPU');
   assert.equal(classifyHwAccel('D3D11VideoDecoder', undefined), 'GPU');
-  assert.equal(classifyHwAccel('libvpx', true), 'CPU');
-  assert.equal(classifyHwAccel('SimulcastEncoderAdapter (libaom)', true), 'CPU');
+  assert.equal(classifyHwAccel('libvpx', true), 'GPU');
+  assert.equal(classifyHwAccel('SimulcastEncoderAdapter (libaom)', false), 'CPU');
   assert.equal(classifyHwAccel('', true), 'GPU');
   assert.equal(classifyHwAccel('', false), 'CPU');
+  assert.equal(classifyHwAccel('unknown', undefined), 'Unknown');
   assert.equal(classifyHwAccel('', undefined), 'Unknown');
 
   const fakeReport = [
