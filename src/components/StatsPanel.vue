@@ -230,12 +230,12 @@ onBeforeUnmount(() => {
       <div class="flex shrink-0 items-center gap-1.5">
         <span
           v-if="props.stats"
-          :title="`${props.stats.implementation || 'none'} | powerEfficient=${props.stats.powerEfficient ?? 'unknown'}`"
+          :title="props.stats.accelerationHint || `${props.stats.implementation || 'none'} | powerEfficient=${props.stats.powerEfficient ?? 'unknown'}`"
           :class="[
             'rounded-full border px-1.5 py-0.5 text-[10px] font-semibold',
-            props.stats.acceleration === 'GPU'
+            props.stats.acceleration === 'GPU' || props.stats.acceleration === 'GPU*'
               ? 'border-[var(--ok-border)] bg-[var(--ok-bg)] text-[var(--ok)]'
-              : props.stats.acceleration === 'CPU'
+              : props.stats.acceleration === 'CPU' || props.stats.acceleration === 'CPU*'
                 ? 'border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn)]'
                 : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-muted)]',
           ]"

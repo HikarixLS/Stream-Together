@@ -1,6 +1,6 @@
 import { detectActiveIcePathFromReport, type ActiveIcePath } from './ice.ts';
 
-export type AccelerationMode = 'GPU' | 'CPU' | 'Unknown';
+export type AccelerationMode = 'GPU' | 'CPU' | 'GPU*' | 'CPU*' | 'Hidden' | 'Unknown';
 export type QualityLimitationReason = 'none' | 'cpu' | 'bandwidth' | 'other';
 export type NetworkRoute = 'Cloudflare TURN' | 'P2P Direct' | '—';
 
@@ -17,6 +17,7 @@ export interface StreamStatsSnapshot {
   acceleration: AccelerationMode;
   implementation: string;
   powerEfficient?: boolean;
+  accelerationHint?: string;
   qualityLimitationReason: QualityLimitationReason;
   qualityLimitationResolutionChanges: number;
   actualCodec: string;
@@ -136,32 +137,12 @@ function normalizeLimitation(reason: string | undefined): QualityLimitationReaso
   return 'none';
 }
 
-let lastHwDebugLogAt = 0;
-let lastHwDebugSignature = '';
-
-function logHwBadgeDebug(payload: Record<string, unknown>): void {
-  const sig = JSON.stringify([
-    payload.videoReportsCount,
-    payload.pickedId,
-    payload.actualCodec,
-    payload.rawImpl,
-    payload.rawPowerEff,
-    payload.outAccel,
-  ]);
-  const now = Date.now();
-  if (sig === lastHwDebugSignature && now - lastHwDebugLogAt < 5000) return;
-  lastHwDebugSignature = sig;
-  lastHwDebugLogAt = now;
-  console.log('[HW-Badge-Debug]', payload);
-}
-
 export function extractStatsFromReport(
   report: Iterable<RTCStats>,
   role: 'broadcaster' | 'viewer',
   prevSample?: StatsByteSample | null,
 ): { snapshot: StreamStatsSnapshot; nextSample: StatsByteSample | null } {
   const targetType = role === 'broadcaster' ? 'outbound-rtp' : 'inbound-rtp';
-  let videoReportsCount = 0;
   let videoRtp: ExtendedRtpStats | null = null;
   let remoteInboundRtt: number | null = null;
   let pairRtt: number | null = null;
@@ -177,7 +158,6 @@ export function extractStatsFromReport(
     } else if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
       candidateById.set(stat.id, raw as ExtendedCandidateStats);
     } else if (stat.type === targetType && mediaKind === 'video' && stat.isRemote !== true) {
-      videoReportsCount++;
       const frames =
         role === 'broadcaster' ? (stat.framesEncoded ?? 0) : (stat.framesDecoded ?? 0);
       const bytes = role === 'broadcaster' ? (stat.bytesSent ?? 0) : (stat.bytesReceived ?? 0);
@@ -228,22 +208,6 @@ export function extractStatsFromReport(
   }
 
   if (!videoRtp) {
-    if (role === 'viewer') {
-      logHwBadgeDebug({
-        videoReportsCount,
-        pickedId: null,
-        kind: undefined,
-        mediaType: undefined,
-        framesDecoded: 0,
-        bytesReceived: 0,
-        actualCodec: 'N/A',
-        rawImpl: undefined,
-        rawPowerEff: undefined,
-        outAccel: 'Unknown',
-        outImpl: '',
-        outPowerEff: undefined,
-      });
-    }
     return {
       snapshot: {
         acceleration: 'Unknown',
@@ -272,23 +236,6 @@ export function extractStatsFromReport(
       ? (videoRtp.powerEfficientEncoder ?? videoRtp.powerEfficient)
       : (videoRtp.powerEfficientDecoder ?? videoRtp.powerEfficient);
   const acceleration = classifyHwAccel(implementation, powerEfficient);
-
-  if (role === 'viewer') {
-    logHwBadgeDebug({
-      videoReportsCount,
-      pickedId: videoRtp.id,
-      kind: videoRtp.kind,
-      mediaType: videoRtp.mediaType,
-      framesDecoded: videoRtp.framesDecoded ?? 0,
-      bytesReceived: videoRtp.bytesReceived ?? 0,
-      actualCodec,
-      rawImpl: videoRtp.decoderImplementation,
-      rawPowerEff: videoRtp.powerEfficientDecoder,
-      outAccel: acceleration,
-      outImpl: implementation,
-      outPowerEff: powerEfficient,
-    });
-  }
 
   const bytes = role === 'broadcaster' ? (videoRtp.bytesSent ?? 0) : (videoRtp.bytesReceived ?? 0);
   const timestamp = videoRtp.timestamp;
@@ -323,6 +270,62 @@ export function extractStatsFromReport(
   };
 }
 
+const HIDDEN_HINT =
+  'Trình duyệt ẩn thông tin decoder trên tab chỉ xem (không cấp mic/cam). Kiểm tra chrome://webrtc-internals hoặc Task Manager → Video Decode.';
+const ESTIMATED_HW_HINT =
+  'Trình duyệt ẩn decoderImplementation trên tab chỉ xem — ước tính HW qua MediaCapabilities (xem thật tại chrome://webrtc-internals).';
+const ESTIMATED_SW_HINT =
+  'Trình duyệt ẩn decoderImplementation trên tab chỉ xem — ước tính SW qua MediaCapabilities (xem thật tại chrome://webrtc-internals).';
+
+const decodingAccelCache = new Map<string, Promise<{ acceleration: AccelerationMode; hint: string }>>();
+
+function codecLabelToContentType(actualCodec: string): string | null {
+  const upper = actualCodec.toUpperCase();
+  if (upper.includes('H265') || upper.includes('H.265') || upper.includes('HEVC')) return 'video/H265';
+  if (upper.includes('H264') || upper.includes('H.264') || upper.includes('AVC')) return 'video/H264';
+  if (upper.includes('VP9')) return 'video/VP9';
+  if (upper.includes('VP8')) return 'video/VP8';
+  if (upper.includes('AV1')) return 'video/AV1';
+  return null;
+}
+
+function probeViewerDecodingAccel(
+  actualCodec: string,
+  resolution: string,
+  fps: number,
+  bitrateMbps: number,
+): Promise<{ acceleration: AccelerationMode; hint: string }> {
+  const contentType = codecLabelToContentType(actualCodec);
+  if (!contentType || typeof navigator === 'undefined' || !navigator.mediaCapabilities?.decodingInfo) {
+    return Promise.resolve({ acceleration: 'Hidden', hint: HIDDEN_HINT });
+  }
+
+  const [wStr, hStr] = resolution.split('x');
+  const width = Number(wStr) || 1920;
+  const height = Number(hStr) || 1080;
+  const framerate = fps > 0 ? fps : 60;
+  const bitrate = Math.max(2_000_000, Math.round((bitrateMbps > 0 ? bitrateMbps : 20) * 1_000_000));
+  const cacheKey = `${contentType}|${width}x${height}|${framerate}`;
+
+  let cached = decodingAccelCache.get(cacheKey);
+  if (!cached) {
+    cached = navigator.mediaCapabilities
+      .decodingInfo({
+        type: 'webrtc',
+        video: { contentType, width, height, bitrate, framerate },
+      })
+      .then((info) => {
+        if (!info.supported) return { acceleration: 'Hidden' as const, hint: HIDDEN_HINT };
+        return info.powerEfficient
+          ? { acceleration: 'GPU*' as const, hint: ESTIMATED_HW_HINT }
+          : { acceleration: 'CPU*' as const, hint: ESTIMATED_SW_HINT };
+      })
+      .catch(() => ({ acceleration: 'Hidden' as const, hint: HIDDEN_HINT }));
+    decodingAccelCache.set(cacheKey, cached);
+  }
+  return cached;
+}
+
 export async function collectPeerStats(
   pc: RTCPeerConnection,
   role: 'broadcaster' | 'viewer',
@@ -331,5 +334,24 @@ export async function collectPeerStats(
   const report = await pc.getStats();
   const { snapshot, nextSample } = extractStatsFromReport(report.values(), role, prevSample);
   snapshot.icePath = detectActiveIcePathFromReport(report.values());
+
+  // Chromium hides decoderImplementation/powerEfficientDecoder on receive-only tabs without mic/cam permission
+  if (
+    role === 'viewer' &&
+    snapshot.acceleration === 'Unknown' &&
+    !snapshot.implementation &&
+    snapshot.powerEfficient === undefined &&
+    snapshot.actualCodec !== 'N/A'
+  ) {
+    const est = await probeViewerDecodingAccel(
+      snapshot.actualCodec,
+      snapshot.actualResolution,
+      snapshot.actualFps,
+      snapshot.actualBitrateMbps,
+    );
+    snapshot.acceleration = est.acceleration;
+    snapshot.accelerationHint = est.hint;
+  }
+
   return { snapshot, nextSample };
 }
