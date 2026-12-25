@@ -489,10 +489,11 @@ export const useStreamStore = defineStore('stream', () => {
         prevStatsSample = result.nextSample;
         latestRttMs = result.snapshot.rttMs;
 
-        // Preserve last valid HW/SW badge across static 1fps ticks; reset only on peer or codec change
+        // Preserve last valid HW/SW badge across static 1fps ticks; reset only on peer or resolved codec change
         if (
           lastAccelCache.pc !== targetPc ||
           (result.snapshot.actualCodec !== 'N/A' &&
+            lastAccelCache.codec !== 'N/A' &&
             lastAccelCache.codec &&
             lastAccelCache.codec !== result.snapshot.actualCodec)
         ) {

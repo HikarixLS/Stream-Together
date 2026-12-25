@@ -136,12 +136,32 @@ function normalizeLimitation(reason: string | undefined): QualityLimitationReaso
   return 'none';
 }
 
+let lastHwDebugLogAt = 0;
+let lastHwDebugSignature = '';
+
+function logHwBadgeDebug(payload: Record<string, unknown>): void {
+  const sig = JSON.stringify([
+    payload.videoReportsCount,
+    payload.pickedId,
+    payload.actualCodec,
+    payload.rawImpl,
+    payload.rawPowerEff,
+    payload.outAccel,
+  ]);
+  const now = Date.now();
+  if (sig === lastHwDebugSignature && now - lastHwDebugLogAt < 5000) return;
+  lastHwDebugSignature = sig;
+  lastHwDebugLogAt = now;
+  console.log('[HW-Badge-Debug]', payload);
+}
+
 export function extractStatsFromReport(
   report: Iterable<RTCStats>,
   role: 'broadcaster' | 'viewer',
   prevSample?: StatsByteSample | null,
 ): { snapshot: StreamStatsSnapshot; nextSample: StatsByteSample | null } {
   const targetType = role === 'broadcaster' ? 'outbound-rtp' : 'inbound-rtp';
+  let videoReportsCount = 0;
   let videoRtp: ExtendedRtpStats | null = null;
   let remoteInboundRtt: number | null = null;
   let pairRtt: number | null = null;
@@ -157,6 +177,7 @@ export function extractStatsFromReport(
     } else if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
       candidateById.set(stat.id, raw as ExtendedCandidateStats);
     } else if (stat.type === targetType && mediaKind === 'video' && stat.isRemote !== true) {
+      videoReportsCount++;
       const frames =
         role === 'broadcaster' ? (stat.framesEncoded ?? 0) : (stat.framesDecoded ?? 0);
       const bytes = role === 'broadcaster' ? (stat.bytesSent ?? 0) : (stat.bytesReceived ?? 0);
@@ -167,13 +188,10 @@ export function extractStatsFromReport(
       const prevBytes =
         role === 'broadcaster' ? (videoRtp?.bytesSent ?? -1) : (videoRtp?.bytesReceived ?? -1);
 
-      const hasFrames = frames > 0;
-      const prevHasFrames = prevFrames > 0;
-
       if (
         !videoRtp ||
-        (hasFrames && !prevHasFrames) ||
-        (hasFrames === prevHasFrames && bytes > prevBytes)
+        frames > prevFrames ||
+        (frames === prevFrames && bytes > prevBytes)
       ) {
         videoRtp = stat;
       }
@@ -210,6 +228,22 @@ export function extractStatsFromReport(
   }
 
   if (!videoRtp) {
+    if (role === 'viewer') {
+      logHwBadgeDebug({
+        videoReportsCount,
+        pickedId: null,
+        kind: undefined,
+        mediaType: undefined,
+        framesDecoded: 0,
+        bytesReceived: 0,
+        actualCodec: 'N/A',
+        rawImpl: undefined,
+        rawPowerEff: undefined,
+        outAccel: 'Unknown',
+        outImpl: '',
+        outPowerEff: undefined,
+      });
+    }
     return {
       snapshot: {
         acceleration: 'Unknown',
@@ -238,6 +272,23 @@ export function extractStatsFromReport(
       ? (videoRtp.powerEfficientEncoder ?? videoRtp.powerEfficient)
       : (videoRtp.powerEfficientDecoder ?? videoRtp.powerEfficient);
   const acceleration = classifyHwAccel(implementation, powerEfficient);
+
+  if (role === 'viewer') {
+    logHwBadgeDebug({
+      videoReportsCount,
+      pickedId: videoRtp.id,
+      kind: videoRtp.kind,
+      mediaType: videoRtp.mediaType,
+      framesDecoded: videoRtp.framesDecoded ?? 0,
+      bytesReceived: videoRtp.bytesReceived ?? 0,
+      actualCodec,
+      rawImpl: videoRtp.decoderImplementation,
+      rawPowerEff: videoRtp.powerEfficientDecoder,
+      outAccel: acceleration,
+      outImpl: implementation,
+      outPowerEff: powerEfficient,
+    });
+  }
 
   const bytes = role === 'broadcaster' ? (videoRtp.bytesSent ?? 0) : (videoRtp.bytesReceived ?? 0);
   const timestamp = videoRtp.timestamp;

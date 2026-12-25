@@ -21,7 +21,7 @@ import {
   createMappedPortCandidateHelper,
   MAPPED_PORT_STORAGE_KEY,
 } from '../src/utils/mappedPortCandidate.ts';
-import { classifyHwAccel, extractStatsFromReport } from '../src/utils/stats.ts';
+import { classifyHwAccel, collectPeerStats, extractStatsFromReport } from '../src/utils/stats.ts';
 import {
   chunkEncodedFrame,
   isNewerFrame,
@@ -105,7 +105,7 @@ test('injectVideoBitrateSdp updates only m=video codec fmtp, inserts b=AS/b=TIAS
   assert.match(out, /a=fmtp:111 minptime=10;useinbandfec=1$/);
 });
 
-test('classifyHwAccel prioritizes powerEfficient=true and classifies ExternalDecoder correctly', () => {
+test('classifyHwAccel prioritizes powerEfficient=true and classifies ExternalDecoder correctly', async () => {
   assert.equal(classifyHwAccel('ExternalDecoder (D3D11VideoDecoder)', true), 'GPU');
   assert.equal(classifyHwAccel('ExternalDecoder (D3D11VideoDecoder)', false), 'GPU');
   assert.equal(classifyHwAccel('ExternalDecoder (ffmpeg)', false), 'CPU');
@@ -117,6 +117,70 @@ test('classifyHwAccel prioritizes powerEfficient=true and classifies ExternalDec
   assert.equal(classifyHwAccel('', false), 'CPU');
   assert.equal(classifyHwAccel('unknown', undefined), 'Unknown');
   assert.equal(classifyHwAccel('', undefined), 'Unknown');
+
+  const viewerMapReport = new Map<string, RTCStats>([
+    [
+      'codec-hevc',
+      { id: 'codec-hevc', type: 'codec', timestamp: 2000, mimeType: 'video/H265' } as RTCStats,
+    ],
+    [
+      'in-audio',
+      {
+        id: 'in-audio',
+        type: 'inbound-rtp',
+        timestamp: 2000,
+        kind: 'audio',
+        bytesReceived: 999_999,
+      } as RTCStats,
+    ],
+    [
+      'remote-in-video',
+      {
+        id: 'remote-in-video',
+        type: 'remote-inbound-rtp',
+        timestamp: 2000,
+        kind: 'video',
+        roundTripTime: 0.012,
+      } as RTCStats,
+    ],
+    [
+      'in-video-empty',
+      {
+        id: 'in-video-empty',
+        type: 'inbound-rtp',
+        timestamp: 2000,
+        kind: 'video',
+        framesDecoded: 0,
+        bytesReceived: 0,
+      } as RTCStats,
+    ],
+    [
+      'in-video-hevc',
+      {
+        id: 'in-video-hevc',
+        type: 'inbound-rtp',
+        timestamp: 2000,
+        kind: 'video',
+        codecId: 'codec-hevc',
+        framesDecoded: 120,
+        bytesReceived: 4_500_000,
+        framesPerSecond: 60,
+        frameWidth: 3840,
+        frameHeight: 2160,
+        decoderImplementation: 'ExternalDecoder (D3D11VideoDecoder)',
+        powerEfficientDecoder: true,
+      } as RTCStats,
+    ],
+  ]);
+  const fakeViewerPc = {
+    getStats: async () => viewerMapReport,
+  } as unknown as RTCPeerConnection;
+  const viewerResult = await collectPeerStats(fakeViewerPc, 'viewer');
+  assert.equal(viewerResult.snapshot.acceleration, 'GPU');
+  assert.equal(viewerResult.snapshot.implementation, 'ExternalDecoder (D3D11VideoDecoder)');
+  assert.equal(viewerResult.snapshot.powerEfficient, true);
+  assert.equal(viewerResult.snapshot.actualCodec, 'HEVC (H.265)');
+  assert.equal(viewerResult.snapshot.actualResolution, '3840x2160');
 
   const fakeReport = [
     {
