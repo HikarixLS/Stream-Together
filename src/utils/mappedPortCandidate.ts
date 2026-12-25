@@ -24,6 +24,7 @@ export function isMappedPortFixEnabled(): boolean {
 
 export interface MappedPortDebugState {
   enabled: boolean;
+  peerId: string;
   portMin: number;
   portMax: number;
   lastUfrag: string;
@@ -84,21 +85,28 @@ function rewriteSrflxLine(line: string, hostPort: number): {
 export function createMappedPortCandidateHelper(
   portMin: number = DEFAULT_PORT_MIN,
   portMax: number = DEFAULT_PORT_MAX,
+  peerId: string = 'peer',
 ): MappedPortCandidateHelper {
+  const tag = `[MappedPort][${peerId}]`;
   let lastUfrag = '';
   let boundHostPort: number | null = null;
-  let pendingSrflx: RTCIceCandidateInit[] = [];
+  // Track ufrag per media section so alternating mid=0/mid=1 ufrags never ping-pong reset
+  const ufragByMedia = new Map<string, string>();
+  const hostPortByMedia = new Map<string, number>();
+  const pendingSrflxByMedia = new Map<string, RTCIceCandidateInit[]>();
   const injectedKeys = new Set<string>();
 
   const reset = (reason = 'manual'): void => {
     const prevUfrag = lastUfrag || '—';
     const prevPort = boundHostPort ?? '—';
     boundHostPort = null;
-    pendingSrflx = [];
+    ufragByMedia.clear();
+    hostPortByMedia.clear();
+    pendingSrflxByMedia.clear();
     injectedKeys.clear();
     lastUfrag = '';
     console.log(
-      `${formatLogTime()} [MappedPort] reset (reason=${reason}, prevUfrag=${prevUfrag}, prevHostPort=${prevPort})`,
+      `${formatLogTime()} ${tag} reset (reason=${reason}, prevUfrag=${prevUfrag}, prevHostPort=${prevPort})`,
     );
   };
 
@@ -146,35 +154,59 @@ export function createMappedPortCandidateHelper(
     const raw = base.candidate ?? '';
     if (!raw) return [base];
 
+    const mediaKey = String(base.sdpMid ?? base.sdpMLineIndex ?? '0');
     const ufrag = candidate.usernameFragment ?? base.usernameFragment ?? extractUfragFromCandidate(raw);
-    if (ufrag && lastUfrag && ufrag !== lastUfrag) {
-      reset('ufrag-changed');
-    }
+
+    // Only reset this media section when its own ufrag changes (prevents mid=0/mid=1 ping-pong)
     if (ufrag) {
+      const prevMediaUfrag = ufragByMedia.get(mediaKey);
+      if (prevMediaUfrag && prevMediaUfrag !== ufrag) {
+        ufragByMedia.delete(mediaKey);
+        hostPortByMedia.delete(mediaKey);
+        pendingSrflxByMedia.delete(mediaKey);
+        for (const k of [...injectedKeys]) {
+          if (k.startsWith(`${prevMediaUfrag}|${mediaKey}|`)) {
+            injectedKeys.delete(k);
+          }
+        }
+        console.log(
+          `${formatLogTime()} ${tag} media reset (reason=ufrag-changed, mid=${mediaKey}, prevUfrag=${prevMediaUfrag}, nextUfrag=${ufrag})`,
+        );
+      }
+      ufragByMedia.set(mediaKey, ufrag);
       lastUfrag = ufrag;
     }
 
     const out: RTCIceCandidateInit[] = [base];
+    const effectivePort = hostPortByMedia.get(mediaKey) ?? boundHostPort;
 
     const hostMatch = HOST_UDP_RE.exec(raw);
     if (hostMatch) {
       const port = Number(hostMatch[2]);
-      if (Number.isFinite(port) && port >= portMin && port <= portMax) {
-        if (boundHostPort === null) {
-          boundHostPort = port;
-        }
-        // Flush any srflx candidates that arrived before the host candidate
-        if (pendingSrflx.length > 0 && boundHostPort !== null) {
-          const queued = pendingSrflx;
-          pendingSrflx = [];
-          for (const srflxBase of queued) {
-            const extra = tryBuildExtra(srflxBase, boundHostPort);
-            if (extra) {
-              console.log(
-                `${formatLogTime()} [MappedPort] P2P candidate injected (flush, ufrag=${extra.usernameFragment ?? (lastUfrag || '—')}, mid=${extra.sdpMid ?? extra.sdpMLineIndex ?? '—'}, hostPort=${boundHostPort}): ${extra.candidate?.split(' ').slice(4, 6).join(':')}`,
-              );
-              out.push(extra);
-            }
+      if (!Number.isFinite(port) || port < portMin || port > portMax) {
+        console.warn(`${formatLogTime()} ${tag} port out of range: ${port} (expected ${portMin}-${portMax})`);
+        return out;
+      }
+
+      if (!hostPortByMedia.has(mediaKey)) {
+        hostPortByMedia.set(mediaKey, port);
+      }
+      if (boundHostPort === null) {
+        boundHostPort = port;
+      }
+
+      // Flush any srflx candidates buffered for this media (or globally before any host port appeared)
+      const queued = pendingSrflxByMedia.get(mediaKey) ?? [];
+      if (queued.length > 0) {
+        pendingSrflxByMedia.delete(mediaKey);
+        const portToUse = hostPortByMedia.get(mediaKey) ?? port;
+        for (const srflxBase of queued) {
+          const extra = tryBuildExtra(srflxBase, portToUse);
+          if (extra) {
+            console.log(
+              `${formatLogTime()} ${tag} P2P candidate injected (flush, ufrag=${extra.usernameFragment ?? (ufrag || lastUfrag || '—')}, mid=${mediaKey}, hostPort=${portToUse}): ${extra.candidate?.split(' ').slice(4, 6).join(':')}`,
+            );
+            out.push(extra);
           }
         }
       }
@@ -182,14 +214,16 @@ export function createMappedPortCandidateHelper(
     }
 
     if (SRFLX_IPV4_RE.test(raw)) {
-      if (boundHostPort === null) {
-        pendingSrflx.push(base);
+      if (effectivePort === null) {
+        const list = pendingSrflxByMedia.get(mediaKey) ?? [];
+        list.push(base);
+        pendingSrflxByMedia.set(mediaKey, list);
         return out;
       }
-      const extra = tryBuildExtra(base, boundHostPort, ufrag);
+      const extra = tryBuildExtra(base, effectivePort, ufrag);
       if (extra) {
         console.log(
-          `${formatLogTime()} [MappedPort] P2P candidate injected (ufrag=${ufrag || lastUfrag || '—'}, mid=${extra.sdpMid ?? extra.sdpMLineIndex ?? '—'}, hostPort=${boundHostPort}): ${extra.candidate?.split(' ').slice(4, 6).join(':')}`,
+          `${formatLogTime()} ${tag} P2P candidate injected (ufrag=${ufrag || lastUfrag || '—'}, mid=${mediaKey}, hostPort=${effectivePort}): ${extra.candidate?.split(' ').slice(4, 6).join(':')}`,
         );
         out.push(extra);
       }
@@ -204,7 +238,6 @@ export function createMappedPortCandidateHelper(
     const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
     const lines = sdp.split(/\r?\n/);
 
-    // Partition into session header + m= blocks
     const sections: string[][] = [];
     let current: string[] = [];
     for (const line of lines) {
@@ -225,32 +258,16 @@ export function createMappedPortCandidateHelper(
       }
     }
 
-    // Detect ufrag change at session level before processing media blocks
-    const firstMediaUfrag =
-      sections
-        .slice(1)
-        .flat()
-        .find((l) => l.startsWith('a=ice-ufrag:'))
-        ?.slice('a=ice-ufrag:'.length)
-        .trim() ?? '';
-    const activeUfrag = firstMediaUfrag || sessionUfrag;
-    if (activeUfrag && lastUfrag && activeUfrag !== lastUfrag) {
-      reset('ufrag-changed');
-    }
-    if (activeUfrag) {
-      lastUfrag = activeUfrag;
-    }
-
     const outLines: string[] = [...sections[0]];
 
     for (let s = 1; s < sections.length; s++) {
       const block = sections[s];
       const mLineIndex = String(s - 1);
 
-      // Pass 1: gather mid, ufrag, host UDP port in range, and existing srflx ipv4:port pairs
+      // Pass 1: gather mid, media-local ufrag, host UDP port in range, and existing srflx ipv4:port pairs
       let mid = '';
       let mediaUfrag = sessionUfrag;
-      let sectionHostPort: number | null = boundHostPort;
+      let sectionHostPort: number | null = null;
       const existingSrflxEndpoints = new Set<string>();
 
       for (const line of block) {
@@ -267,7 +284,8 @@ export function createMappedPortCandidateHelper(
           const port = Number(hostMatch[2]);
           if (Number.isFinite(port) && port >= portMin && port <= portMax) {
             sectionHostPort = port;
-            if (boundHostPort === null) boundHostPort = port;
+          } else if (Number.isFinite(port)) {
+            console.warn(`${formatLogTime()} ${tag} port out of range: ${port} (expected ${portMin}-${portMax})`);
           }
           continue;
         }
@@ -278,6 +296,30 @@ export function createMappedPortCandidateHelper(
       }
 
       const mediaKey = mid || mLineIndex;
+      if (mediaUfrag) {
+        const prevMediaUfrag = ufragByMedia.get(mediaKey);
+        if (prevMediaUfrag && prevMediaUfrag !== mediaUfrag) {
+          hostPortByMedia.delete(mediaKey);
+          pendingSrflxByMedia.delete(mediaKey);
+          for (const k of [...injectedKeys]) {
+            if (k.startsWith(`${prevMediaUfrag}|${mediaKey}|`)) {
+              injectedKeys.delete(k);
+            }
+          }
+          console.log(
+            `${formatLogTime()} ${tag} media reset (reason=ufrag-changed, mid=${mediaKey}, prevUfrag=${prevMediaUfrag}, nextUfrag=${mediaUfrag})`,
+          );
+        }
+        ufragByMedia.set(mediaKey, mediaUfrag);
+        lastUfrag = mediaUfrag;
+      }
+
+      if (sectionHostPort !== null) {
+        hostPortByMedia.set(mediaKey, sectionHostPort);
+        if (boundHostPort === null) boundHostPort = sectionHostPort;
+      } else {
+        sectionHostPort = hostPortByMedia.get(mediaKey) ?? boundHostPort;
+      }
 
       // Pass 2: insert rewritten srflx candidate immediately below each matching IPv4 srflx line
       for (const line of block) {
@@ -295,7 +337,7 @@ export function createMappedPortCandidateHelper(
         injectedKeys.add(dedupeKey);
         existingSrflxEndpoints.add(targetEndpoint);
         console.log(
-          `${formatLogTime()} [MappedPort] SDP candidate injected (ufrag=${mediaUfrag || '—'}, mid=${mediaKey}, hostPort=${sectionHostPort}): ${targetEndpoint}`,
+          `${formatLogTime()} ${tag} SDP candidate injected (ufrag=${mediaUfrag || '—'}, mid=${mediaKey}, hostPort=${sectionHostPort}): ${targetEndpoint}`,
         );
         outLines.push(result.rewritten);
       }
@@ -304,15 +346,22 @@ export function createMappedPortCandidateHelper(
     return outLines.join(eol);
   };
 
-  const getDebugState = (): MappedPortDebugState => ({
-    enabled: isMappedPortFixEnabled(),
-    portMin,
-    portMax,
-    lastUfrag,
-    boundHostPort,
-    pendingCount: pendingSrflx.length,
-    injectedCount: injectedKeys.size,
-  });
+  const getDebugState = (): MappedPortDebugState => {
+    let pendingCount = 0;
+    for (const list of pendingSrflxByMedia.values()) {
+      pendingCount += list.length;
+    }
+    return {
+      enabled: isMappedPortFixEnabled(),
+      peerId,
+      portMin,
+      portMax,
+      lastUfrag,
+      boundHostPort,
+      pendingCount,
+      injectedCount: injectedKeys.size,
+    };
+  };
 
   return {
     processCandidate,

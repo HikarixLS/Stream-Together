@@ -3,6 +3,7 @@ import { ref } from 'vue';
 import { useRouter } from 'vue-router';
 import ThemeToggle from '../components/ThemeToggle.vue';
 import {
+  clearHostRoomFlag,
   extractRoomId,
   generateRoomId,
   setHostRoomFlag,
@@ -41,6 +42,7 @@ function handleJoinRoom(): void {
     uiError.value = 'Nhập mã phòng hợp lệ (4–20 ký tự) hoặc dán đường dẫn phòng.';
     return;
   }
+  clearHostRoomFlag(parsedId);
   void router.push(`/room/${parsedId}`);
 }
 </script>

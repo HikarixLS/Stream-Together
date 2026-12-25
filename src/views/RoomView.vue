@@ -453,6 +453,7 @@ watch(
         });
       return;
     }
+    showSettings.value = false;
     void streamStore.joinRoom(id);
   },
   { immediate: true },

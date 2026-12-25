@@ -499,3 +499,55 @@ test('createMappedPortCandidateHelper handles host/srflx order, dedupe, ufrag re
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
   }
 });
+
+test('multi-peer MappedPort isolates peerA/peerB, prevents mid=0/mid=1 ufrag ping-pong, and survives ice-restart', () => {
+  const prevStorage = globalThis.localStorage;
+  const store = new Map<string, string>([[MAPPED_PORT_STORAGE_KEY, '1']]);
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    },
+  });
+
+  const makeCand = (candidate: string, usernameFragment: string, sdpMid: string, mLine: number) =>
+    ({
+      candidate,
+      usernameFragment,
+      sdpMid,
+      sdpMLineIndex: mLine,
+      toJSON: () => ({ candidate, usernameFragment, sdpMid, sdpMLineIndex: mLine }),
+    }) as unknown as RTCIceCandidate;
+
+  try {
+    const peerA = createMappedPortCandidateHelper(50010, 50050, 'peerA');
+    const peerB = createMappedPortCandidateHelper(50010, 50050, 'peerB');
+
+    // peerA joins with ufrag=M4Ff, hostPort=50020
+    peerA.processCandidate(makeCand('candidate:1 1 udp 2122260223 a.local 50020 typ host generation 0 ufrag M4Ff', 'M4Ff', '0', 0));
+    const aOut = peerA.processCandidate(makeCand('candidate:2 1 udp 1686052607 115.73.28.104 1024 typ srflx raddr 0.0.0.0 rport 0 generation 0 ufrag M4Ff', 'M4Ff', '0', 0));
+    assert.equal(aOut.length, 2);
+    assert.match(aOut[1].candidate ?? '', / 115\.73\.28\.104 50020 typ srflx/);
+
+    // peerB joins with interleaved mid=0 (ufrag=4BXV) and mid=1 (ufrag=o5NZ)
+    peerB.processCandidate(makeCand('candidate:1 1 udp 2122260223 b.local 50021 typ host generation 0 ufrag 4BXV', '4BXV', '0', 0));
+    peerB.processCandidate(makeCand('candidate:1 1 udp 2122260223 b.local 50021 typ host generation 0 ufrag o5NZ', 'o5NZ', '1', 1));
+    const bOut = peerB.processCandidate(makeCand('candidate:2 1 udp 1686052607 115.73.28.104 1025 typ srflx raddr 0.0.0.0 rport 0 generation 0 ufrag 4BXV', '4BXV', '0', 0));
+    assert.equal(bOut.length, 2);
+    assert.match(bOut[1].candidate ?? '', / 115\.73\.28\.104 50021 typ srflx/);
+
+    // peerB ice-restart to ufrag=N6lp, hostPort=50022 does not touch peerA
+    peerB.reset('ice-restart');
+    peerB.processCandidate(makeCand('candidate:1 1 udp 2122260223 b.local 50022 typ host generation 0 ufrag N6lp', 'N6lp', '0', 0));
+    const bRestartOut = peerB.processCandidate(makeCand('candidate:2 1 udp 1686052607 115.73.28.104 1026 typ srflx raddr 0.0.0.0 rport 0 generation 0 ufrag N6lp', 'N6lp', '0', 0));
+    assert.equal(bRestartOut.length, 2);
+    assert.match(bRestartOut[1].candidate ?? '', / 115\.73\.28\.104 50022 typ srflx/);
+
+    assert.equal(peerA.getDebugState().boundHostPort, 50020);
+    assert.equal(peerA.getDebugState().lastUfrag, 'M4Ff');
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+  }
+});

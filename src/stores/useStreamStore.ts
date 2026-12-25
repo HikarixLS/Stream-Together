@@ -217,21 +217,87 @@ export function generateRoomId(): string {
   return randomId(6);
 }
 
+const LEGACY_ROLE_STORAGE_KEYS = [
+  'st-host-flag',
+  'st-role',
+  'st-is-host',
+  'st-host-id',
+  'st-client-id',
+  'isHost',
+  'isStreamer',
+  'role',
+];
+
 export function getHostRoomFlagKey(roomId: string): string {
   return `st-host-${roomId.trim().toLowerCase()}`;
 }
 
-export function setHostRoomFlag(roomId: string): void {
+export function getOrCreateClientId(): string {
+  const key = 'st-client-id';
   try {
-    sessionStorage.setItem(getHostRoomFlagKey(roomId), '1');
+    const existing = sessionStorage.getItem(key);
+    if (existing && /^[a-z0-9]{6,20}$/.test(existing)) {
+      return existing;
+    }
+    const created = randomId(10);
+    sessionStorage.setItem(key, created);
+    return created;
+  } catch {
+    return randomId(10);
+  }
+}
+
+export function setHostRoomFlag(roomId: string): void {
+  const cleanId = roomId.trim().toLowerCase();
+  if (!cleanId) return;
+  try {
+    const token = `${getOrCreateClientId()}:${cleanId}`;
+    sessionStorage.setItem(getHostRoomFlagKey(cleanId), token);
   } catch {
     // Ignore storage quota / privacy mode errors
   }
 }
 
-export function isHostRoomFlag(roomId: string): boolean {
+export function clearHostRoomFlag(roomId?: string): void {
   try {
-    return sessionStorage.getItem(getHostRoomFlagKey(roomId)) === '1';
+    if (roomId) {
+      sessionStorage.removeItem(getHostRoomFlagKey(roomId));
+    } else {
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const key = sessionStorage.key(i);
+        if (key && key.startsWith('st-host-')) {
+          sessionStorage.removeItem(key);
+        }
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+
+  // Clear any legacy shared role keys from localStorage while strictly preserving st_mapped_port_fix
+  try {
+    if (typeof localStorage !== 'undefined') {
+      for (const key of LEGACY_ROLE_STORAGE_KEYS) {
+        if (key !== 'st_mapped_port_fix') {
+          localStorage.removeItem(key);
+        }
+      }
+      if (roomId) {
+        localStorage.removeItem(getHostRoomFlagKey(roomId));
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export function isHostRoomFlag(roomId: string): boolean {
+  const cleanId = roomId.trim().toLowerCase();
+  if (!cleanId) return false;
+  try {
+    const raw = sessionStorage.getItem(getHostRoomFlagKey(cleanId));
+    if (!raw) return false;
+    return raw === '1' || raw.endsWith(`:${cleanId}`);
   } catch {
     return false;
   }
@@ -347,6 +413,7 @@ export const useStreamStore = defineStore('stream', () => {
   const isViewer = computed(() => role.value === 'viewer');
 
   const viewerPeers = new Map<string, RTCPeerConnection>();
+  const viewerMappedPortHelpers = new Map<string, MappedPortCandidateHelper>();
   const viewerAv1Senders = new Map<string, Av1Sender>();
   const viewerAv1Stats = new Map<string, Av1SenderStats>();
   const viewerPeerTurnCapped = new Map<string, boolean>();
@@ -485,9 +552,25 @@ export const useStreamStore = defineStore('stream', () => {
       }
 
       try {
+        const prevSent = prevStatsSample?.packetsSent;
+        const prevLost = prevStatsSample?.packetsLost;
         const result = await collectPeerStats(targetPc, statsRole, prevStatsSample);
         prevStatsSample = result.nextSample;
         latestRttMs = result.snapshot.rttMs;
+
+        const sentNow = result.snapshot.packetsSent;
+        const lostNow = result.snapshot.packetsLost;
+        let lossRateDelta = 0;
+        if (
+          typeof sentNow === 'number' &&
+          typeof prevSent === 'number' &&
+          typeof lostNow === 'number' &&
+          typeof prevLost === 'number' &&
+          sentNow > prevSent &&
+          lostNow >= prevLost
+        ) {
+          lossRateDelta = (lostNow - prevLost) / (sentNow - prevSent);
+        }
 
         // Preserve last valid HW/SW badge across static 1fps ticks; reset only on peer or resolved codec change
         if (
@@ -526,12 +609,14 @@ export const useStreamStore = defineStore('stream', () => {
         result.snapshot.isTurnBitrateCapped = isTurnRelay;
         result.snapshot.bitrateCapMbps = isTurnRelay ? TURN_MAX_BITRATE_MBPS : null;
 
-        // Adaptive Auto-Cap for P2P connections based on RTT spikes
-        if (role.value === 'broadcaster' && !isTurnRelay && latestRttMs !== null && latestRttMs > 0) {
-          if (hostBaselineRttMs === null || latestRttMs < hostBaselineRttMs) {
+        // Adaptive Auto-Cap for P2P connections based on packet loss delta (>0.5%) or RTT spikes
+        if (role.value === 'broadcaster' && !isTurnRelay && (latestRttMs !== null || lossRateDelta > 0)) {
+          if (latestRttMs !== null && latestRttMs > 0 && (hostBaselineRttMs === null || latestRttMs < hostBaselineRttMs)) {
             hostBaselineRttMs = latestRttMs;
           }
-          const congested = latestRttMs > hostBaselineRttMs + 15;
+          const rttSpike =
+            latestRttMs !== null && hostBaselineRttMs !== null && latestRttMs > hostBaselineRttMs + 15;
+          const congested = lossRateDelta > 0.005 || rttSpike;
           if (congested) {
             hostCongestedCycles++;
             hostCleanCycles = 0;
@@ -627,6 +712,7 @@ export const useStreamStore = defineStore('stream', () => {
     localCandidatesRef: ReturnType<typeof dbRef>,
     remoteCandidatesRef: ReturnType<typeof dbRef>,
     options?: {
+      peerId?: string;
       bufferLocalUntilFlush?: boolean;
       isStale?: () => boolean;
       mappedPortHelper?: MappedPortCandidateHelper;
@@ -645,7 +731,8 @@ export const useStreamStore = defineStore('stream', () => {
     let remoteReady = false;
     const isStale = options?.isStale ?? (() => false);
     const mappedPortHelper =
-      options?.mappedPortHelper ?? createMappedPortCandidateHelper(DEFAULT_PORT_MIN, DEFAULT_PORT_MAX);
+      options?.mappedPortHelper ??
+      createMappedPortCandidateHelper(DEFAULT_PORT_MIN, DEFAULT_PORT_MAX, options?.peerId ?? 'peer');
 
     const pushLocalCandidateJson = (json: string): void => {
       if (isPeerClosed(pc) || isStale()) return;
@@ -758,6 +845,7 @@ export const useStreamStore = defineStore('stream', () => {
     }
     viewerAv1Stats.delete(viewerId);
     viewerPeerTurnCapped.delete(viewerId);
+    viewerMappedPortHelpers.delete(viewerId);
     const pc = viewerPeers.get(viewerId);
     if (pc) {
       closePeer(pc);
@@ -782,6 +870,7 @@ export const useStreamStore = defineStore('stream', () => {
     viewerAv1Senders.clear();
     viewerAv1Stats.clear();
     viewerPeerTurnCapped.clear();
+    viewerMappedPortHelpers.clear();
 
     for (const pc of viewerPeers.values()) {
       closePeer(pc);
@@ -978,6 +1067,13 @@ export const useStreamStore = defineStore('stream', () => {
         Math.round(hostTargetBitrateBps / 1_000_000),
       );
 
+      const peerHelper = createMappedPortCandidateHelper(
+        DEFAULT_PORT_MIN,
+        DEFAULT_PORT_MAX,
+        viewerId,
+      );
+      viewerMappedPortHelpers.set(viewerId, peerHelper);
+
       // Buffer local ICE candidates until the initial offer is atomically saved to Firebase
       const {
         candidateSender,
@@ -990,7 +1086,7 @@ export const useStreamStore = defineStore('stream', () => {
         pc,
         child(viewerNodeRef, 'broadcasterCandidates'),
         child(viewerNodeRef, 'viewerCandidates'),
-        { bufferLocalUntilFlush: true, isStale },
+        { peerId: viewerId, bufferLocalUntilFlush: true, isStale, mappedPortHelper: peerHelper },
       );
 
       let unsubCandidates: Unsubscribe | null = null;
@@ -1543,10 +1639,8 @@ export const useStreamStore = defineStore('stream', () => {
       return;
     }
 
-    if (role.value === 'broadcaster' && roomId.value === cleanId) {
-      return;
-    }
-
+    // Always clear any stale host state/tokens when explicitly joining as viewer
+    clearHostRoomFlag(cleanId);
     await stopStream(false);
     role.value = 'viewer';
     status.value = 'connecting';
@@ -1776,7 +1870,7 @@ export const useStreamStore = defineStore('stream', () => {
         pc,
         child(myViewerRef, 'viewerCandidates'),
         child(myViewerRef, 'broadcasterCandidates'),
-        { isStale: () => viewerPc !== pc },
+        { peerId: viewerId, isStale: () => viewerPc !== pc },
       );
       viewerCandidateSender = candidateSender;
       viewerMappedPortHelper = mappedPortHelper;

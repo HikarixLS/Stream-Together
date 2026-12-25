@@ -25,6 +25,8 @@ export interface StreamStatsSnapshot {
   actualBitrateMbps: number;
   actualResolution: string;
   rttMs: number | null;
+  packetsSent?: number;
+  packetsLost?: number;
   networkRoute: NetworkRoute;
   icePath?: ActiveIcePath;
   isTurnBitrateCapped?: boolean;
@@ -37,6 +39,8 @@ export interface StreamStatsSnapshot {
 export interface StatsByteSample {
   bytes: number;
   timestamp: number;
+  packetsSent?: number;
+  packetsLost?: number;
 }
 
 interface ExtendedRtpStats extends RTCStats {
@@ -46,6 +50,8 @@ interface ExtendedRtpStats extends RTCStats {
   codecId?: string;
   bytesSent?: number;
   bytesReceived?: number;
+  packetsSent?: number;
+  packetsLost?: number;
   framesEncoded?: number;
   framesDecoded?: number;
   framesPerSecond?: number;
@@ -145,6 +151,7 @@ export function extractStatsFromReport(
   const targetType = role === 'broadcaster' ? 'outbound-rtp' : 'inbound-rtp';
   let videoRtp: ExtendedRtpStats | null = null;
   let remoteInboundRtt: number | null = null;
+  let remotePacketsLost: number | undefined;
   let pairRtt: number | null = null;
   let activePair: ExtendedCandidatePairStats | null = null;
   const codecById = new Map<string, ExtendedCodecStats>();
@@ -177,10 +184,14 @@ export function extractStatsFromReport(
       }
     } else if (
       stat.type === 'remote-inbound-rtp' &&
-      mediaKind === 'video' &&
-      typeof stat.roundTripTime === 'number'
+      mediaKind === 'video'
     ) {
-      remoteInboundRtt = Math.round(stat.roundTripTime * 1000);
+      if (typeof stat.roundTripTime === 'number') {
+        remoteInboundRtt = Math.round(stat.roundTripTime * 1000);
+      }
+      if (typeof stat.packetsLost === 'number') {
+        remotePacketsLost = stat.packetsLost;
+      }
     } else if (stat.type === 'candidate-pair') {
       const pair = raw as ExtendedCandidatePairStats;
       if (pair.state === 'succeeded') {
@@ -250,6 +261,13 @@ export function extractStatsFromReport(
   const width = videoRtp.frameWidth ?? 0;
   const height = videoRtp.frameHeight ?? 0;
 
+  const packetsSent = role === 'broadcaster' ? videoRtp.packetsSent : undefined;
+  const packetsLost = role === 'broadcaster' ? remotePacketsLost : videoRtp.packetsLost;
+
+  const nextSample: StatsByteSample = { bytes, timestamp };
+  if (packetsSent !== undefined) nextSample.packetsSent = packetsSent;
+  if (packetsLost !== undefined) nextSample.packetsLost = packetsLost;
+
   return {
     snapshot: {
       acceleration,
@@ -264,9 +282,11 @@ export function extractStatsFromReport(
       actualBitrateMbps,
       actualResolution: width > 0 && height > 0 ? `${width}x${height}` : '—',
       rttMs: pairRtt ?? remoteInboundRtt,
+      packetsSent,
+      packetsLost,
       networkRoute,
     },
-    nextSample: { bytes, timestamp },
+    nextSample,
   };
 }
 
