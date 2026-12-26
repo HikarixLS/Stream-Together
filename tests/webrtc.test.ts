@@ -21,6 +21,15 @@ import {
   createMappedPortCandidateHelper,
   MAPPED_PORT_STORAGE_KEY,
 } from '../src/utils/mappedPortCandidate.ts';
+import {
+  clearHostRoomFlag,
+  getHostRoomFlagKey,
+  getOrCreateClientId,
+  isHostRoomFlag,
+  LEGACY_ROLE_STORAGE_KEYS,
+  resolveRoomEntryRole,
+  setHostRoomFlag,
+} from '../src/utils/roomRole.ts';
 import { classifyHwAccel, collectPeerStats, extractStatsFromReport } from '../src/utils/stats.ts';
 import {
   chunkEncodedFrame,
@@ -28,6 +37,27 @@ import {
   MAX_PAYLOAD_BYTES,
   parsePacket,
 } from '../src/utils/webcodecs/protocol.ts';
+
+function createMemoryStorage(initial: Record<string, string> = {}) {
+  const data = new Map<string, string>(Object.entries(initial));
+  const storage = {
+    get length() {
+      return data.size;
+    },
+    key: (index: number) => [...data.keys()][index] ?? null,
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      data.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      data.delete(key);
+    },
+    clear: () => {
+      data.clear();
+    },
+  } as unknown as Storage;
+  return { storage, data };
+}
 
 test('sortCodecPreferences prioritizes h265 profile-id=1, other h265, h264 fallback, and keeps all codecs', () => {
   const caps = [
@@ -549,5 +579,310 @@ test('multi-peer MappedPort isolates peerA/peerB, prevents mid=0/mid=1 ufrag pin
     assert.equal(peerA.getDebugState().lastUfrag, 'M4Ff');
   } finally {
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+  }
+});
+
+test('MappedPort flushes pending srflx across bundled mids and respects BUNDLE group in SDP', () => {
+  const prevStorage = globalThis.localStorage;
+  const store = new Map<string, string>([[MAPPED_PORT_STORAGE_KEY, '1']]);
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    },
+  });
+
+  const makeCand = (candidate: string, usernameFragment: string, sdpMid: string, mLine: number) =>
+    ({
+      candidate,
+      usernameFragment,
+      sdpMid,
+      sdpMLineIndex: mLine,
+      toJSON: () => ({ candidate, usernameFragment, sdpMid, sdpMLineIndex: mLine }),
+    }) as unknown as RTCIceCandidate;
+
+  try {
+    // Candidate events can arrive before any SDP is parsed: mid=1 srflx waits for a host on mid=0.
+    const eventHelper = createMappedPortCandidateHelper(50010, 50050, 'event-peer');
+    const pendingOut = eventHelper.processCandidate(
+      makeCand(
+        'candidate:2 1 udp 1686052607 115.73.28.104 1024 typ srflx raddr 0.0.0.0 rport 0 generation 0 ufrag u1',
+        'u1',
+        '1',
+        1,
+      ),
+    );
+    assert.equal(pendingOut.length, 1);
+    assert.equal(eventHelper.getDebugState().pendingCount, 1);
+
+    const hostFlushOut = eventHelper.processCandidate(
+      makeCand(
+        'candidate:1 1 udp 2122260223 a.local 50025 typ host generation 0 ufrag u1',
+        'u1',
+        '0',
+        0,
+      ),
+    );
+    assert.equal(hostFlushOut.length, 2);
+    assert.equal(hostFlushOut[1].sdpMid, '1');
+    assert.match(hostFlushOut[1].candidate ?? '', / 115\.73\.28\.104 50025 typ srflx/);
+    assert.equal(eventHelper.getDebugState().pendingCount, 0);
+
+    // SDP order independence: BUNDLE group lets mid=0 borrow mid=1's host port even though mid=1 comes later.
+    const bundleSdp = [
+      'v=0',
+      'a=group:BUNDLE 0 1',
+      'm=video 9 UDP/TLS/RTP/SAVPF 96',
+      'a=mid:0',
+      'a=ice-ufrag:u1',
+      'a=candidate:2 1 udp 1686052607 115.73.28.104 1024 typ srflx raddr 0.0.0.0 rport 0 generation 0',
+      'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+      'a=mid:1',
+      'a=ice-ufrag:u1',
+      'a=candidate:1 1 udp 2122260223 a.local 50025 typ host generation 0',
+    ].join('\r\n');
+    const sdpHelper = createMappedPortCandidateHelper(50010, 50050, 'sdp-peer');
+    const bundleOut = sdpHelper.injectIntoSdp(bundleSdp);
+    assert.match(
+      bundleOut,
+      /a=candidate:29 1 udp 1686052863 115\.73\.28\.104 50025 typ srflx raddr 0\.0\.0\.0 rport 0 generation 0/,
+    );
+
+    // Without a=group:BUNDLE the two mids use separate transports and must never share a port.
+    const separateSdp = [
+      'v=0',
+      'm=video 9 UDP/TLS/RTP/SAVPF 96',
+      'a=mid:0',
+      'a=ice-ufrag:u1',
+      'a=candidate:1 1 udp 2122260223 a.local 50025 typ host generation 0',
+      'a=candidate:2 1 udp 1686052607 115.73.28.104 1024 typ srflx raddr 0.0.0.0 rport 0 generation 0',
+      'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+      'a=mid:1',
+      'a=ice-ufrag:u1',
+      'a=candidate:3 1 udp 1686052607 115.73.28.104 1030 typ srflx raddr 0.0.0.0 rport 0 generation 0',
+    ].join('\r\n');
+    const separateHelper = createMappedPortCandidateHelper(50010, 50050, 'sdp-peer');
+    const separateOut = separateHelper.injectIntoSdp(separateSdp);
+    assert.match(separateOut, /115\.73\.28\.104 50025 typ srflx/);
+    const mid1Section = separateOut.slice(separateOut.indexOf('a=mid:1'));
+    assert.doesNotMatch(mid1Section, /115\.73\.28\.104 50025/);
+    assert.match(mid1Section, /115\.73\.28\.104 1030 typ srflx/);
+
+    // While unbundled, a mid=1 srflx queues until its own host arrives; mid=0's port is not borrowed.
+    const unbundledCandHelper = createMappedPortCandidateHelper(50010, 50050, 'unbundled-peer');
+    unbundledCandHelper.injectIntoSdp(separateSdp);
+    const queuedMid1 = unbundledCandHelper.processCandidate(
+      makeCand(
+        'candidate:4 1 udp 1686052607 115.73.28.104 1040 typ srflx raddr 0.0.0.0 rport 0 generation 0 ufrag u1',
+        'u1',
+        '1',
+        1,
+      ),
+    );
+    assert.equal(queuedMid1.length, 1);
+    const ownHostMid1 = unbundledCandHelper.processCandidate(
+      makeCand(
+        'candidate:5 1 udp 2122260223 b.local 50030 typ host generation 0 ufrag u1',
+        'u1',
+        '1',
+        1,
+      ),
+    );
+    assert.equal(ownHostMid1.length, 2);
+    assert.match(ownHostMid1[1].candidate ?? '', / 115\.73\.28\.104 50030 typ srflx/);
+
+    // An out-of-range host on mid=1 never unlocks mid=1's pending srflx.
+    const badHostHelper = createMappedPortCandidateHelper(50010, 50050, 'bad-host-peer');
+    badHostHelper.injectIntoSdp(separateSdp);
+    badHostHelper.processCandidate(
+      makeCand(
+        'candidate:4 1 udp 1686052607 115.73.28.104 1041 typ srflx raddr 0.0.0.0 rport 0 generation 0 ufrag u1',
+        'u1',
+        '1',
+        1,
+      ),
+    );
+    const badHostOut = badHostHelper.processCandidate(
+      makeCand(
+        'candidate:5 1 udp 2122260223 b.local 60000 typ host generation 0 ufrag u1',
+        'u1',
+        '1',
+        1,
+      ),
+    );
+    assert.equal(badHostOut.length, 1);
+    assert.equal(badHostHelper.getDebugState().pendingCount, 1);
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+  }
+});
+
+test('offerer TURN fallback noteActivity restarts timeout while checking', async () => {
+  const listeners = new Set<() => void>();
+  const fakePc = {
+    iceConnectionState: 'checking' as RTCIceConnectionState,
+    signalingState: 'have-local-offer' as RTCSignalingState,
+    addEventListener: (_: string, fn: () => void) => listeners.add(fn),
+    removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+  } as unknown as RTCPeerConnection;
+
+  let triggered = 0;
+  const ctrl = createOffererTurnFallbackController(
+    fakePc,
+    () => {
+      triggered++;
+    },
+    80,
+  );
+
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(triggered, 0);
+  ctrl.noteActivity();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(triggered, 0);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(triggered, 1);
+  ctrl.dispose();
+});
+
+test('two tabs isolation: host token in tab 1 does not grant broadcaster role in tab 2', () => {
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSessionStorage = globalThis.sessionStorage;
+  const local = createMemoryStorage();
+  const tab1 = createMemoryStorage();
+  const tab2 = createMemoryStorage();
+  let activeSession = tab1.storage;
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: local.storage });
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    get: () => activeSession,
+  });
+
+  try {
+    // Tab 1 creates the room: token and per-tab clientId live in tab 1 sessionStorage.
+    setHostRoomFlag('room-two-tabs');
+    const tab1ClientId = tab1.storage.getItem('st-client-id');
+    assert.ok(tab1ClientId);
+    assert.equal(
+      tab1.storage.getItem(getHostRoomFlagKey('room-two-tabs')),
+      `${tab1ClientId}:room-two-tabs`,
+    );
+    assert.equal(resolveRoomEntryRole('room-two-tabs'), 'broadcaster');
+
+    // Tab 2 opens the room link with fresh sessionStorage and shared localStorage.
+    activeSession = tab2.storage;
+    assert.equal(tab2.storage.getItem(getHostRoomFlagKey('room-two-tabs')), null);
+    assert.equal(isHostRoomFlag('room-two-tabs'), false);
+    assert.equal(resolveRoomEntryRole('room-two-tabs'), 'viewer');
+    const tab2ClientId = getOrCreateClientId();
+    assert.notEqual(tab2ClientId, tab1ClientId);
+
+    // A legacy shared flag / bare "1" token in tab 2 is rejected as well.
+    tab2.storage.setItem(getHostRoomFlagKey('room-two-tabs'), '1');
+    assert.equal(isHostRoomFlag('room-two-tabs'), false);
+    assert.equal(resolveRoomEntryRole('room-two-tabs'), 'viewer');
+
+    // Tab 1 still owns its host role.
+    activeSession = tab1.storage;
+    assert.equal(isHostRoomFlag('room-two-tabs'), true);
+    assert.equal(resolveRoomEntryRole('room-two-tabs'), 'broadcaster');
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: prevLocalStorage,
+    });
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      value: prevSessionStorage,
+    });
+  }
+});
+
+test('F5 reload with valid host token keeps broadcaster role and never clears the token', () => {
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSessionStorage = globalThis.sessionStorage;
+  const local = createMemoryStorage({ [MAPPED_PORT_STORAGE_KEY]: '1' });
+  const session = createMemoryStorage();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: local.storage });
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: session.storage,
+  });
+
+  try {
+    setHostRoomFlag('room-f5');
+    const tokenBeforeReload = session.storage.getItem(getHostRoomFlagKey('room-f5'));
+    assert.ok(tokenBeforeReload);
+    assert.equal(resolveRoomEntryRole('room-f5'), 'broadcaster');
+
+    // Simulated F5: sessionStorage survives reload and the route entry check must resolve host.
+    assert.equal(isHostRoomFlag('room-f5'), true);
+    assert.equal(resolveRoomEntryRole('room-f5'), 'broadcaster');
+    assert.equal(session.storage.getItem(getHostRoomFlagKey('room-f5')), tokenBeforeReload);
+
+    // A different clientId in the same tab (token from another tab) is not accepted.
+    session.storage.setItem('st-client-id', 'otherclient');
+    assert.equal(isHostRoomFlag('room-f5'), false);
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: prevLocalStorage,
+    });
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      value: prevSessionStorage,
+    });
+  }
+});
+
+test('joinRoom storage cleanup clears legacy role keys but preserves st_mapped_port_fix', () => {
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSessionStorage = globalThis.sessionStorage;
+  const legacyInitial: Record<string, string> = {
+    [MAPPED_PORT_STORAGE_KEY]: '1',
+    'st-host-settings': '{"fps":60}',
+  };
+  for (const key of LEGACY_ROLE_STORAGE_KEYS) {
+    legacyInitial[key] = 'legacy';
+  }
+  const roomKey = getHostRoomFlagKey('room-join');
+  legacyInitial[roomKey] = 'legacy-client:room-join';
+
+  const local = createMemoryStorage(legacyInitial);
+  const session = createMemoryStorage({
+    'st-client-id': 'clientabc1',
+    [roomKey]: 'clientabc1:room-join',
+  });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: local.storage });
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: session.storage,
+  });
+
+  try {
+    assert.equal(isHostRoomFlag('room-join'), true);
+    // joinRoom() calls clearHostRoomFlag(cleanId) synchronously before awaiting anything.
+    clearHostRoomFlag('room-join');
+
+    for (const key of LEGACY_ROLE_STORAGE_KEYS) {
+      assert.equal(local.storage.getItem(key), null, `${key} should be removed from localStorage`);
+    }
+    assert.equal(local.storage.getItem(roomKey), null);
+    assert.equal(local.storage.getItem(MAPPED_PORT_STORAGE_KEY), '1');
+    assert.equal(local.storage.getItem('st-host-settings'), '{"fps":60}');
+    assert.equal(session.storage.getItem(roomKey), null);
+    assert.equal(isHostRoomFlag('room-join'), false);
+    assert.equal(resolveRoomEntryRole('room-join'), 'viewer');
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: prevLocalStorage,
+    });
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      value: prevSessionStorage,
+    });
   }
 });

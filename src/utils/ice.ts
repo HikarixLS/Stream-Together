@@ -160,6 +160,7 @@ export function createPrioritizedCandidateSender(
 
 export interface TurnFallbackController {
   hasTriggered: () => boolean;
+  noteActivity: () => void;
   reset: () => void;
   dispose: () => void;
 }
@@ -167,6 +168,8 @@ export interface TurnFallbackController {
 /**
  * Only the room creator (offerer) may instantiate this controller.
  * Timer starts strictly on `checking` (never on `new`) and fires at most once.
+ * Candidate activity while still checking (e.g. a MappedPort candidate just injected)
+ * restarts the countdown so a late-arriving P2P path gets a full timeout window.
  */
 export function createOffererTurnFallbackController(
   pc: RTCPeerConnection,
@@ -182,6 +185,21 @@ export function createOffererTurnFallbackController(
       clearTimeout(checkingTimer);
       checkingTimer = null;
     }
+  };
+
+  const armCheckingTimer = (): void => {
+    clearTimer();
+    checkingTimer = setTimeout(() => {
+      checkingTimer = null;
+      if (
+        !disposed &&
+        pc.signalingState !== 'closed' &&
+        pc.iceConnectionState !== 'connected' &&
+        pc.iceConnectionState !== 'completed'
+      ) {
+        triggerOnce();
+      }
+    }, timeoutMs);
   };
 
   const triggerOnce = (): void => {
@@ -209,20 +227,17 @@ export function createOffererTurnFallbackController(
       triggerOnce();
       return;
     }
-    // Start countdown strictly when entering `checking`; never reset if `checking` repeats
+    // Start countdown strictly when entering `checking`; never reset on plain state repeats
     if (state === 'checking' && checkingTimer === null) {
-      checkingTimer = setTimeout(() => {
-        checkingTimer = null;
-        if (
-          !disposed &&
-          pc.signalingState !== 'closed' &&
-          pc.iceConnectionState !== 'connected' &&
-          pc.iceConnectionState !== 'completed'
-        ) {
-          triggerOnce();
-        }
-      }, timeoutMs);
+      armCheckingTimer();
     }
+  };
+
+  const noteActivity = (): void => {
+    if (disposed || hasTurnFallbackStarted) return;
+    if (pc.signalingState === 'closed') return;
+    if (pc.iceConnectionState !== 'checking') return;
+    armCheckingTimer();
   };
 
   pc.addEventListener('iceconnectionstatechange', evaluate);
@@ -230,6 +245,7 @@ export function createOffererTurnFallbackController(
 
   return {
     hasTriggered: () => hasTurnFallbackStarted,
+    noteActivity,
     reset: () => {
       hasTurnFallbackStarted = false;
       clearTimer();

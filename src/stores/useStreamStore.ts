@@ -40,6 +40,7 @@ import {
   TURN_MAX_BITRATE_BPS,
   TURN_MAX_BITRATE_MBPS,
   type PrioritizedCandidateSender,
+  type TurnFallbackController,
 } from '../utils/ice';
 import {
   createMappedPortCandidateHelper,
@@ -47,6 +48,14 @@ import {
   DEFAULT_PORT_MIN,
   type MappedPortCandidateHelper,
 } from '../utils/mappedPortCandidate';
+import {
+  clearHostRoomFlag,
+  getHostRoomFlagKey,
+  getOrCreateClientId,
+  isHostRoomFlag,
+  resolveRoomEntryRole,
+  setHostRoomFlag,
+} from '../utils/roomRole';
 import {
   collectPeerStats,
   type StatsByteSample,
@@ -59,6 +68,15 @@ import {
   type Av1ReceiverStats,
 } from '../utils/webcodecs/av1Receiver';
 import type { CtrlMessage } from '../utils/webcodecs/protocol';
+
+export {
+  clearHostRoomFlag,
+  getHostRoomFlagKey,
+  getOrCreateClientId,
+  isHostRoomFlag,
+  resolveRoomEntryRole,
+  setHostRoomFlag,
+};
 
 export interface RoomMeta {
   roomId: string;
@@ -215,92 +233,6 @@ function randomId(length: number): string {
 
 export function generateRoomId(): string {
   return randomId(6);
-}
-
-const LEGACY_ROLE_STORAGE_KEYS = [
-  'st-host-flag',
-  'st-role',
-  'st-is-host',
-  'st-host-id',
-  'st-client-id',
-  'isHost',
-  'isStreamer',
-  'role',
-];
-
-export function getHostRoomFlagKey(roomId: string): string {
-  return `st-host-${roomId.trim().toLowerCase()}`;
-}
-
-export function getOrCreateClientId(): string {
-  const key = 'st-client-id';
-  try {
-    const existing = sessionStorage.getItem(key);
-    if (existing && /^[a-z0-9]{6,20}$/.test(existing)) {
-      return existing;
-    }
-    const created = randomId(10);
-    sessionStorage.setItem(key, created);
-    return created;
-  } catch {
-    return randomId(10);
-  }
-}
-
-export function setHostRoomFlag(roomId: string): void {
-  const cleanId = roomId.trim().toLowerCase();
-  if (!cleanId) return;
-  try {
-    const token = `${getOrCreateClientId()}:${cleanId}`;
-    sessionStorage.setItem(getHostRoomFlagKey(cleanId), token);
-  } catch {
-    // Ignore storage quota / privacy mode errors
-  }
-}
-
-export function clearHostRoomFlag(roomId?: string): void {
-  try {
-    if (roomId) {
-      sessionStorage.removeItem(getHostRoomFlagKey(roomId));
-    } else {
-      for (let i = sessionStorage.length - 1; i >= 0; i--) {
-        const key = sessionStorage.key(i);
-        if (key && key.startsWith('st-host-')) {
-          sessionStorage.removeItem(key);
-        }
-      }
-    }
-  } catch {
-    // Ignore storage access errors
-  }
-
-  // Clear any legacy shared role keys from localStorage while strictly preserving st_mapped_port_fix
-  try {
-    if (typeof localStorage !== 'undefined') {
-      for (const key of LEGACY_ROLE_STORAGE_KEYS) {
-        if (key !== 'st_mapped_port_fix') {
-          localStorage.removeItem(key);
-        }
-      }
-      if (roomId) {
-        localStorage.removeItem(getHostRoomFlagKey(roomId));
-      }
-    }
-  } catch {
-    // Ignore storage access errors
-  }
-}
-
-export function isHostRoomFlag(roomId: string): boolean {
-  const cleanId = roomId.trim().toLowerCase();
-  if (!cleanId) return false;
-  try {
-    const raw = sessionStorage.getItem(getHostRoomFlagKey(cleanId));
-    if (!raw) return false;
-    return raw === '1' || raw.endsWith(`:${cleanId}`);
-  } catch {
-    return false;
-  }
 }
 
 function getOrCreateViewerId(roomId: string): string {
@@ -716,6 +648,7 @@ export const useStreamStore = defineStore('stream', () => {
       bufferLocalUntilFlush?: boolean;
       isStale?: () => boolean;
       mappedPortHelper?: MappedPortCandidateHelper;
+      onMappedPortInjected?: () => void;
     },
   ): {
     candidateSender: PrioritizedCandidateSender;
@@ -746,6 +679,9 @@ export const useStreamStore = defineStore('stream', () => {
     pc.onicecandidate = (event) => {
       if (!event.candidate || isPeerClosed(pc) || isStale()) return;
       const rewrittenList = mappedPortHelper.processCandidate(event.candidate);
+      if (rewrittenList.length > 1) {
+        options?.onMappedPortInjected?.();
+      }
       for (const candInit of rewrittenList) {
         if (!localReady) {
           pendingLocalCandidates.push(candInit);
@@ -1073,6 +1009,7 @@ export const useStreamStore = defineStore('stream', () => {
         viewerId,
       );
       viewerMappedPortHelpers.set(viewerId, peerHelper);
+      let turnFallback: TurnFallbackController | null = null;
 
       // Buffer local ICE candidates until the initial offer is atomically saved to Firebase
       const {
@@ -1086,7 +1023,13 @@ export const useStreamStore = defineStore('stream', () => {
         pc,
         child(viewerNodeRef, 'broadcasterCandidates'),
         child(viewerNodeRef, 'viewerCandidates'),
-        { peerId: viewerId, bufferLocalUntilFlush: true, isStale, mappedPortHelper: peerHelper },
+        {
+          peerId: viewerId,
+          bufferLocalUntilFlush: true,
+          isStale,
+          mappedPortHelper: peerHelper,
+          onMappedPortInjected: () => turnFallback?.noteActivity(),
+        },
       );
 
       let unsubCandidates: Unsubscribe | null = null;
@@ -1136,7 +1079,7 @@ export const useStreamStore = defineStore('stream', () => {
       };
 
       // Stage 2: Only the room creator (offerer) starts the 5s checking timer & triggers TURN fallback
-      const turnFallback = createOffererTurnFallbackController(
+      turnFallback = createOffererTurnFallbackController(
         pc,
         () => {
           if (isStale() || viewerPeers.get(viewerId) !== pc || isPeerClosed(pc)) return;
@@ -1150,7 +1093,6 @@ export const useStreamStore = defineStore('stream', () => {
                 return;
               }
               applyTurnIceConfiguration(pc, turnServers);
-              mappedPortHelper.reset('ice-restart');
               candidateSender.setAllowRelay(true);
               pc.restartIce();
 
@@ -1158,6 +1100,10 @@ export const useStreamStore = defineStore('stream', () => {
               if (restartOffer.sdp) {
                 restartOffer.sdp = injectVideoBitrateSdp(restartOffer.sdp, sdpBitrateParams);
               }
+              // Reset old-generation MappedPort state right before applying the new localDescription
+              // so no new-generation pending srflx is lost and old pending candidates are discarded.
+              mappedPortHelper.reset('ice-restart');
+              candidateSender.clearQueue();
               await pc.setLocalDescription(restartOffer);
               if (isStale() || viewerPeers.get(viewerId) !== pc || isPeerClosed(pc)) return;
 
@@ -1236,7 +1182,8 @@ export const useStreamStore = defineStore('stream', () => {
 
       const cleanup = () => {
         stopDiagTimer();
-        turnFallback.dispose();
+        turnFallback?.dispose();
+        turnFallback = null;
         disposeIce();
         unsubCandidates?.();
         unsubAnswer?.();
@@ -1260,12 +1207,14 @@ export const useStreamStore = defineStore('stream', () => {
         return;
       }
 
-      const offerSdp = mappedPortHelper.injectIntoSdp(
-        injectVideoBitrateSdp(
-          pc.localDescription?.sdp ?? offer.sdp ?? '',
-          sdpBitrateParams,
-        ),
+      const offerSdpRaw = injectVideoBitrateSdp(
+        pc.localDescription?.sdp ?? offer.sdp ?? '',
+        sdpBitrateParams,
       );
+      const offerSdp = mappedPortHelper.injectIntoSdp(offerSdpRaw);
+      if (offerSdp !== offerSdpRaw) {
+        turnFallback.noteActivity();
+      }
       const offerJson = JSON.stringify({
         type: pc.localDescription?.type ?? offer.type,
         sdp: offerSdp,
@@ -1641,12 +1590,20 @@ export const useStreamStore = defineStore('stream', () => {
 
     // Always clear any stale host state/tokens when explicitly joining as viewer
     clearHostRoomFlag(cleanId);
-    await stopStream(false);
+    // Lock viewer role synchronously before any await so a stale broadcaster
+    // role from a previous room can never flash for even a single render tick.
     role.value = 'viewer';
     status.value = 'connecting';
     hostState.value = 'waiting';
+    lastHostHeartbeat.value = 0;
+    hasReceivedOffer.value = false;
+    hasBroadcastOnce.value = false;
     roomId.value = cleanId;
+    meta.value = null;
     errorMessage.value = null;
+    clearListenersAndPeers();
+    await cleanupFirebaseNode(false);
+    if (role.value !== 'viewer' || roomId.value !== cleanId) return;
 
     const roomRef = dbRef(db, `rooms/${cleanId}`);
     const viewersRef = child(roomRef, 'viewers');
