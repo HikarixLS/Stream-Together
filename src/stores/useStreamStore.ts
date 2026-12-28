@@ -36,6 +36,8 @@ import {
   createStunOnlyPeerConnection,
   detectActiveIcePath,
   fetchTurnIceServers,
+  isRelayIceCandidate,
+  probeHostPublicIpv4,
   TURN_FALLBACK_CHECKING_TIMEOUT_MS,
   TURN_MAX_BITRATE_BPS,
   TURN_MAX_BITRATE_MBPS,
@@ -46,6 +48,7 @@ import {
   createMappedPortCandidateHelper,
   DEFAULT_PORT_MAX,
   DEFAULT_PORT_MIN,
+  isMappedPortFixEnabled,
   type MappedPortCandidateHelper,
 } from '../utils/mappedPortCandidate';
 import {
@@ -122,6 +125,7 @@ const REJOIN_MIN_COOLDOWN_MS = 5000;
 const MAX_REJOIN_RETRIES = 4;
 const ICE_CHECKING_DIAG_MS = 8000;
 const ICE_DISCONNECTED_GRACE_MS = 5000;
+const RELAY_AUTO_RETRY_P2P_MS = 12000;
 
 function formatLogTime(): string {
   const d = new Date();
@@ -346,6 +350,9 @@ export const useStreamStore = defineStore('stream', () => {
 
   const viewerPeers = new Map<string, RTCPeerConnection>();
   const viewerMappedPortHelpers = new Map<string, MappedPortCandidateHelper>();
+  const viewerP2pRetryFns = new Map<string, () => Promise<void>>();
+  const viewerP2pRetried = new Set<string>();
+  const viewerRelayRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const viewerAv1Senders = new Map<string, Av1Sender>();
   const viewerAv1Stats = new Map<string, Av1SenderStats>();
   const viewerPeerTurnCapped = new Map<string, boolean>();
@@ -368,6 +375,7 @@ export const useStreamStore = defineStore('stream', () => {
   let activeHostRoomRef: ReturnType<typeof dbRef> | null = null;
   let activeHostRoomId = '';
   let activeBroadcastSessionId = '';
+  let cachedHostPublicIp: string | null = null;
   let hostCanWebCodecsAv1 = false;
   let hostFallbackCodec: VideoCodecChoice = 'auto';
   let hostTargetFps: StreamFps = 60;
@@ -458,6 +466,42 @@ export const useStreamStore = defineStore('stream', () => {
             const path = await detectActiveIcePath(pc);
             if (path.mode === 'turn-relay' || path.mode === 'ipv6-p2p' || path.mode === 'ipv4-p2p') {
               await syncPeerBitrateForIcePath(vId, pc, path.mode === 'turn-relay');
+            }
+            if (
+              path.mode === 'ipv4-p2p' ||
+              path.mode === 'ipv6-p2p'
+            ) {
+              const existingTimer = viewerRelayRetryTimers.get(vId);
+              if (existingTimer !== undefined) {
+                clearTimeout(existingTimer);
+                viewerRelayRetryTimers.delete(vId);
+                console.log(`${formatLogTime()} [MappedPort][${vId}] upgraded to ${path.mode}`);
+              }
+            } else if (
+              path.mode === 'turn-relay' &&
+              isMappedPortFixEnabled() &&
+              !viewerP2pRetried.has(vId) &&
+              !viewerRelayRetryTimers.has(vId)
+            ) {
+              const timer = setTimeout(() => {
+                viewerRelayRetryTimers.delete(vId);
+                void (async () => {
+                  const curPc = viewerPeers.get(vId);
+                  if (!curPc || isPeerClosed(curPc)) return;
+                  const curPath = await detectActiveIcePath(curPc);
+                  if (curPath.mode !== 'turn-relay') {
+                    console.log(
+                      `${formatLogTime()} [MappedPort][${vId}] skipped auto P2P retry (now ${curPath.mode})`,
+                    );
+                    return;
+                  }
+                  console.log(
+                    `${formatLogTime()} [MappedPort][${vId}] auto P2P retry after ${RELAY_AUTO_RETRY_P2P_MS}ms on relay`,
+                  );
+                  await retryPeerP2p(vId);
+                })();
+              }, RELAY_AUTO_RETRY_P2P_MS);
+              viewerRelayRetryTimers.set(vId, timer);
             }
           }
           if (pc.connectionState === 'connected') {
@@ -645,8 +689,10 @@ export const useStreamStore = defineStore('stream', () => {
     remoteCandidatesRef: ReturnType<typeof dbRef>,
     options?: {
       peerId?: string;
+      roleTag?: string;
       bufferLocalUntilFlush?: boolean;
       isStale?: () => boolean;
+      getAllowRelay?: () => boolean;
       mappedPortHelper?: MappedPortCandidateHelper;
       onMappedPortInjected?: () => void;
     },
@@ -663,9 +709,11 @@ export const useStreamStore = defineStore('stream', () => {
     let localReady = !options?.bufferLocalUntilFlush;
     let remoteReady = false;
     const isStale = options?.isStale ?? (() => false);
+    const getAllowRelay = options?.getAllowRelay ?? (() => true);
+    const logLabel = options?.roleTag ?? options?.peerId ?? 'peer';
     const mappedPortHelper =
       options?.mappedPortHelper ??
-      createMappedPortCandidateHelper(DEFAULT_PORT_MIN, DEFAULT_PORT_MAX, options?.peerId ?? 'peer');
+      createMappedPortCandidateHelper(DEFAULT_PORT_MIN, DEFAULT_PORT_MAX, logLabel);
 
     const pushLocalCandidateJson = (json: string): void => {
       if (isPeerClosed(pc) || isStale()) return;
@@ -702,10 +750,13 @@ export const useStreamStore = defineStore('stream', () => {
 
     const addCandidateSafe = async (candidateInit: RTCIceCandidateInit): Promise<void> => {
       if (isPeerClosed(pc) || isStale()) return;
+      if (!getAllowRelay() && candidateInit.candidate && isRelayIceCandidate(candidateInit.candidate)) {
+        return;
+      }
       try {
         await pc.addIceCandidate(new RTCIceCandidate(candidateInit));
-      } catch {
-        // Ignore stale or incompatible ICE candidates
+      } catch (err) {
+        console.warn(`[MappedPort][${logLabel}] rejected candidate`, err, candidateInit);
       }
     };
 
@@ -782,6 +833,13 @@ export const useStreamStore = defineStore('stream', () => {
     viewerAv1Stats.delete(viewerId);
     viewerPeerTurnCapped.delete(viewerId);
     viewerMappedPortHelpers.delete(viewerId);
+    viewerP2pRetryFns.delete(viewerId);
+    viewerP2pRetried.delete(viewerId);
+    const retryTimer = viewerRelayRetryTimers.get(viewerId);
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer);
+      viewerRelayRetryTimers.delete(viewerId);
+    }
     const pc = viewerPeers.get(viewerId);
     if (pc) {
       closePeer(pc);
@@ -803,6 +861,12 @@ export const useStreamStore = defineStore('stream', () => {
     for (const sender of viewerAv1Senders.values()) {
       sender.dispose();
     }
+    for (const timer of viewerRelayRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    viewerRelayRetryTimers.clear();
+    viewerP2pRetryFns.clear();
+    viewerP2pRetried.clear();
     viewerAv1Senders.clear();
     viewerAv1Stats.clear();
     viewerPeerTurnCapped.clear();
@@ -1007,9 +1071,20 @@ export const useStreamStore = defineStore('stream', () => {
         DEFAULT_PORT_MIN,
         DEFAULT_PORT_MAX,
         viewerId,
+        {
+          getCachedPublicIp: () => cachedHostPublicIp,
+          onPublicIpDiscovered: (ip) => {
+            if (!cachedHostPublicIp) {
+              cachedHostPublicIp = ip;
+              console.log(`${formatLogTime()} [MappedPort][Host] cached public IPv4: ${ip}`);
+            }
+          },
+          getLocalUfrag: () => extractIceUfragFromSdp(pc.localDescription?.sdp ?? ''),
+        },
       );
       viewerMappedPortHelpers.set(viewerId, peerHelper);
       let turnFallback: TurnFallbackController | null = null;
+      let allowRelay = false;
 
       // Buffer local ICE candidates until the initial offer is atomically saved to Firebase
       const {
@@ -1027,6 +1102,7 @@ export const useStreamStore = defineStore('stream', () => {
           peerId: viewerId,
           bufferLocalUntilFlush: true,
           isStale,
+          getAllowRelay: () => allowRelay,
           mappedPortHelper: peerHelper,
           onMappedPortInjected: () => turnFallback?.noteActivity(),
         },
@@ -1059,6 +1135,9 @@ export const useStreamStore = defineStore('stream', () => {
             const answerSdp = injectVideoBitrateSdp(rawAnswer, sdpBitrateParams);
             await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
             await flushRemoteCandidates();
+            await flushLocalCandidates();
+            // Arm TURN fallback timer ONLY after remote answer is applied and MappedPort candidates are flushed
+            turnFallback?.arm();
             const isCapped = viewerPeerTurnCapped.get(viewerId) === true;
             const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
             if (videoSender && !viewerAv1Senders.has(viewerId)) {
@@ -1078,7 +1157,52 @@ export const useStreamStore = defineStore('stream', () => {
         });
       };
 
-      // Stage 2: Only the room creator (offerer) starts the 5s checking timer & triggers TURN fallback
+      const sendIceRestartOffer = async (reason: 'turn-fallback' | 'p2p-retry'): Promise<void> => {
+        if (isStale() || viewerPeers.get(viewerId) !== pc || isPeerClosed(pc)) return;
+        const restartOffer = await pc.createOffer({ iceRestart: true });
+        if (restartOffer.sdp) {
+          restartOffer.sdp = injectVideoBitrateSdp(restartOffer.sdp, sdpBitrateParams);
+        }
+        mappedPortHelper.reset('ice-restart');
+        candidateSender.clearQueue();
+        await pc.setLocalDescription(restartOffer);
+        if (isStale() || viewerPeers.get(viewerId) !== pc || isPeerClosed(pc)) return;
+
+        const restartSdp = mappedPortHelper.injectIntoSdp(
+          injectVideoBitrateSdp(
+            pc.localDescription?.sdp ?? restartOffer.sdp ?? '',
+            sdpBitrateParams,
+          ),
+        );
+        const restartOfferJson = JSON.stringify({
+          type: pc.localDescription?.type ?? restartOffer.type,
+          sdp: restartSdp,
+        });
+
+        listenForAnswer();
+        await update(viewerNodeRef, {
+          offer: restartOfferJson,
+          broadcastSessionId: sessionId,
+          answer: null,
+        });
+        console.log(
+          `${formatLogTime()} [MappedPort][${viewerId}] sent ICE restart offer (reason=${reason}, policy=all)`,
+        );
+      };
+
+      viewerP2pRetryFns.set(viewerId, async () => {
+        try {
+          // Keep iceTransportPolicy='all' and re-inject MappedPort for the new ufrag
+          pc.restartIce();
+          await sendIceRestartOffer('p2p-retry');
+        } catch (err) {
+          if (!isStale()) {
+            console.error(`[MappedPort][${viewerId}] P2P retry failed:`, err);
+          }
+        }
+      });
+
+      // Stage 2: Only the room creator (offerer) starts the 9s checking timer after remote answer + MappedPort flush
       turnFallback = createOffererTurnFallbackController(
         pc,
         () => {
@@ -1093,38 +1217,10 @@ export const useStreamStore = defineStore('stream', () => {
                 return;
               }
               applyTurnIceConfiguration(pc, turnServers);
+              allowRelay = true;
               candidateSender.setAllowRelay(true);
               pc.restartIce();
-
-              const restartOffer = await pc.createOffer({ iceRestart: true });
-              if (restartOffer.sdp) {
-                restartOffer.sdp = injectVideoBitrateSdp(restartOffer.sdp, sdpBitrateParams);
-              }
-              // Reset old-generation MappedPort state right before applying the new localDescription
-              // so no new-generation pending srflx is lost and old pending candidates are discarded.
-              mappedPortHelper.reset('ice-restart');
-              candidateSender.clearQueue();
-              await pc.setLocalDescription(restartOffer);
-              if (isStale() || viewerPeers.get(viewerId) !== pc || isPeerClosed(pc)) return;
-
-              const restartSdp = mappedPortHelper.injectIntoSdp(
-                injectVideoBitrateSdp(
-                  pc.localDescription?.sdp ?? restartOffer.sdp ?? '',
-                  sdpBitrateParams,
-                ),
-              );
-              const restartOfferJson = JSON.stringify({
-                type: pc.localDescription?.type ?? restartOffer.type,
-                sdp: restartSdp,
-              });
-
-              listenForAnswer();
-              await update(viewerNodeRef, {
-                offer: restartOfferJson,
-                broadcastSessionId: sessionId,
-                answer: null,
-              });
-              console.log(`[Host] Sent ICE restart offer with TURN fallback for ${viewerId}`);
+              await sendIceRestartOffer('turn-fallback');
             } catch (err) {
               if (!isStale()) {
                 console.error(`[Host] TURN fallback ICE restart failed for ${viewerId}:`, err);
@@ -1133,6 +1229,7 @@ export const useStreamStore = defineStore('stream', () => {
           })();
         },
         TURN_FALLBACK_CHECKING_TIMEOUT_MS,
+        { requireArm: true },
       );
 
       let ctrlDc: RTCDataChannel | null = null;
@@ -1499,6 +1596,15 @@ export const useStreamStore = defineStore('stream', () => {
 
     // Tear down any previous peers before starting the new broadcast session
     disposeHostMediaAndPeers();
+    cachedHostPublicIp = null;
+    if (isMappedPortFixEnabled()) {
+      void probeHostPublicIpv4().then((ip) => {
+        if (ip && !cachedHostPublicIp && role.value === 'broadcaster') {
+          cachedHostPublicIp = ip;
+          console.log(`${formatLogTime()} [MappedPort][Host] STUN probe cached public IPv4: ${ip}`);
+        }
+      });
+    }
 
     const newSessionId = randomId(10);
     const roomMeta: RoomMeta = {
@@ -1643,6 +1749,7 @@ export const useStreamStore = defineStore('stream', () => {
     let viewerMappedPortHelper: MappedPortCandidateHelper | null = null;
     let viewerFlushRemoteCandidates: (() => Promise<void>) | null = null;
     let viewerTurnLoaded = false;
+    let viewerAllowRelay = false;
 
     const cleanupCurrentPeer = () => {
       if (iceDisconnectedTimer !== null) {
@@ -1659,6 +1766,7 @@ export const useStreamStore = defineStore('stream', () => {
       viewerMappedPortHelper = null;
       viewerFlushRemoteCandidates = null;
       viewerTurnLoaded = false;
+      viewerAllowRelay = false;
       lastOfferUfrag = '';
       lastOfferHandledAt = 0;
 
@@ -1747,6 +1855,7 @@ export const useStreamStore = defineStore('stream', () => {
             if (viewerPc !== pc || isPeerClosed(pc)) return;
             if (turnServers.length > 0) {
               applyTurnIceConfiguration(pc, turnServers);
+              viewerAllowRelay = true;
               viewerCandidateSender?.setAllowRelay(true);
               viewerTurnLoaded = true;
             }
@@ -1827,7 +1936,12 @@ export const useStreamStore = defineStore('stream', () => {
         pc,
         child(myViewerRef, 'viewerCandidates'),
         child(myViewerRef, 'broadcasterCandidates'),
-        { peerId: viewerId, isStale: () => viewerPc !== pc },
+        {
+          peerId: viewerId,
+          roleTag: 'Viewer',
+          getAllowRelay: () => viewerAllowRelay,
+          isStale: () => viewerPc !== pc,
+        },
       );
       viewerCandidateSender = candidateSender;
       viewerMappedPortHelper = mappedPortHelper;
@@ -2133,6 +2247,23 @@ export const useStreamStore = defineStore('stream', () => {
     startStatsPolling();
   }
 
+  async function retryPeerP2p(viewerId: string): Promise<void> {
+    const fn = viewerP2pRetryFns.get(viewerId);
+    if (!fn) return;
+    viewerP2pRetried.add(viewerId);
+    await fn();
+  }
+
+  async function retryActiveRelayPeer(): Promise<void> {
+    for (const [vId, pc] of viewerPeers.entries()) {
+      if (isPeerClosed(pc)) continue;
+      const path = await detectActiveIcePath(pc);
+      if (path.mode === 'turn-relay') {
+        await retryPeerP2p(vId);
+      }
+    }
+  }
+
   return {
     role,
     status,
@@ -2157,6 +2288,8 @@ export const useStreamStore = defineStore('stream', () => {
     updateHostMeta,
     startBroadcast,
     stopBroadcast,
+    retryPeerP2p,
+    retryActiveRelayPeer,
     joinRoom,
     stopStream,
   };

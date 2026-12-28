@@ -15,7 +15,7 @@ export const DEFAULT_MAX_BITRATE_KBPS = 100_000 as const;
 export const GLOBAL_MAX_BITRATE_MBPS = 200 as const;
 export const GLOBAL_MAX_BITRATE_BPS = 200_000_000 as const;
 export const GLOBAL_MAX_BITRATE_KBPS = 200_000 as const;
-export const ICE_CHECKING_TIMEOUT_MS = 5_000;
+export const ICE_CHECKING_TIMEOUT_MS = 9_000;
 
 export interface ResolutionBitrateProfile {
   defaultBps: number;
@@ -120,6 +120,7 @@ export function createPeerConnection(iceServers?: RTCIceServer[]): RTCPeerConnec
     iceCandidatePoolSize: 2,
     iceTransportPolicy: 'all',
     bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
   });
 }
 

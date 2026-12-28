@@ -1,3 +1,5 @@
+import { isPublicIpv4 } from './ice.ts';
+
 export const DEFAULT_PORT_MIN = 50010;
 export const DEFAULT_PORT_MAX = 50050;
 export const MAPPED_PORT_STORAGE_KEY = 'st_mapped_port_fix';
@@ -83,10 +85,17 @@ function rewriteSrflxLine(line: string, hostPort: number): {
   return { rewritten, ipv4, origPort };
 }
 
+export interface MappedPortOptions {
+  getCachedPublicIp?: () => string | null;
+  onPublicIpDiscovered?: (ipv4: string) => void;
+  getLocalUfrag?: () => string;
+}
+
 export function createMappedPortCandidateHelper(
   portMin: number = DEFAULT_PORT_MIN,
   portMax: number = DEFAULT_PORT_MAX,
   peerId: string = 'peer',
+  options: MappedPortOptions = {},
 ): MappedPortCandidateHelper {
   const tag = `[MappedPort][${peerId}]`;
   let lastUfrag = '';
@@ -247,6 +256,47 @@ export function createMappedPortCandidateHelper(
     return extras;
   };
 
+  const tryBuildFromCachedIp = (
+    hostBase: RTCIceCandidateInit,
+    hostRaw: string,
+    hostPort: number,
+    mediaKey: string,
+    ufrag: string,
+  ): RTCIceCandidateInit | null => {
+    const cachedIp = options.getCachedPublicIp?.();
+    if (!cachedIp || !isPublicIpv4(cachedIp)) return null;
+
+    const hostMatch = /^(?:a=)?candidate:(\S+)\s+1\s+udp\s+(\d+)\s+\S+\s+\d+\s+typ\s+host\b/i.exec(hostRaw);
+    if (!hostMatch) return null;
+
+    const localUfrag = options.getLocalUfrag?.() || ufrag || lastUfrag;
+    const mid = bundleMids === null || bundleMids.has('0') ? '0' : String(hostBase.sdpMid ?? mediaKey);
+    const sdpMLineIndex = mid === '0' ? 0 : (hostBase.sdpMLineIndex ?? 0);
+    const key = makeKey(localUfrag, mid, cachedIp, hostPort);
+    if (injectedKeys.has(key)) return null;
+
+    const foundation = `${hostMatch[1]}9`.slice(0, 32);
+    // Keep srflx-tier priority strictly preserving component byte 0xff
+    const basePrio = Math.min(1686052607, Number(hostMatch[2]) || 1686052607);
+    const prio = (basePrio & ~0xff) | 0xff;
+    const nextPriority = prio + 256 <= MAX_UINT32 ? prio + 256 : prio;
+    const tail = localUfrag
+      ? ` raddr 0.0.0.0 rport 0 generation 0 ufrag ${localUfrag}`
+      : ' raddr 0.0.0.0 rport 0 generation 0';
+    const candidate = `candidate:${foundation} 1 udp ${nextPriority} ${cachedIp} ${hostPort} typ srflx${tail}`;
+
+    injectedKeys.add(key);
+    const extra: RTCIceCandidateInit = {
+      candidate,
+      sdpMid: mid,
+      sdpMLineIndex,
+    };
+    if (localUfrag) {
+      extra.usernameFragment = localUfrag;
+    }
+    return extra;
+  };
+
   const processCandidate = (candidate: RTCIceCandidate): RTCIceCandidateInit[] => {
     const base = candidate.toJSON();
     if (!isMappedPortFixEnabled()) {
@@ -281,6 +331,14 @@ export function createMappedPortCandidateHelper(
         console.warn(`${formatLogTime()} ${tag} port out of range: ${port} (expected ${portMin}-${portMax})`);
       } else {
         bindHostPort(mediaKey, port);
+        // Fast path: if the host's public IPv4 is already cached, emit mapped candidate immediately
+        const cachedExtra = tryBuildFromCachedIp(base, raw, port, mediaKey, ufrag);
+        if (cachedExtra) {
+          console.log(
+            `${formatLogTime()} ${tag} P2P candidate injected (cached-ip, ufrag=${cachedExtra.usernameFragment ?? (ufrag || lastUfrag || '—')}, mid=${cachedExtra.sdpMid ?? mediaKey}, hostPort=${port}): ${cachedExtra.candidate?.split(' ').slice(4, 6).join(':')}`,
+          );
+          out.push(cachedExtra);
+        }
       }
 
       // Flush every pending media that can resolve a port now (bundled mids included),
@@ -289,9 +347,17 @@ export function createMappedPortCandidateHelper(
       return out;
     }
 
-    if (SRFLX_IPV4_RE.test(raw)) {
+    const srflxMatch = SRFLX_IPV4_RE.exec(raw);
+    if (srflxMatch) {
+      const discoveredIp = srflxMatch[6];
+      if (isPublicIpv4(discoveredIp)) {
+        options.onPublicIpDiscovered?.(discoveredIp);
+      }
       const effectivePort = resolveEffectivePort(mediaKey);
       if (effectivePort === null) {
+        console.log(
+          `${formatLogTime()} ${tag} queued srflx ${discoveredIp}:${srflxMatch[7]} (waiting for host UDP port in ${portMin}-${portMax})`,
+        );
         const list = pendingSrflxByMedia.get(mediaKey) ?? [];
         list.push(base);
         pendingSrflxByMedia.set(mediaKey, list);
@@ -397,6 +463,9 @@ export function createMappedPortCandidateHelper(
         const srflxMatch = SRFLX_IPV4_RE.exec(line);
         if (srflxMatch) {
           existingSrflxEndpoints.add(`${srflxMatch[6]}:${srflxMatch[7]}`);
+          if (isPublicIpv4(srflxMatch[6])) {
+            options.onPublicIpDiscovered?.(srflxMatch[6]);
+          }
         }
       }
 

@@ -10,6 +10,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: [];
+  retryP2p: [];
 }>();
 
 interface PanelRect {
@@ -314,9 +315,17 @@ onBeforeUnmount(() => {
         </span>
 
         <template v-if="props.stats.isTurnBitrateCapped">
-          <span class="col-span-2 rounded-md border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2 py-0.5 text-center text-[10px] font-semibold tabular-nums text-[var(--warn)]">
-            Cap {{ props.stats.bitrateCapMbps ?? 40 }} Mbps (TURN)
-          </span>
+          <div class="col-span-2 flex items-center justify-between gap-2 rounded-md border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2 py-0.5 text-[10px] font-semibold tabular-nums text-[var(--warn)]">
+            <span>Cap {{ props.stats.bitrateCapMbps ?? 40 }} Mbps (TURN)</span>
+            <button
+              v-if="props.isBroadcaster"
+              type="button"
+              class="cursor-pointer rounded border border-[var(--warn-border)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)]"
+              @click.stop="emit('retryP2p')"
+            >
+              Thử lại P2P
+            </button>
+          </div>
         </template>
         <template v-else-if="props.stats.autoCapMbps">
           <span class="col-span-2 rounded-md border border-[var(--info-border)] bg-[var(--info-bg)] px-2 py-0.5 text-center text-[10px] font-semibold tabular-nums text-[var(--info)]">

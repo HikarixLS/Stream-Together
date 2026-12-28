@@ -732,6 +732,7 @@ onBeforeUnmount(() => {
         :is-broadcaster="isHostSession"
         :error-message="streamStore.errorMessage"
         @close="showStats = false"
+        @retry-p2p="streamStore.retryActiveRelayPeer"
       />
 
       <button

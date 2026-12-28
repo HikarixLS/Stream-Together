@@ -5,7 +5,9 @@ export const STUN_ONLY_SERVERS: readonly RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
 ];
 
-export const TURN_FALLBACK_CHECKING_TIMEOUT_MS = 5_000;
+export const TURN_FALLBACK_CHECKING_TIMEOUT_MS = 9_000;
+export const TURN_FALLBACK_EXTEND_MS = 4_000;
+export const MAPPED_PORT_RECENT_WINDOW_MS = 4_000;
 export const IPV4_CANDIDATE_FLUSH_DELAY_MS = 80;
 export const TURN_MAX_BITRATE_MBPS = 40 as const;
 export const TURN_MAX_BITRATE_BPS = 40_000_000 as const;
@@ -20,13 +22,68 @@ export interface ActiveIcePath {
   rttMs: number | null;
 }
 
+export function isPublicIpv4(ip: string): boolean {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = nums;
+  if (a === 0 || a === 10 || a === 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a >= 224) return false;
+  return true;
+}
+
 export function createStunOnlyPeerConnection(): RTCPeerConnection {
   return new RTCPeerConnection({
     iceServers: STUN_ONLY_SERVERS.map((s) => ({ ...s })),
     iceTransportPolicy: 'all',
     iceCandidatePoolSize: 2,
     bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
   });
+}
+
+export async function probeHostPublicIpv4(timeoutMs = 2500): Promise<string | null> {
+  if (typeof RTCPeerConnection === 'undefined') return null;
+  let pc: RTCPeerConnection | null = null;
+  try {
+    pc = createStunOnlyPeerConnection();
+    const ip = await new Promise<string | null>((resolve) => {
+      let settled = false;
+      const done = (val: string | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => done(null), timeoutMs);
+      pc!.onicecandidate = (ev) => {
+        const cand = ev.candidate?.candidate ?? '';
+        if (!cand || !/\btyp\s+srflx\b/i.test(cand)) return;
+        const addr = cand.trim().split(/\s+/)[4] ?? '';
+        if (isPublicIpv4(addr)) {
+          done(addr);
+        }
+      };
+      pc!.createDataChannel('stun-probe');
+      void pc!
+        .createOffer()
+        .then((offer) => pc!.setLocalDescription(offer))
+        .catch(() => done(null));
+    });
+    return ip;
+  } catch {
+    return null;
+  } finally {
+    if (pc) {
+      pc.onicecandidate = null;
+      pc.close();
+    }
+  }
 }
 
 export function isRelayIceCandidate(candidateStr: string): boolean {
@@ -158,7 +215,15 @@ export function createPrioritizedCandidateSender(
   };
 }
 
+export interface TurnFallbackControllerOptions {
+  requireArm?: boolean;
+  extendMs?: number;
+  recentWindowMs?: number;
+}
+
 export interface TurnFallbackController {
+  arm: () => void;
+  isArmed: () => boolean;
   hasTriggered: () => boolean;
   noteActivity: () => void;
   reset: () => void;
@@ -168,16 +233,27 @@ export interface TurnFallbackController {
 /**
  * Only the room creator (offerer) may instantiate this controller.
  * Timer starts strictly on `checking` (never on `new`) and fires at most once.
- * Candidate activity while still checking (e.g. a MappedPort candidate just injected)
- * restarts the countdown so a late-arriving P2P path gets a full timeout window.
+ * When `requireArm` is true, countdown waits until `arm()` is called (after
+ * remote answer is applied and MappedPort candidates are flushed).
+ * If a MappedPort candidate was injected recently when timeout expires while
+ * still checking, the timer extends by one extra beat before falling back.
  */
 export function createOffererTurnFallbackController(
   pc: RTCPeerConnection,
   onTriggerFallback: () => void,
   timeoutMs: number = TURN_FALLBACK_CHECKING_TIMEOUT_MS,
+  options: TurnFallbackControllerOptions = {},
 ): TurnFallbackController {
+  const requireArm = Boolean(options.requireArm);
+  const extendMs = options.extendMs ?? Math.min(TURN_FALLBACK_EXTEND_MS, timeoutMs);
+  const recentWindowMs =
+    options.recentWindowMs ?? Math.min(MAPPED_PORT_RECENT_WINDOW_MS, Math.floor(timeoutMs * 0.5));
+
   let checkingTimer: ReturnType<typeof setTimeout> | null = null;
   let hasTurnFallbackStarted = false;
+  let armed = !requireArm;
+  let extendedOnce = false;
+  let lastActivityAt = 0;
   let disposed = false;
 
   const clearTimer = (): void => {
@@ -187,19 +263,31 @@ export function createOffererTurnFallbackController(
     }
   };
 
-  const armCheckingTimer = (): void => {
+  const armCheckingTimer = (delayMs: number = timeoutMs): void => {
     clearTimer();
     checkingTimer = setTimeout(() => {
       checkingTimer = null;
       if (
-        !disposed &&
-        pc.signalingState !== 'closed' &&
-        pc.iceConnectionState !== 'connected' &&
-        pc.iceConnectionState !== 'completed'
+        disposed ||
+        hasTurnFallbackStarted ||
+        pc.signalingState === 'closed' ||
+        pc.iceConnectionState === 'connected' ||
+        pc.iceConnectionState === 'completed'
       ) {
-        triggerOnce();
+        return;
       }
-    }, timeoutMs);
+      if (
+        pc.iceConnectionState === 'checking' &&
+        !extendedOnce &&
+        lastActivityAt > 0 &&
+        Date.now() - lastActivityAt <= recentWindowMs
+      ) {
+        extendedOnce = true;
+        armCheckingTimer(extendMs);
+        return;
+      }
+      triggerOnce();
+    }, delayMs);
   };
 
   const triggerOnce = (): void => {
@@ -219,7 +307,7 @@ export function createOffererTurnFallbackController(
       clearTimer();
       return;
     }
-    if (hasTurnFallbackStarted) {
+    if (hasTurnFallbackStarted || !armed) {
       clearTimer();
       return;
     }
@@ -229,25 +317,37 @@ export function createOffererTurnFallbackController(
     }
     // Start countdown strictly when entering `checking`; never reset on plain state repeats
     if (state === 'checking' && checkingTimer === null) {
-      armCheckingTimer();
+      armCheckingTimer(timeoutMs);
     }
   };
 
   const noteActivity = (): void => {
-    if (disposed || hasTurnFallbackStarted) return;
+    lastActivityAt = Date.now();
+    if (disposed || hasTurnFallbackStarted || !armed) return;
     if (pc.signalingState === 'closed') return;
     if (pc.iceConnectionState !== 'checking') return;
-    armCheckingTimer();
+    armCheckingTimer(timeoutMs);
+  };
+
+  const arm = (): void => {
+    if (disposed || armed) return;
+    armed = true;
+    evaluate();
   };
 
   pc.addEventListener('iceconnectionstatechange', evaluate);
   evaluate();
 
   return {
+    arm,
+    isArmed: () => armed,
     hasTriggered: () => hasTurnFallbackStarted,
     noteActivity,
     reset: () => {
       hasTurnFallbackStarted = false;
+      extendedOnce = false;
+      lastActivityAt = 0;
+      armed = !requireArm;
       clearTimer();
       evaluate();
     },

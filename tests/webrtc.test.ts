@@ -11,10 +11,13 @@ import {
   sortCodecPreferences,
 } from '../src/utils/webrtc.ts';
 import {
+  applyTurnIceConfiguration,
   createOffererTurnFallbackController,
   createPrioritizedCandidateSender,
+  createStunOnlyPeerConnection,
   detectActiveIcePathFromReport,
   isIpv6IceCandidate,
+  isPublicIpv4,
   isRelayIceCandidate,
 } from '../src/utils/ice.ts';
 import {
@@ -885,4 +888,134 @@ test('joinRoom storage cleanup clears legacy role keys but preserves st_mapped_p
       value: prevSessionStorage,
     });
   }
+});
+
+test('max-bundle + rtcpMuxPolicy require, applyTurnIceConfiguration preserves policy=all', () => {
+  const prevRtc = globalThis.RTCPeerConnection;
+  let capturedInit: RTCConfiguration | null = null;
+  let appliedConfig: RTCConfiguration | null = null;
+
+  class FakePC {
+    config: RTCConfiguration;
+    constructor(cfg: RTCConfiguration) {
+      this.config = cfg;
+      capturedInit = cfg;
+    }
+    getConfiguration(): RTCConfiguration {
+      return this.config;
+    }
+    setConfiguration(cfg: RTCConfiguration): void {
+      this.config = cfg;
+      appliedConfig = cfg;
+    }
+  }
+
+  Object.defineProperty(globalThis, 'RTCPeerConnection', { configurable: true, value: FakePC });
+  try {
+    const pc = createStunOnlyPeerConnection();
+    assert.equal(capturedInit!.bundlePolicy, 'max-bundle');
+    assert.equal(capturedInit!.rtcpMuxPolicy, 'require');
+    assert.equal(capturedInit!.iceTransportPolicy, 'all');
+    assert.equal(capturedInit!.iceCandidatePoolSize, 2);
+
+    applyTurnIceConfiguration(pc, [{ urls: 'turn:turn.cloudflare.com:3478', username: 'u', credential: 'p' }]);
+    assert.equal(appliedConfig!.iceTransportPolicy, 'all');
+    assert.equal(appliedConfig!.bundlePolicy, 'max-bundle');
+    assert.equal(appliedConfig!.rtcpMuxPolicy, 'require');
+    assert.equal(appliedConfig!.iceCandidatePoolSize, 2);
+    assert.equal(appliedConfig!.iceServers!.length, 3);
+  } finally {
+    Object.defineProperty(globalThis, 'RTCPeerConnection', { configurable: true, value: prevRtc });
+  }
+});
+
+test('cachedHostPublicIp filters private IPs and injects immediately for peer 2 without a second srflx', () => {
+  assert.equal(isPublicIpv4('115.73.28.104'), true);
+  assert.equal(isPublicIpv4('192.168.1.10'), false);
+  assert.equal(isPublicIpv4('10.0.0.5'), false);
+  assert.equal(isPublicIpv4('100.64.0.1'), false);
+  assert.equal(isPublicIpv4('172.16.0.1'), false);
+  assert.equal(isPublicIpv4('2001:db8::1'), false);
+
+  const prevStorage = globalThis.localStorage;
+  const local = createMemoryStorage({ [MAPPED_PORT_STORAGE_KEY]: '1' });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: local.storage });
+
+  const makeCand = (candidate: string, usernameFragment: string, sdpMid = '0', mLine = 0) =>
+    ({
+      candidate,
+      usernameFragment,
+      sdpMid,
+      sdpMLineIndex: mLine,
+      toJSON: () => ({ candidate, usernameFragment, sdpMid, sdpMLineIndex: mLine }),
+    }) as unknown as RTCIceCandidate;
+
+  try {
+    let cachedIp: string | null = null;
+    const peer1 = createMappedPortCandidateHelper(50010, 50050, 'peer1', {
+      getCachedPublicIp: () => cachedIp,
+      onPublicIpDiscovered: (ip) => {
+        if (!cachedIp) cachedIp = ip;
+      },
+      getLocalUfrag: () => 'uPeer1',
+    });
+
+    peer1.processCandidate(
+      makeCand('candidate:1 1 udp 1686052607 192.168.1.5 1024 typ srflx raddr 0.0.0.0 rport 0 generation 0 ufrag uPeer1', 'uPeer1'),
+    );
+    assert.equal(cachedIp, null);
+
+    peer1.processCandidate(
+      makeCand('candidate:2 1 udp 1686052607 115.73.28.104 1024 typ srflx raddr 0.0.0.0 rport 0 generation 0 ufrag uPeer1', 'uPeer1'),
+    );
+    assert.equal(cachedIp, '115.73.28.104');
+
+    const peer2 = createMappedPortCandidateHelper(50010, 50050, 'peer2', {
+      getCachedPublicIp: () => cachedIp,
+      getLocalUfrag: () => 'uPeer2',
+    });
+    const out = peer2.processCandidate(
+      makeCand('candidate:3 1 udp 2122260223 p2.local 50028 typ host generation 0 ufrag uPeer2', 'uPeer2', '0', 0),
+    );
+    assert.equal(out.length, 2);
+    assert.equal(out[1].sdpMid, '0');
+    assert.equal(out[1].sdpMLineIndex, 0);
+    assert.equal(out[1].usernameFragment, 'uPeer2');
+    assert.match(out[1].candidate ?? '', / 115\.73\.28\.104 50028 typ srflx/);
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+  }
+});
+
+test('offerer TURN fallback with requireArm waits for arm() and extends once after recent activity', async () => {
+  const listeners = new Set<() => void>();
+  const fakePc = {
+    iceConnectionState: 'checking' as RTCIceConnectionState,
+    signalingState: 'have-local-offer' as RTCSignalingState,
+    addEventListener: (_: string, fn: () => void) => listeners.add(fn),
+    removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+  } as unknown as RTCPeerConnection;
+
+  let triggered = 0;
+  const ctrl = createOffererTurnFallbackController(
+    fakePc,
+    () => {
+      triggered++;
+    },
+    50,
+    { requireArm: true, extendMs: 50, recentWindowMs: 200 },
+  );
+
+  // Even while checking, timer must NOT fire until armed (after remote answer + MappedPort flush)
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(triggered, 0);
+
+  ctrl.noteActivity();
+  ctrl.arm();
+  await new Promise((r) => setTimeout(r, 70));
+  // Extended once because activity was within recentWindowMs
+  assert.equal(triggered, 0);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(triggered, 1);
+  ctrl.dispose();
 });
