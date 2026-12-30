@@ -34,6 +34,7 @@ import {
   resolveRoomEntryRole,
   setHostRoomFlag,
 } from '../src/utils/roomRole.ts';
+import { attachLocalPreviewVideo } from '../src/utils/localPreview.ts';
 import { classifyHwAccel, collectPeerStats, extractStatsFromReport } from '../src/utils/stats.ts';
 import {
   chunkEncodedFrame,
@@ -1139,4 +1140,107 @@ test('syncPrewarmedTracks swaps video/audio tracks in place without closing PC o
   assert.deepEqual(videoCalls, [v1, v2, null]);
   assert.deepEqual(audioCalls, [a1, a1, null]);
   assert.equal(setParamsCalls, 2);
+});
+
+test('attachLocalPreviewVideo keeps video muted, attaches only live video track, swaps sources, and clears only on stop', async () => {
+  const prevMediaStream = globalThis.MediaStream;
+  class FakeMediaStream {
+    tracks: MediaStreamTrack[];
+    constructor(tracks: MediaStreamTrack[] = []) {
+      this.tracks = [...tracks];
+    }
+    getVideoTracks() {
+      return this.tracks.filter((t) => t.kind === 'video');
+    }
+    getAudioTracks() {
+      return this.tracks.filter((t) => t.kind === 'audio');
+    }
+  }
+  Object.defineProperty(globalThis, 'MediaStream', { configurable: true, value: FakeMediaStream });
+
+  try {
+    let playCalls = 0;
+    const videoEl = {
+      srcObject: null as MediaStream | null,
+      muted: false,
+      volume: 1,
+      autoplay: false,
+      playsInline: false,
+      readyState: 2,
+      paused: false,
+      videoWidth: 1920,
+      videoHeight: 1080,
+      error: null,
+      play: async () => {
+        playCalls++;
+      },
+    } as unknown as HTMLVideoElement;
+
+    const v1 = { id: 'v1', kind: 'video', readyState: 'live' } as MediaStreamTrack;
+    const a1 = { id: 'a1', kind: 'audio', readyState: 'live' } as MediaStreamTrack;
+    const v2 = { id: 'v2', kind: 'video', readyState: 'live' } as MediaStreamTrack;
+
+    // Start: video-only stream attached, muted=true
+    const ok1 = await attachLocalPreviewVideo(
+      videoEl,
+      new FakeMediaStream([v1, a1]) as unknown as MediaStream,
+      { retryDelayMs: 0 },
+    );
+    assert.equal(ok1, true);
+    assert.equal(videoEl.muted, true);
+    assert.equal(videoEl.volume, 0);
+    assert.equal(videoEl.autoplay, true);
+    assert.equal(videoEl.playsInline, true);
+    assert.deepEqual((videoEl.srcObject as MediaStream).getVideoTracks(), [v1]);
+    assert.deepEqual((videoEl.srcObject as MediaStream).getAudioTracks(), []);
+
+    // Switch source: swaps to v2 without nulling while live
+    const ok2 = await attachLocalPreviewVideo(
+      videoEl,
+      new FakeMediaStream([v2, a1]) as unknown as MediaStream,
+      { retryDelayMs: 0 },
+    );
+    assert.equal(ok2, true);
+    assert.deepEqual((videoEl.srcObject as MediaStream).getVideoTracks(), [v2]);
+    assert.equal(videoEl.muted, true);
+
+    // Stop: clears srcObject to null
+    const okStop = await attachLocalPreviewVideo(videoEl, null, { retryDelayMs: 0 });
+    assert.equal(okStop, false);
+    assert.equal(videoEl.srcObject, null);
+    assert.equal(playCalls, 2);
+
+    // Self-recovery retry when track is live but videoWidth === 0
+    let retryPlays = 0;
+    const stuckEl = {
+      srcObject: null as MediaStream | null,
+      muted: false,
+      volume: 1,
+      autoplay: false,
+      playsInline: false,
+      readyState: 1,
+      paused: true,
+      videoWidth: 0,
+      videoHeight: 0,
+      error: null,
+      play: async () => {
+        retryPlays++;
+        if (retryPlays === 2) {
+          (stuckEl as { paused: boolean; videoWidth: number; videoHeight: number }).paused = false;
+          (stuckEl as { videoWidth: number }).videoWidth = 1920;
+          (stuckEl as { videoHeight: number }).videoHeight = 1080;
+        }
+      },
+    } as unknown as HTMLVideoElement;
+    await attachLocalPreviewVideo(
+      stuckEl,
+      new FakeMediaStream([v2]) as unknown as MediaStream,
+      { retryDelayMs: 0 },
+    );
+    assert.equal(retryPlays, 2);
+    assert.equal(stuckEl.muted, true);
+    assert.equal(stuckEl.videoWidth, 1920);
+  } finally {
+    Object.defineProperty(globalThis, 'MediaStream', { configurable: true, value: prevMediaStream });
+  }
 });

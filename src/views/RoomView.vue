@@ -5,6 +5,7 @@ import StatsPanel from '../components/StatsPanel.vue';
 import ThemeToggle from '../components/ThemeToggle.vue';
 import { isHostRoomFlag, useStreamStore } from '../stores/useStreamStore';
 import { createAudioBooster } from '../utils/audioBoost';
+import { attachLocalPreviewVideo } from '../utils/localPreview';
 import {
   getAvailableVideoCodecs,
   normalizeStreamFps,
@@ -224,9 +225,18 @@ async function attachMediaElement(
 ): Promise<void> {
   if (!el) return;
 
-  if (!stream || streamStore.isBroadcaster) {
+  if (streamStore.isBroadcaster) {
+    if (el === videoRef.value) {
+      await attachLocalPreviewVideo(el as HTMLVideoElement, stream);
+    } else {
+      el.srcObject = null;
+    }
+    return;
+  }
+
+  if (!stream) {
     el.srcObject = null;
-    if (el === videoRef.value && !streamStore.isBroadcaster) {
+    if (el === videoRef.value) {
       audioBooster.attachStream(null);
       needsAudioUnlock.value = false;
     }
@@ -245,16 +255,14 @@ async function attachMediaElement(
     // Video play fallback; handled on next user gesture
   }
 
-  if (!streamStore.isBroadcaster) {
-    audioBooster.attachStream(stream);
-    audioBooster.setVolume(volumePercent.value);
-    const hasAudio = stream.getAudioTracks().length > 0;
-    if (hasAudio && volumePercent.value > 0) {
-      const running = await audioBooster.resume();
-      needsAudioUnlock.value = !running;
-    } else {
-      needsAudioUnlock.value = false;
-    }
+  audioBooster.attachStream(stream);
+  audioBooster.setVolume(volumePercent.value);
+  const hasAudio = stream.getAudioTracks().length > 0;
+  if (hasAudio && volumePercent.value > 0) {
+    const running = await audioBooster.resume();
+    needsAudioUnlock.value = !running;
+  } else {
+    needsAudioUnlock.value = false;
   }
 }
 
