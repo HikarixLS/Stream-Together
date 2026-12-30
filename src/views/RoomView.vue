@@ -184,6 +184,12 @@ const waitingMessage = computed(() => {
   }
   if (streamStore.errorMessage) return streamStore.errorMessage;
   if (streamStore.hostState === 'waiting') {
+    if (
+      streamStore.isViewer &&
+      (streamStore.iceState === 'connected' || streamStore.iceState === 'completed')
+    ) {
+      return 'Đã kết nối — đang chờ chủ phòng chia sẻ màn hình';
+    }
     return 'Đang chờ chủ phòng bắt đầu phát...';
   }
   if (streamStore.hostState === 'live' && !hasMediaSignal.value) {

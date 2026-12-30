@@ -387,6 +387,47 @@ export async function applyVideoSenderTuning(
   }
 }
 
+export interface PrewarmedTransceivers {
+  video?: RTCRtpTransceiver | null;
+  audio?: RTCRtpTransceiver | null;
+}
+
+/**
+ * Swap media tracks in place on pre-warmed sendonly transceivers without
+ * closing the RTCPeerConnection or triggering an ICE restart.
+ */
+export async function syncPrewarmedTracks(
+  transceivers: PrewarmedTransceivers,
+  stream: MediaStream | null,
+  tuning?: VideoSenderTuningOptions,
+): Promise<{ videoOk: boolean; audioOk: boolean }> {
+  const videoTrack = stream?.getVideoTracks()[0] ?? null;
+  const audioTrack = stream?.getAudioTracks()[0] ?? null;
+  let videoOk = true;
+  let audioOk = true;
+
+  if (transceivers.video?.sender) {
+    try {
+      await transceivers.video.sender.replaceTrack(videoTrack);
+      if (videoTrack && tuning) {
+        await applyVideoSenderTuning(transceivers.video.sender, tuning);
+      }
+    } catch {
+      videoOk = false;
+    }
+  }
+
+  if (transceivers.audio?.sender) {
+    try {
+      await transceivers.audio.sender.replaceTrack(audioTrack);
+    } catch {
+      audioOk = false;
+    }
+  }
+
+  return { videoOk, audioOk };
+}
+
 export function calculateBalancedBitrateMbps(baseMbps: number, peerCount: number): number {
   if (peerCount <= 1) return baseMbps;
   return Math.max(6, Math.min(baseMbps, Math.floor(100 / peerCount)));

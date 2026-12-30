@@ -9,6 +9,7 @@ import {
   resolveResolutionBitrateProfile,
   sanitizeCustomRoomId,
   sortCodecPreferences,
+  syncPrewarmedTracks,
 } from '../src/utils/webrtc.ts';
 import {
   applyTurnIceConfiguration,
@@ -1018,4 +1019,124 @@ test('offerer TURN fallback with requireArm waits for arm() and extends once aft
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(triggered, 1);
   ctrl.dispose();
+});
+
+test('pre-warm 4 peers concurrently with shared cachedHostPublicIp: only peerC falls back to TURN (all)', async () => {
+  const prevStorage = globalThis.localStorage;
+  const local = createMemoryStorage({ [MAPPED_PORT_STORAGE_KEY]: '1' });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: local.storage });
+
+  const makeCand = (candidate: string, usernameFragment: string, sdpMid = '0', mLine = 0) =>
+    ({
+      candidate,
+      usernameFragment,
+      sdpMid,
+      sdpMLineIndex: mLine,
+      toJSON: () => ({ candidate, usernameFragment, sdpMid, sdpMLineIndex: mLine }),
+    }) as unknown as RTCIceCandidate;
+
+  try {
+    const cachedIp = '115.73.28.104';
+    const peers = [
+      { id: 'peerA', ufrag: 'uAAA', port: 50020 },
+      { id: 'peerB', ufrag: 'uBBB', port: 50021 },
+      { id: 'peerC', ufrag: 'uCCC', port: 50022 },
+      { id: 'peerD', ufrag: 'uDDD', port: 50023 },
+    ];
+    const fallbackTriggered: string[] = [];
+    const controllers: ReturnType<typeof createOffererTurnFallbackController>[] = [];
+
+    for (const p of peers) {
+      const helper = createMappedPortCandidateHelper(50010, 50050, p.id, {
+        getCachedPublicIp: () => cachedIp,
+        getLocalUfrag: () => p.ufrag,
+      });
+      const out = helper.processCandidate(
+        makeCand(
+          `candidate:1 1 udp 2122260223 ${p.id}.local ${p.port} typ host generation 0 ufrag ${p.ufrag}`,
+          p.ufrag,
+        ),
+      );
+      assert.equal(out.length, 2);
+      assert.equal(out[1].sdpMid, '0');
+      assert.equal(out[1].sdpMLineIndex, 0);
+      assert.equal(out[1].usernameFragment, p.ufrag);
+      assert.match(out[1].candidate ?? '', new RegExp(` ${cachedIp} ${p.port} typ srflx`));
+
+      const listeners = new Set<() => void>();
+      const fakePc = {
+        iceConnectionState: 'checking' as RTCIceConnectionState,
+        signalingState: 'stable' as RTCSignalingState,
+        addEventListener: (_: string, fn: () => void) => listeners.add(fn),
+        removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+      } as unknown as RTCPeerConnection;
+
+      const ctrl = createOffererTurnFallbackController(
+        fakePc,
+        () => fallbackTriggered.push(p.id),
+        40,
+        { requireArm: true },
+      );
+      ctrl.arm();
+      controllers.push(ctrl);
+
+      // Simulate A, B, D connecting via IPv4 P2P while C stays checking
+      if (p.id !== 'peerC') {
+        (fakePc as { iceConnectionState: RTCIceConnectionState }).iceConnectionState = 'connected';
+        for (const fn of listeners) fn();
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 70));
+    assert.deepEqual(fallbackTriggered, ['peerC']);
+    for (const c of controllers) c.dispose();
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+  }
+});
+
+test('syncPrewarmedTracks swaps video/audio tracks in place without closing PC or restarting ICE', async () => {
+  const videoCalls: Array<MediaStreamTrack | null> = [];
+  const audioCalls: Array<MediaStreamTrack | null> = [];
+  let setParamsCalls = 0;
+
+  const makeTransceiver = (calls: Array<MediaStreamTrack | null>) =>
+    ({
+      sender: {
+        replaceTrack: async (t: MediaStreamTrack | null) => {
+          calls.push(t);
+        },
+        getParameters: () => ({ encodings: [{}] }),
+        setParameters: async () => {
+          setParamsCalls++;
+        },
+      },
+    }) as unknown as RTCRtpTransceiver;
+
+  const fakeStream = (v: unknown, a: unknown) =>
+    ({
+      getVideoTracks: () => (v ? [v] : []),
+      getAudioTracks: () => (a ? [a] : []),
+    }) as unknown as MediaStream;
+
+  const transceivers = {
+    video: makeTransceiver(videoCalls),
+    audio: makeTransceiver(audioCalls),
+  };
+
+  const v1 = { id: 'v1', kind: 'video' } as MediaStreamTrack;
+  const a1 = { id: 'a1', kind: 'audio' } as MediaStreamTrack;
+  const v2 = { id: 'v2', kind: 'video' } as MediaStreamTrack;
+
+  const tuning = { codec: 'h265' as const, maxFps: 60, maxBitrateBps: 70_000_000 };
+  const r1 = await syncPrewarmedTracks(transceivers, fakeStream(v1, a1), tuning);
+  assert.deepEqual(r1, { videoOk: true, audioOk: true });
+  const r2 = await syncPrewarmedTracks(transceivers, fakeStream(v2, a1), tuning);
+  assert.deepEqual(r2, { videoOk: true, audioOk: true });
+  const r3 = await syncPrewarmedTracks(transceivers, null);
+  assert.deepEqual(r3, { videoOk: true, audioOk: true });
+
+  assert.deepEqual(videoCalls, [v1, v2, null]);
+  assert.deepEqual(audioCalls, [a1, a1, null]);
+  assert.equal(setParamsCalls, 2);
 });

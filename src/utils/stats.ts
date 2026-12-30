@@ -24,6 +24,7 @@ export interface StreamStatsSnapshot {
   actualFps: number;
   actualBitrateMbps: number;
   actualResolution: string;
+  framesDecoded?: number;
   rttMs: number | null;
   packetsSent?: number;
   packetsLost?: number;
@@ -281,6 +282,7 @@ export function extractStatsFromReport(
       actualFps: Math.round(videoRtp.framesPerSecond ?? 0),
       actualBitrateMbps,
       actualResolution: width > 0 && height > 0 ? `${width}x${height}` : '—',
+      framesDecoded: role === 'viewer' ? (videoRtp.framesDecoded ?? 0) : undefined,
       rttMs: pairRtt ?? remoteInboundRtt,
       packetsSent,
       packetsLost,
@@ -350,13 +352,17 @@ export async function collectPeerStats(
   pc: RTCPeerConnection,
   role: 'broadcaster' | 'viewer',
   prevSample?: StatsByteSample | null,
+  options?: { allowAccelProbe?: boolean },
 ): Promise<{ snapshot: StreamStatsSnapshot; nextSample: StatsByteSample | null }> {
   const report = await pc.getStats();
   const { snapshot, nextSample } = extractStatsFromReport(report.values(), role, prevSample);
   snapshot.icePath = detectActiveIcePathFromReport(report.values());
 
-  // Chromium hides decoderImplementation/powerEfficientDecoder on receive-only tabs without mic/cam permission
+  // Chromium hides decoderImplementation/powerEfficientDecoder on receive-only tabs without mic/cam permission.
+  // Wait until actual video frames have been decoded before probing MediaCapabilities.
+  const canProbe = options?.allowAccelProbe !== false;
   if (
+    canProbe &&
     role === 'viewer' &&
     snapshot.acceleration === 'Unknown' &&
     !snapshot.implementation &&
